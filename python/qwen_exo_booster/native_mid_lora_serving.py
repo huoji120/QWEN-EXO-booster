@@ -1,17 +1,18 @@
-"""Startup-only native shared-expert LoRA; never imports the training model.
+"""Startup-only native shared/routed-expert LoRA; never imports the training model.
 
 The schema-1 ``qwen_exo_native_mid_lora`` config field contains exactly:
 ``schema``, ``name``, ``adapter_path``, ``adapter_sha256``, ``base_profile``,
 ``base_config_sha256``, ``base_index_sha256``, and ``base_identity`` (the original
-NativePLEIdentity dictionary). Paths are absolute. The candidate's config must
-be a separate file equal to the original config after removing only this field;
-all indexed checkpoint shards must reference the original files via hardlinks.
+NativePLEIdentity dictionary). Paths are absolute. The candidate config is a
+separate file equal to the training base after removing this field and any
+validated SM120 execution marker; indexed shards retain original hardlinks.
 
 Call install after the MAIN Qwen4Exp weight loader has finished, before warmup,
-quantization postprocessing and graph capture. Its forward hooks preserve the
-original projection modules/parameter names and run before the shared gate.
-The caller must reject subsequent model weight updates before they write any
-weights, and reject dynamic LoRA APIs. A process restart is the only cutover.
+quantization postprocessing and graph capture. Shared projection hooks precede
+SiluAndMul and the shared output gate; routed installation retains raw NVFP4
+storage for the frozen W4A16 path. v2/v3 down-only, v4 full shared, v5 full
+shared+routed and v6 Attention/GDN schemas are accepted strictly, never partially.
+The caller must reject subsequent weight updates and dynamic LoRA APIs. Restart for cutover.
 """
 from __future__ import annotations
 
@@ -32,18 +33,29 @@ from torch.nn import functional as F
 from qwen_exo_booster.fingerprint import _external_ple_manifest, _file_sha256
 from qwen_exo_booster.native_ple_knowledge import NativePLEIdentity
 
+from qwen_exo_booster.native_attention_lora_geometry import (
+    attention_projection_targets, attention_projection_shapes,
+)
 _FIELD = "qwen_exo_native_mid_lora"
 _MARKER = "_qwen_exo_native_mid_lora"
 _BUFFER_A = "_qwen_exo_native_mid_lora_A"
 _BUFFER_B = "_qwen_exo_native_mid_lora_B"
 _SCHEMA = "native-mid-lora-shared-down-v2-fp32"
+_SCHEMA_BLOCK8 = "native-mid-lora-shared-down-v3-fp32-block8"
+_SCHEMA_SHARED = "native-mid-lora-shared-mlp-v4-fp32-block8"
+_SCHEMA_ROUTED = "native-mid-lora-shared-routed-v5-fp32-block8"
+_SCHEMA_ATTENTION = "native-mid-lora-attention-gdn-v6-fp32-block8"
+_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+_BUFFER_B_BLOCKS = "_qwen_exo_native_mid_lora_B_blocks"
 _REFERENCE = "frozen NVFP4 decoded W4A16, not serving W4A4"
 _MANIFEST_KEYS = frozenset({"schema", "name", "adapter_path", "adapter_sha256",
     "base_profile", "base_config_sha256", "base_index_sha256", "base_identity"})
 _CONFIG_KEYS = frozenset({"first_layer", "last_layer", "rank", "alpha",
     "gradient_checkpointing", "checkpoint_group_size", "offload_checkpoints"})
 _TARGETS = tuple(f"model.layers.{i}.mlp.shared_expert.down_proj" for i in range(16, 32))
-_MAX_ADAPTER_BYTES = 64 * 1024 * 1024
+# v6 adds rank16 Attention/GDN tensors to the v5 319,488,000 FP32 elements.
+_MAX_ADAPTER_BYTES = 1536 * 1024 * 1024
+_MAX_HEADER_BYTES = 32 * 1024 * 1024
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -116,29 +128,80 @@ class NativeMidLoraManifest:
     targets: tuple[str, ...]
     rank: int
     alpha: float
+    schema: str
+    routed_rank: int
+    routed_alpha: float
     _base_config_json: str = field(repr=False)
     _tensors: Mapping[str, torch.Tensor] = field(repr=False, compare=False)
+    attention_rank: int = 0
+    attention_alpha: float = 16.0
 
     def report(self) -> dict[str, Any]:
         """Identity evidence only; installation does not claim a forward occurred."""
+        shared = tuple(name for name in self.targets if ".shared_expert." in name)
+        routed_count = sum(".mlp.experts." in name for name in self.targets)
+        attention_count = len(self.targets) - len(shared) - routed_count
         return {"name": self.name, "adapter_sha256": self.adapter_sha256,
             "target_count": len(self.targets), "targets": list(self.targets),
             "base_identity_fingerprint": self.base_identity_fingerprint,
             "profile_config_sha256": self.profile_config_sha256,
+            "rank": self.rank, "alpha": self.alpha,
+            "adapter_schema": self.schema, "tensor_count": len(self._tensors),
+            "shared_target_count": len(shared), "shared_tensor_count": 2 * len(shared),
+            "routed_target_count": routed_count, "routed_tensor_count": 2 * routed_count,
+            "routed_layer_count": 16 if routed_count else 0,
+            "routed_experts_per_layer": 512 if routed_count else 0,
+            "routed_rank": self.routed_rank, "routed_alpha": self.routed_alpha,
+            "shared_rank": self.rank, "shared_alpha": self.alpha,
+            "attention_target_count": attention_count, "attention_tensor_count": 2 * attention_count,
+            "attention_rank": self.attention_rank, "attention_alpha": self.attention_alpha,
+            "attention_arithmetic": "two_rank8_blocks_bf16_before_scale" if attention_count else None,
+            "routed_arithmetic": "fp32_rank4_bf16_before_scale" if routed_count else None,
+            "arithmetic": "four_rank8_blocks" if self.rank == 32 else "rank8",
             "startup_only": True}
 
 
+def _adapter_targets(schema, config=None, text=None):
+    if schema in (_SCHEMA, _SCHEMA_BLOCK8):
+        return _TARGETS
+    shared = tuple(f"model.layers.{i}.mlp.shared_expert.{projection}"
+        for i in range(16, 32) for projection in _PROJECTIONS)
+    if schema == _SCHEMA_SHARED:
+        return shared
+    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION):
+        targets = shared + tuple(f"model.layers.{i}.mlp.experts.{expert}.{projection}"
+            for i in range(16, 32) for expert in range(512) for projection in _PROJECTIONS)
+        if schema == _SCHEMA_ATTENTION:
+            if not isinstance(config, dict) or not isinstance(text, dict):
+                raise ValueError("native_mid_lora_attention_geometry_missing")
+            targets += tuple(attention_projection_shapes(config, text))
+        return targets
+    raise ValueError("native_mid_lora_adapter_metadata_mismatch")
+
+
 def _adapter(path, expected_hash, identity, text):
-    # Hash and parse the SAME bounded byte snapshot, not two opens of a mutable
-    # pathname. No safetensors mapping survives startup validation.
+    # One owned writable snapshot backs all tensor views. Hashing, header parsing
+    # and tensor reads see exactly the same bytes, without another 1.3GB copy or
+    # a live mmap that a later file write could change after validation.
     with path.open("rb") as source:
-        payload = source.read(_MAX_ADAPTER_BYTES + 1)
-    if len(payload) > _MAX_ADAPTER_BYTES or len(payload) < 8:
-        raise ValueError("native_mid_lora_adapter_file_size_invalid")
+        size = source.seek(0, 2)
+        if not 8 <= size <= _MAX_ADAPTER_BYTES:
+            raise ValueError("native_mid_lora_adapter_file_size_invalid")
+        source.seek(0)
+        payload = bytearray(size)
+        view = memoryview(payload)
+        position = 0
+        while position < size:
+            count = source.readinto(view[position:])
+            if not count:
+                raise ValueError("native_mid_lora_adapter_changed_during_read")
+            position += count
+        if source.read(1):
+            raise ValueError("native_mid_lora_adapter_changed_during_read")
     if _digest(payload) != expected_hash:
         raise ValueError("native_mid_lora_adapter_sha256_mismatch")
-    header_size = struct.unpack("<Q", payload[:8])[0]
-    if not 0 < header_size <= min(len(payload) - 8, 1024 * 1024):
+    header_size = struct.unpack_from("<Q", payload)[0]
+    if not 0 < header_size <= min(size - 8, _MAX_HEADER_BYTES) or header_size % 8:
         raise ValueError("native_mid_lora_adapter_header_invalid")
     header = _json(payload[8:8 + header_size])
     if not isinstance(header, dict):
@@ -150,43 +213,108 @@ def _adapter(path, expected_hash, identity, text):
     metadata = _json(strings["native_mid_lora"])
     if (not isinstance(metadata, dict) or set(metadata) != {"schema", "identity", "config",
             "targets", "shapes", "adapter_dtype", "weight_reference"}
-            or metadata["schema"] != _SCHEMA or not _same_json(metadata["identity"], identity)
-            or metadata["targets"] != list(_TARGETS)
+            or not _same_json(metadata["identity"], identity)
             or metadata["adapter_dtype"] != "torch.float32"
             or metadata["weight_reference"] != _REFERENCE):
         raise ValueError("native_mid_lora_adapter_metadata_mismatch")
+    schema = metadata["schema"]
     config = metadata["config"]
-    if not isinstance(config, dict) or set(config) != _CONFIG_KEYS:
+    targets = _adapter_targets(schema, config, text)
+    if metadata["targets"] != list(targets):
+        raise ValueError("native_mid_lora_adapter_metadata_mismatch")
+    keys = _CONFIG_KEYS | ({"target_modules"} if schema in (_SCHEMA_SHARED, _SCHEMA_ROUTED, _SCHEMA_ATTENTION) else set())
+    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION):
+        keys |= {"routed_rank", "routed_alpha"}
+    if schema == _SCHEMA_ATTENTION:
+        keys |= {"attention_rank", "attention_alpha"}
+    if not isinstance(config, dict) or set(config) != keys:
         raise ValueError("native_mid_lora_adapter_config_invalid")
-    for key, expected in (("first_layer", 16), ("last_layer", 31), ("rank", 8)):
+    for key, expected in (("first_layer", 16), ("last_layer", 31)):
         if type(config[key]) is not int or config[key] != expected:
             raise ValueError(f"native_mid_lora_unsupported_adapter_config: {key}")
-    if (type(config["alpha"]) not in (int, float) or not math.isfinite(config["alpha"])
-            or config["alpha"] != 16.0
+    rank = config["rank"]
+    if type(rank) is not int or rank != (8 if schema == _SCHEMA else 32):
+        raise ValueError("native_mid_lora_unsupported_rank_arithmetic")
+    if (type(config["alpha"]) not in (int, float) or config["alpha"] != 16.0
             or type(config["gradient_checkpointing"]) is not bool
             or type(config["offload_checkpoints"]) is not bool
             or type(config["checkpoint_group_size"]) is not int
-            or not 1 <= config["checkpoint_group_size"] <= text["num_hidden_layers"]):
+            or not 1 <= config["checkpoint_group_size"] <= text["num_hidden_layers"]
+            or ("target_modules" in config and config["target_modules"] != list(_PROJECTIONS))):
         raise ValueError("native_mid_lora_adapter_config_invalid")
-    shapes = {name + suffix: shape for name in _TARGETS for suffix, shape in
-        ((".lora_A", [8, text["shared_expert_intermediate_size"]]),
-         (".lora_B", [text["hidden_size"], 8]))}
-    if metadata["shapes"] != shapes or set(header) != set(shapes) | {"__metadata__"}:
+    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION):
+        if (type(config["routed_rank"]) is not int or config["routed_rank"] != 4
+                or type(config["routed_alpha"]) not in (int, float) or config["routed_alpha"] != 8.0
+                or type(text.get("num_experts")) is not int or text["num_experts"] != 512
+                or type(text.get("moe_intermediate_size")) is not int or text["moe_intermediate_size"] != 640):
+            raise ValueError("native_mid_lora_routed_geometry_invalid")
+    attention_shapes = {}
+    if schema == _SCHEMA_ATTENTION:
+        if (type(config["attention_rank"]) is not int or config["attention_rank"] != 16
+                or type(config["attention_alpha"]) not in (int, float)
+                or config["attention_alpha"] != 16.0):
+            raise ValueError("native_mid_lora_attention_config_invalid")
+        attention_shapes = attention_projection_shapes(config, text)
+    shapes = {}
+    for name in targets:
+        routed = ".mlp.experts." in name
+        if name in attention_shapes:
+            r = config["attention_rank"]
+            outputs, inputs = attention_shapes[name]
+        else:
+            r = 4 if routed else rank
+            width = text["moe_intermediate_size"] if routed else text["shared_expert_intermediate_size"]
+            inputs, outputs = (width, text["hidden_size"]) if name.endswith("down_proj") else (text["hidden_size"], width)
+        shapes[name + ".lora_A"] = [r, inputs]
+        shapes[name + ".lora_B"] = [outputs, r]
+    if not _same_json(metadata["shapes"], shapes) or set(header) != set(shapes) | {"__metadata__"}:
         raise ValueError("native_mid_lora_adapter_tensor_set_mismatch")
+    ranges = []
     for name, shape in shapes.items():
         entry = header[name]
-        if (not isinstance(entry, dict) or entry.get("dtype") != "F32"
-                or entry.get("shape") != shape):
+        if (not isinstance(entry, dict) or set(entry) != {"dtype", "shape", "data_offsets"}
+                or entry["dtype"] != "F32" or not _same_json(entry["shape"], shape)):
             raise ValueError(f"native_mid_lora_adapter_tensor_header_invalid: {name}")
-    from safetensors.torch import load
-    tensors = load(payload)
-    if set(tensors) != set(shapes):
-        raise ValueError("native_mid_lora_adapter_tensor_set_mismatch")
-    for name, tensor in tensors.items():
-        if (list(tensor.shape) != shapes[name] or tensor.dtype != torch.float32
-                or tensor.device.type != "cpu" or not bool(torch.isfinite(tensor).all())):
+        offsets = entry["data_offsets"]
+        if (not isinstance(offsets, list) or len(offsets) != 2
+                or any(type(offset) is not int for offset in offsets)
+                or not 0 <= offsets[0] < offsets[1] <= size - 8 - header_size
+                or offsets[0] % 4 or offsets[1] - offsets[0] != 4 * math.prod(shape)):
+            raise ValueError(f"native_mid_lora_adapter_tensor_offsets_invalid: {name}")
+        ranges.append((offsets[0], offsets[1], name))
+    end = 0
+    for start, stop, name in sorted(ranges):
+        if start != end:
+            raise ValueError("native_mid_lora_adapter_tensor_offsets_not_contiguous")
+        end = stop
+    if end != size - 8 - header_size:
+        raise ValueError("native_mid_lora_adapter_tensor_trailing_data")
+    tensors = {}
+    for start, stop, name in ranges:
+        tensor = torch.frombuffer(payload, dtype=torch.float32, count=(stop - start) // 4,
+            offset=8 + header_size + start).reshape(shapes[name])
+        if not bool(torch.isfinite(tensor).all()):
             raise ValueError(f"native_mid_lora_adapter_tensor_invalid: {name}")
-    return MappingProxyType(tensors)
+        tensors[name] = tensor
+    return MappingProxyType(tensors), metadata
+
+
+def _execution_base_config(config):
+    """Normalize only the explicit model-bound fast execution marker.
+
+    The adapter remains hash-bound to its original training base. The fast
+    profile has a distinct config fingerprint and changes execution precision;
+    it must never rewrite the adapter's recorded identity or original weights.
+    """
+    from qwen_exo_booster.sm120_profile import SM120_PROFILE_KEY, sm120_profile_enabled
+
+    candidate = {key: value for key, value in config.items() if key != _FIELD}
+    if sm120_profile_enabled(candidate):
+        candidate.pop(SM120_PROFILE_KEY, None)
+        if isinstance(candidate.get("text_config"), dict):
+            candidate["text_config"] = {key: value for key, value in candidate["text_config"].items()
+                                        if key != SM120_PROFILE_KEY}
+    return candidate
 
 
 def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
@@ -221,7 +349,7 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
         raise ValueError("native_mid_lora_base_config_sha256_mismatch")
     original = _json(original_bytes)
     if (not isinstance(original, dict) or _FIELD in original
-            or not _same_json({key: value for key, value in config.items() if key != _FIELD}, original)):
+            or not _same_json(_execution_base_config(config), original)):
         raise ValueError("native_mid_lora_candidate_changed_base_config")
     if (original.get("architectures") != ["Qwen4ExpForConditionalGeneration"]
             or original.get("model_type") != "qwen4_exp"
@@ -264,10 +392,94 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
     candidate_identity["model_config_sha256"] = config_hash
     if not _same_json(candidate_identity, expected_identity):
         raise ValueError("native_mid_lora_candidate_native_ple_identity_mismatch")
-    tensors = _adapter(adapter_path, adapter_hash, expected_identity, text)
+    tensors, metadata = _adapter(adapter_path, adapter_hash, expected_identity, text)
+    for target_name in metadata["targets"]:
+        if "model.language_model." + target_name[len("model."):] + ".weight" not in weight_map:
+            raise ValueError(f"native_mid_lora_base_target_missing: {target_name}")
+    adapter_config = metadata["config"]
     return NativeMidLoraManifest(name, adapter_path, adapter_hash, root,
         _digest(config_bytes), base, config_hash, index_hash, base_identity.fingerprint(),
-        _TARGETS, 8, 16.0, json.dumps(original, sort_keys=True, allow_nan=False), tensors)
+        tuple(metadata["targets"]), adapter_config["rank"], 16.0, metadata["schema"],
+        adapter_config.get("routed_rank", 0), adapter_config.get("routed_alpha", 0.0),
+        json.dumps(original, sort_keys=True, allow_nan=False), tensors,
+        adapter_config.get("attention_rank", 0), adapter_config.get("attention_alpha", 16.0))
+
+
+def _block_delta(inputs, a, b, blocks):
+    if a.shape[0] != 32:
+        return F.linear(F.linear(inputs, a), b)
+    # Merge only the A GEMM on validated SM120 shapes. The four B products
+    # and their left-associated FP32 sum retain the training block8 order.
+    if (inputs.device.type == "cuda" and inputs.dtype == torch.float32
+            and inputs.ndim == 2 and inputs.is_contiguous() and a.is_contiguous()
+            and not torch.is_grad_enabled()
+            and not torch.backends.cuda.matmul.allow_tf32
+            and (a.shape[1], b.shape[0]) in ((640, 2560), (2560, 640))
+            and (1 <= inputs.shape[0] <= 8
+                 or (inputs.shape[0] == 1024 and a.shape[1] == 2560))
+            and torch.cuda.get_device_capability(inputs.device) == (12, 0)):
+        projected = F.linear(inputs, a)
+        delta = F.linear(projected[:, :8], blocks[0])
+        for index in (1, 2, 3):
+            delta = delta + F.linear(projected[:, index * 8:(index + 1) * 8], blocks[index])
+        return delta
+    delta = F.linear(F.linear(inputs, a[:8]), blocks[0])
+    for index in (1, 2, 3):
+        delta = delta + F.linear(F.linear(inputs, a[index * 8:(index + 1) * 8]), blocks[index])
+    return delta
+
+
+def _gate_up_hook(scale, target, adapter_name, adapter_sha256):
+    observed = False
+    def apply(module, args, kwargs, output, *, fuse_silu=False):
+        nonlocal observed
+        hidden = args[0] if args else kwargs["input_"]
+        if not isinstance(output, tuple) or len(output) != 2:
+            raise RuntimeError("native_mid_lora_projection_output_contract_changed")
+        result, bias = output
+        if (hidden.dtype != torch.bfloat16 or result.dtype != torch.bfloat16
+                or hidden.shape[-1] != 2560 or result.shape[-1] != 1280):
+            raise RuntimeError("native_mid_lora_projection_activation_contract_changed")
+        deltas = []
+        with torch.autocast(device_type=hidden.device.type, enabled=False):
+            inputs = hidden.to(torch.float32)
+            for suffix in ("_gate", "_up"):
+                a = getattr(module, _BUFFER_A + suffix)
+                b = getattr(module, _BUFFER_B + suffix)
+                if (a.dtype != torch.float32 or b.dtype != torch.float32
+                        or hidden.device != a.device or result.device != a.device):
+                    raise RuntimeError("native_mid_lora_projection_activation_contract_changed")
+                deltas.append(_block_delta(inputs, a, b, getattr(module, _BUFFER_B_BLOCKS + suffix)))
+        if not observed and result.numel() and (
+                result.device.type != "cuda" or not torch.cuda.is_current_stream_capturing()):
+            _LOGGER.info("Native mid LoRA first eager application name=%s sha256=%s "
+                "target=%s gate_fp32_delta_l1=%s up_fp32_delta_l1=%s", adapter_name,
+                adapter_sha256, target, float(deltas[0].detach().abs().sum().item()),
+                float(deltas[1].detach().abs().sum().item()))
+            observed = True
+        if fuse_silu:
+            from sglang.jit_kernel.native_shared_lora import shared_lora_silu
+            return shared_lora_silu(result, deltas[0], deltas[1], scale)
+        # The hook runs on the merged linear, before SiluAndMul consumes it.
+        # Each projection keeps its own ordered block8 products and cast point.
+        gate = result[..., :640] + deltas[0].to(result.dtype) * scale
+        up = result[..., 640:] + deltas[1].to(result.dtype) * scale
+        return torch.cat((gate, up), dim=-1), bias
+    # The MLP dispatcher consumes this exact registered hook once, only when
+    # the projection has no other hooks and is native INT8. Ordinary callers
+    # retain the original tuple/concatenation path and all cast boundaries.
+    if scale == 0.5:
+        apply._qwen_exo_native_shared_silu = (
+            lambda module, args, kwargs, output: apply(
+                module, args, kwargs, output, fuse_silu=True))
+    return apply
+
+
+def _routed_observer(name, sha256, layer_id):
+    def observe(*_args, **_kwargs):
+        _LOGGER.info("Native routed LoRA first eager application name=%s sha256=%s "
+            "layer=%s experts=512 rank=4 alpha=8", name, sha256, layer_id)
+    return observe
 
 
 def _residual_hook(scale, target, adapter_name, adapter_sha256):
@@ -286,7 +498,8 @@ def _residual_hook(scale, target, adapter_name, adapter_sha256):
                 or hidden.shape[-1] != a.shape[1] or result.shape[-1] != b.shape[0]):
             raise RuntimeError("native_mid_lora_projection_activation_contract_changed")
         with torch.autocast(device_type=hidden.device.type, enabled=False):
-            delta = F.linear(F.linear(hidden.to(torch.float32), a), b)
+            inputs = hidden.to(torch.float32)
+            delta = _block_delta(inputs, a, b, getattr(module, _BUFFER_B_BLOCKS, None))
         if not observed and delta.numel() and (
                 delta.device.type != "cuda" or not torch.cuda.is_current_stream_capturing()):
             # Exactly one eager observation per target; never item()/logging
@@ -303,9 +516,9 @@ def _residual_hook(scale, target, adapter_name, adapter_sha256):
 def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str, Any] | None:
     """Attach once, transactionally; return identity, never execution evidence.
 
-    All CPU validation and every device copy precede registration. No module or
-    parameter is replaced, so quantization postprocessing retains ownership of
-    its original weights. Any attachment failure removes all hooks/buffers.
+    Shared validation/copies precede registration. Routed installation retains
+    the quantizer's original packed weights. Any attachment failure rolls back
+    hooks, buffers and routed quantizer state; unsupported paths fail closed.
     """
     if hasattr(model, _MARKER):
         raise RuntimeError("native_mid_lora_already_installed_restart_required")
@@ -328,57 +541,100 @@ def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str,
     for key in ("hidden_size", "shared_expert_intermediate_size", "num_hidden_layers", "hc_count"):
         if getattr(model_config, key, None) != original[key]:
             raise ValueError(f"native_mid_lora_runtime_geometry_mismatch: {key}")
-    staged = []
+    staged, routed_layers = [], []
     seen = set()
-    for name in manifest.targets:
-        layer_id = int(name.split(".")[2])
+    full_shared = manifest.schema in (_SCHEMA_SHARED, _SCHEMA_ROUTED, _SCHEMA_ATTENTION)
+    if manifest.routed_rank:
+        for key in ("moe_intermediate_size", "num_experts"):
+            if getattr(model_config, key, None) != original[key]:
+                raise ValueError(f"native_mid_lora_runtime_geometry_mismatch: {key}")
+    for layer_id in range(16, 32):
         layer = layers[layer_id]
         mlp = getattr(layer, "mlp", None)
+        prefix = f"model.layers.{layer_id}.mlp.shared_expert"
         if (getattr(layer, "is_nextn", False) or getattr(mlp, "is_nextn", False)
                 or getattr(mlp, "num_fused_shared_experts", 0) != 0
                 or getattr(mlp, "enable_shared_expert_fusion", False)
                 or getattr(mlp, "tp_size", None) != 1):
-            raise ValueError(f"native_mid_lora_fused_sharded_or_draft_target: {name}")
+            raise ValueError(f"native_mid_lora_fused_sharded_or_draft_target: {prefix}")
         shared = getattr(mlp, "shared_expert", None)
-        projection = getattr(shared, "down_proj", None)
-        if (projection is None or type(projection).__name__ != "RowParallelLinear"
-                or type(projection).__module__ != "sglang.srt.layers.linear"
-                or getattr(projection, "tp_size", None) != 1
-                or getattr(projection, "tp_rank", None) != 0
-                or getattr(projection, "input_size", None) != 640
-                or getattr(projection, "input_size_per_partition", None) != 640
-                or getattr(projection, "output_size", None) != 2560
-                or id(projection) in seen):
-            raise ValueError(f"native_mid_lora_projection_geometry_invalid: {name}")
-        if any(hasattr(projection, key) for key in (_BUFFER_A, _BUFFER_B, _MARKER)):
-            raise RuntimeError(f"native_mid_lora_projection_already_adapted: {name}")
-        weight = getattr(projection, "weight", None)
-        if (not isinstance(weight, torch.Tensor) or weight.device.type not in {"cpu", "cuda"}
-                or tuple(weight.shape) != (2560, 640) or weight.dtype != torch.bfloat16):
-            raise ValueError(f"native_mid_lora_projection_weight_invalid: {name}")
-        seen.add(id(projection))
-        a = manifest._tensors[name + ".lora_A"].to(device=weight.device, copy=True)
-        b = manifest._tensors[name + ".lora_B"].to(device=weight.device, copy=True)
-        staged.append((name, projection, a, b))
-    handles, attached = [], []
+        for merged in ((False, True) if full_shared else (False,)):
+            attr = "gate_up_proj" if merged else "down_proj"
+            name = prefix + "." + attr
+            projection = getattr(shared, attr, None)
+            inputs, outputs = (2560, 1280) if merged else (640, 2560)
+            expected_class = "MergedColumnParallelLinear" if merged else "RowParallelLinear"
+            if (projection is None or type(projection).__name__ != expected_class
+                    or type(projection).__module__ != "sglang.srt.layers.linear"
+                    or getattr(projection, "tp_size", None) != 1
+                    or getattr(projection, "tp_rank", None) != 0
+                    or getattr(projection, "input_size", None) != inputs
+                    or getattr(projection, "output_size", None) != outputs
+                    or (not merged and getattr(projection, "input_size_per_partition", None) != inputs)
+                    or (merged and (getattr(projection, "output_sizes", None) != [640, 640]
+                        or getattr(projection, "output_partition_sizes", None) != [640, 640]))
+                    or id(projection) in seen):
+                raise ValueError(f"native_mid_lora_projection_geometry_invalid: {name}")
+            suffixes = ("_gate", "_up") if merged else ("",)
+            buffer_names = tuple(key + suffix for suffix in suffixes
+                for key in (_BUFFER_A, _BUFFER_B, _BUFFER_B_BLOCKS))
+            if any(hasattr(projection, key) for key in (*buffer_names, _MARKER)):
+                raise RuntimeError(f"native_mid_lora_projection_already_adapted: {name}")
+            weight = getattr(projection, "weight", None)
+            if (not isinstance(weight, torch.Tensor) or weight.device.type not in {"cpu", "cuda"}
+                    or tuple(weight.shape) != (outputs, inputs) or weight.dtype != torch.bfloat16):
+                raise ValueError(f"native_mid_lora_projection_weight_invalid: {name}")
+            seen.add(id(projection))
+            buffers = {}
+            for suffix in suffixes:
+                target = prefix + "." + (suffix[1:] + "_proj" if merged else "down_proj")
+                a = manifest._tensors[target + ".lora_A"].to(device=weight.device, copy=True)
+                b = manifest._tensors[target + ".lora_B"].to(device=weight.device, copy=True)
+                buffers[_BUFFER_A + suffix] = a
+                buffers[_BUFFER_B + suffix] = b
+                if manifest.rank == 32:
+                    buffers[_BUFFER_B_BLOCKS + suffix] = b.reshape(b.shape[0], 4, 8).permute(1, 0, 2).contiguous()
+            hook = (_gate_up_hook if merged else _residual_hook)(manifest.alpha / manifest.rank,
+                name, manifest.name, manifest.adapter_sha256)
+            staged.append((projection, buffers, hook))
+        if manifest.routed_rank:
+            experts = getattr(mlp, "experts", None)
+            if experts is None or id(experts) in seen:
+                raise ValueError(f"native_mid_lora_routed_module_invalid: {layer_id}")
+            seen.add(id(experts))
+            routed_layers.append((layer_id, experts))
+    handles, attached, rollbacks = [], [], []
     identity = MappingProxyType(manifest.report())
     try:
-        for name, projection, a, b in staged:
-            attached.append(projection)
-            projection.register_buffer(_BUFFER_A, a, persistent=False)
-            projection.register_buffer(_BUFFER_B, b, persistent=False)
-            handles.append(projection.register_forward_hook(
-                _residual_hook(manifest.alpha / manifest.rank, name,
-                    manifest.name, manifest.adapter_sha256), with_kwargs=True))
+        if manifest.attention_rank:
+            from qwen_exo_booster.native_attention_lora_serving import install_attention_lora
+            rollbacks.append(install_attention_lora(layers, original, manifest))
+        if routed_layers:
+            from qwen_exo_booster.native_routed_lora_serving import install_routed_lora
+            for layer_id, experts in routed_layers:
+                tensors = {expert: {projection.removesuffix("_proj") + "_" + suffix.lower():
+                    manifest._tensors[f"model.layers.{layer_id}.mlp.experts.{expert}.{projection}.lora_{suffix}"]
+                    for projection in _PROJECTIONS for suffix in ("A", "B")} for expert in range(512)}
+                rollbacks.append(install_routed_lora(experts, tensors, rank=manifest.routed_rank,
+                    alpha=manifest.routed_alpha, layer_id=layer_id,
+                    on_first_apply=_routed_observer(manifest.name, manifest.adapter_sha256, layer_id)))
+        for projection, buffers, hook in staged:
+            attached.append((projection, []))
+            for key, tensor in buffers.items():
+                projection.register_buffer(key, tensor, persistent=False)
+                attached[-1][1].append(key)
+            handles.append(projection.register_forward_hook(hook, with_kwargs=True))
             setattr(projection, _MARKER, identity)
         setattr(model, _MARKER, identity)
     except BaseException:
-        for handle in handles:
+        for handle in reversed(handles):
             handle.remove()
-        for projection in attached:
-            for key in (_BUFFER_A, _BUFFER_B, _MARKER):
+        for projection, keys in reversed(attached):
+            for key in (*keys, _MARKER):
                 if hasattr(projection, key):
                     delattr(projection, key)
+        for rollback in reversed(rollbacks):
+            rollback()
         if hasattr(model, _MARKER):
             delattr(model, _MARKER)
         raise

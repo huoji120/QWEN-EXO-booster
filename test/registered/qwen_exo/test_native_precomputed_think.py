@@ -25,6 +25,14 @@ from qwen_exo_booster.native_precomputed_think import (
 )
 
 
+@pytest.fixture(autouse=True, params=("eager", "lazy"))
+def cache_loader_contract(request, monkeypatch):
+    if request.param == "lazy":
+        import sys
+        from qwen_exo_booster.native_lazy_training_data import load_precomputed_thinks_lazy
+        monkeypatch.setattr(sys.modules[__name__], "load_precomputed_thinks", load_precomputed_thinks_lazy)
+
+
 _PREPARED_SHA = _hash("synthetic-original-prepared-data")
 _TEACHER = {
     "teacher_fingerprint": _hash("synthetic-fixed-teacher"),
@@ -196,6 +204,104 @@ def test_rejects_mixed_fixed_teachers(tmp_path, examples, think_ids, field):
     with pytest.raises(ValueError):
         load_precomputed_thinks(_save(tmp_path, records), examples,
                                 prepared_data_sha256=_PREPARED_SHA)
+
+
+@pytest.fixture
+def merged_cache(tmp_path, examples, think_ids):
+    import hashlib
+    from qwen_exo_booster.native_precomputed_think import make_supplied_record
+
+    supplied = make_supplied_record(examples[1], think_ids,
+        prepared_data_sha256=_PREPARED_SHA, source_sha256=_hash("source"),
+        source_reasoning_sha256=_hash("reasoning"), reasoning_present=True)
+    originals = [_record(examples[0], think_ids), supplied]
+    sources = []
+    rows = []
+    for index, record in enumerate(originals):
+        source = tmp_path / f"original-{index}.jsonl"
+        source.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        sources.append({"cache_path": str(source),
+                        "cache_sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
+        rows.append({"sample_hash": record["sample_hash"], "source_index": index,
+                     "source_line": 1, "source_record_sha256": _hash(record)})
+    new_hash = _hash("merged-prepared")
+    records = [{**record, "prepared_data_sha256": new_hash} for record in originals]
+    path = _save(tmp_path, records)
+    manifest = {"schema": "native-precomputed-think-merge-v1",
+                "prepared_data_sha256": new_hash,
+                "cache_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "sources": sources, "records": rows}
+    manifest_path = tmp_path / "merge-manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path, manifest_path, manifest, new_hash, records
+
+
+def test_explicit_merge_preserves_teacher_and_supplied_masks(merged_cache, examples):
+    path, manifest_path, _, digest, records = merged_cache
+    with pytest.raises(ValueError, match="teacher_inconsistent"):
+        load_precomputed_thinks(path, examples, prepared_data_sha256=digest)
+    result = load_precomputed_thinks(path, examples, prepared_data_sha256=digest,
+                                    merge_manifest=manifest_path)
+    for example, record in zip(examples, records):
+        assert result[record["sample_hash"]] == record
+        assembled = validate_record(record, example, prepared_data_sha256=digest)
+        boundary = len(example.question_input_ids) + len(record["token_ids"])
+        assert assembled["labels"][:boundary] == [-100] * boundary
+        assert assembled["labels"][boundary:] == list(example.answer_suffix_labels)
+
+
+@pytest.mark.parametrize("tamper", ["original", "cache", "missing", "line", "row_hash", "binding", "metadata"])
+def test_merge_rejects_changed_source_or_incomplete_provenance(merged_cache, examples, tamper):
+    import hashlib
+
+    path, manifest_path, manifest, digest, records = merged_cache
+    if tamper == "original":
+        original = Path(manifest["sources"][0]["cache_path"])
+        original.write_text(original.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    elif tamper == "cache":
+        manifest["cache_sha256"] = _hash("wrong-cache")
+    elif tamper == "missing":
+        manifest["records"].pop()
+    elif tamper == "line":
+        manifest["records"][0]["source_line"] = 2
+    elif tamper == "row_hash":
+        manifest["records"][0]["source_record_sha256"] = _hash("wrong-record")
+    elif tamper == "binding":
+        manifest["prepared_data_sha256"] = _hash("wrong-prepared")
+    else:
+        records[0]["sampling"]["temperature"] = .7
+        _save(path.parent, records)
+        manifest["cache_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="precomputed_think_merge"):
+        load_precomputed_thinks(path, examples, prepared_data_sha256=digest,
+                                merge_manifest=manifest_path)
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_merge_requires_deterministic_variant_identity(merged_cache, examples, valid):
+    import hashlib
+
+    path, manifest_path, manifest, digest, records = merged_cache
+    row = manifest["records"][0]
+    original_sample = row["sample_hash"]
+    variant = _hash({"schema": "native-merged-example-v1",
+        "original_sample_hash": original_sample,
+        "original_record_sha256": row["source_record_sha256"]}) if valid else _hash("arbitrary-identity")
+    row.update(sample_hash=variant, original_sample_hash=original_sample)
+    records[0]["sample_hash"] = variant
+    changed = [replace(examples[0], provenance={**examples[0].provenance, "sample_hash": variant}), examples[1]]
+    _save(path.parent, records)
+    manifest["cache_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    if valid:
+        loaded = load_precomputed_thinks(path, changed, prepared_data_sha256=digest,
+                                        merge_manifest=manifest_path)
+        assert loaded[variant] == records[0]
+    else:
+        with pytest.raises(ValueError, match="variant_identity_invalid"):
+            load_precomputed_thinks(path, changed, prepared_data_sha256=digest,
+                                    merge_manifest=manifest_path)
 
 
 @pytest.mark.parametrize("field", ["token_ids", "token_ids_sha256", "assembled_sha256", "generated_count"])

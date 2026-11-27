@@ -86,6 +86,33 @@ class TestQwen4DraftHeadCUDA(CustomTestCase):
                 torch.testing.assert_close(output, expected, rtol=0, atol=0)
                 self.check_output(x, output)
 
+    @torch.no_grad()
+    def test_sm120_int8_source_keeps_target_and_private_bf16_rows(self):
+        from sglang.srt.layers.quantization.sm120_dense import quantize_sm120_int8, dequantize_sm120_int8
+        weight, scales = quantize_sm120_int8(self.head.weight)
+        self.head.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.head.register_buffer("sm120_weight_scale", scales)
+        self.head.sm120_group_size = 128
+        original_weight, original_scales = weight.clone(), scales.clone()
+        processor = DraftVocabLogitsProcessor(SimpleNamespace(vocab_size=4096, hidden_size=256), self.head, self.ids)
+        ids = self.ids.cuda()
+        expected_rows = dequantize_sm120_int8(weight, scales).index_select(0, ids)
+        torch.testing.assert_close(processor.selected_weight, expected_rows, rtol=0, atol=0)
+        x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+        operation = lambda: processor._compute_lm_head(x, self.head)
+        for _ in range(3): operation()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph): output = operation()
+        x.neg_()
+        expected = operation().clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        torch.testing.assert_close(self.head.weight, original_weight, rtol=0, atol=0)
+        torch.testing.assert_close(scales, original_scales, rtol=0, atol=0)
+        self.head.sm120_weight_scale = scales.clone()
+        with self.assertRaises(RuntimeError): operation()
+
     def test_target_only_rejection_can_emit_outside_draft_map(self):
         from sglang.kernels.ops.speculative.chain_target_only import chain_speculative_sampling_target_only
         # Draft proposes ID0. Target has all probability on ID4094, which is

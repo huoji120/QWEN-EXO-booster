@@ -249,6 +249,136 @@ def test_startup_contract_rejects_invalid_scales(tmp_path, scale_key, value):
             checkpoint.validate_linear("linear")
 
 
+@pytest.fixture
+def packed_cache_cuda(monkeypatch):
+    """Exercise cache ownership on CPU; this is not CUDA lifetime/parity proof."""
+    state = {"capturing": False, "uploads": [], "waits": [], "events": []}
+
+    class Stream:
+        def wait_event(self, event):
+            state["waits"].append((self, event))
+
+    class Event:
+        def __init__(self):
+            self.stream = None
+            state["events"].append(self)
+
+        def record(self, stream):
+            self.stream = stream
+
+    class Upload:
+        def __init__(self, value):
+            self.value = value
+            self.streams = []
+
+        def to(self, *, device):
+            self.device = device
+            state["uploads"].append(self)
+            return self
+
+        def contiguous(self):
+            assert self.value.is_contiguous()
+            return self
+
+        def record_stream(self, stream):
+            self.streams.append(stream)
+
+    state["stream"] = Stream()
+    state["new_stream"] = Stream
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: state["capturing"])
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: state["stream"])
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+
+    def attach(checkpoint):
+        # Validate using real CPU tensors before replacing only the upload boundary.
+        for prefix in ("linear0", "linear1", "linear2"):
+            checkpoint.validate_linear(prefix)
+        read = checkpoint.read
+        monkeypatch.setattr(checkpoint, "read", lambda name: Upload(read(name)))
+
+    state["attach"] = attach
+    return state
+
+
+@pytest.mark.parametrize("cache_bytes", [0, 12, 13, 26])
+def test_packed_cache_cpu_byte_bounds_and_clear(tmp_path, packed_cache_cuda, cache_bytes):
+    tensors = {}
+    for i in range(3):
+        tensors.update(_nvfp4(f"linear{i}"))
+    checkpoint = _checkpoint(tmp_path, tensors, packed_cache_bytes=cache_bytes)
+    state = packed_cache_cuda
+    try:
+        state["attach"](checkpoint)
+        for i in range(3):
+            uploaded = checkpoint._cuda_tensors(f"linear{i}", torch.device("cuda:0"))
+            # 8 packed bytes + 1 FP8 scale byte + 4 FP32 global-scale bytes.
+            assert [value.value.numel() * value.value.element_size() for value in uploaded] == [8, 1, 4]
+            for suffix, value in zip(("weight", "weight_scale", "weight_scale_2"), uploaded):
+                expected = tensors[f"linear{i}.{suffix}"]
+                assert value.value.dtype == expected.dtype
+                assert torch.equal(value.value.reshape(-1).view(torch.uint8),
+                                   expected.reshape(-1).view(torch.uint8))
+                assert value.streams == [state["stream"]]
+            count = min(i + 1, cache_bytes // 13)
+            assert checkpoint.device_cache_info()["bytes"] == count * 13
+            assert checkpoint.device_cache_info()["entries"] == count
+        assert len(state["uploads"]) == 9
+        checkpoint.clear_device_cache()
+        assert checkpoint.device_cache_info() == {
+            "bytes": 0, "limit_bytes": cache_bytes, "entries": 0, "device": "None"}
+    finally:
+        checkpoint.close()
+
+
+def test_packed_cache_cpu_lru_hit_stream_handoff_and_device_change(tmp_path, packed_cache_cuda):
+    tensors = {}
+    for i in range(3):
+        tensors.update(_nvfp4(f"linear{i}"))
+    with _checkpoint(tmp_path, tensors, packed_cache_bytes=26) as checkpoint:
+        state = packed_cache_cuda
+        state["attach"](checkpoint)
+        device = torch.device("cuda:0")
+        first_stream = state["stream"]
+        first = checkpoint._cuda_tensors("linear0", device)
+        checkpoint._cuda_tensors("linear1", device)
+        ready = state["events"][0]
+        assert ready.stream is first_stream
+        state["stream"] = state["new_stream"]()
+        assert checkpoint._cuda_tensors("linear0", device) is first
+        assert len(state["uploads"]) == 6
+        assert state["waits"] == [(state["stream"], ready)]
+        assert all(value.streams == [first_stream, state["stream"]] for value in first)
+        checkpoint._cuda_tensors("linear2", device)
+        assert list(checkpoint._packed_cache) == ["linear0", "linear2"]
+        checkpoint._cuda_tensors("linear0", torch.device("cuda:1"))
+        assert list(checkpoint._packed_cache) == ["linear0"]
+        assert len(state["uploads"]) == 12
+        assert checkpoint.device_cache_info()["bytes"] == 13
+    assert checkpoint.device_cache_info()["entries"] == 0
+
+
+def test_packed_cache_cpu_capture_rejection_and_mutation_detection(tmp_path, packed_cache_cuda):
+    tensors = {}
+    for i in range(3):
+        tensors.update(_nvfp4(f"linear{i}"))
+    with _checkpoint(tmp_path, tensors, packed_cache_bytes=26) as checkpoint:
+        state = packed_cache_cuda
+        state["attach"](checkpoint)
+        checkpoint._cuda_tensors("linear0", torch.device("cuda:0"))
+        before = checkpoint.device_cache_info()
+        state["capturing"] = True
+        with pytest.raises(RuntimeError, match="does not support CUDA graph capture"):
+            checkpoint._cuda_tensors("linear1", torch.device("cuda:1"))
+        assert checkpoint.device_cache_info() == before
+        assert len(state["uploads"]) == 3
+        state["capturing"] = False
+        with (tmp_path / "weights.safetensors").open("ab") as source:
+            source.write(b"\0")
+        with pytest.raises(ValueError, match="changed after validation"):
+            checkpoint.decode_linear("linear0", "cuda:0", torch.float32)
+        assert len(state["uploads"]) == 3
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA codec validation")
 @pytest.mark.parametrize("codec", ["nvfp4", "fp8_e4m3", "fp8_e5m2", "bf16"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -316,3 +446,232 @@ def test_cuda_eviction_and_cross_stream_backward_redecode(tmp_path, cache_bytes)
     assert checkpoint.device_cache_info()["bytes"] == 0
     with pytest.raises(RuntimeError, match="closed"):
         checkpoint.decode_linear("linear0", "cuda", torch.float32)
+
+
+def _routed_fixture(root, num_experts=3):
+    tensors = {}
+    for expert in range(num_experts):
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            prefix = f"experts.{expert}.{projection}"
+            values = _nvfp4(prefix, scale=1.0, global_scale=0.01 * (expert + 1))
+            values[prefix + ".weight"] = values[prefix + ".weight"].repeat(16, 1)
+            values[prefix + ".weight_scale"] = values[prefix + ".weight_scale"].repeat(16, 1)
+            tensors.update(values)
+    return _checkpoint(root, tensors)
+
+
+@pytest.mark.parametrize("num_experts", [3, 512])
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_routed_lora_zero_increment_sparse_gradients_and_adam(tmp_path, checkpointed, num_experts):
+    from torch.utils.checkpoint import checkpoint as recompute
+
+    with _routed_fixture(tmp_path, num_experts) as source:
+        experts = FrozenCheckpointExperts(source, "experts", num_experts, 16, 16)
+        x = torch.linspace(-0.5, 0.5, 32).reshape(2, 16).requires_grad_()
+        routes = torch.tensor([[0, 2, 0, 2, 0, 2, 0, 2, 0, 2]] * 2)
+        weights = torch.linspace(0.01, 0.2, 20).reshape(2, 10).requires_grad_()
+        baseline = experts(x, routes, weights)
+        baseline.sum().backward()
+        baseline_x_grad, baseline_weight_grad = x.grad.clone(), weights.grad.clone()
+        x.grad = weights.grad = None
+        experts.attach_lora(4, 8.0, device="cpu")
+        assert len(list(experts.parameters())) == num_experts * 3 * 2
+        assert len({p.data_ptr() for p in experts.parameters()}) == num_experts * 3 * 2
+        with pytest.raises(ValueError, match="already_attached"):
+            experts.attach_lora(4, 8.0, device="cpu")
+        before = {name: p.detach().clone() for name, p in experts.named_parameters()}
+        optimizer = torch.optim.Adam(experts.parameters(), lr=1e-3)
+        result = (recompute(experts, x, routes, weights, use_reentrant=False)
+                  if checkpointed else experts(x, routes, weights))
+        torch.testing.assert_close(result, baseline, rtol=0, atol=0)
+        result.sum().backward()
+        torch.testing.assert_close(x.grad, baseline_x_grad, rtol=0, atol=0)
+        torch.testing.assert_close(weights.grad, baseline_weight_grad, rtol=0, atol=0)
+        assert experts.active_lora_experts == {0, 2}
+        for expert, projections in enumerate(experts.lora_experts):
+            for adapter in projections.values():
+                assert adapter.scale == 2.0
+                if expert not in (0, 2):
+                    assert adapter.lora_A.grad is None and adapter.lora_B.grad is None
+                else:
+                    assert adapter.lora_A.grad is not None and not adapter.lora_A.grad.any()
+                    assert adapter.lora_B.grad is not None and adapter.lora_B.grad.any()
+                    assert torch.isfinite(adapter.lora_B.grad).all()
+        optimizer.step()
+        for name, p in experts.named_parameters():
+            if int(name.split(".")[1]) not in (0, 2):
+                assert torch.equal(p, before[name]) and p not in optimizer.state
+            else:
+                assert optimizer.state[p]["step"].item() == 1
+        experts.zero_grad(set_to_none=True)
+        experts.active_lora_experts.clear()
+        with torch.no_grad():
+            experts(x, routes, weights)
+        assert experts.active_lora_experts == set()
+        experts(x, torch.ones(2, 1, dtype=torch.long), weights[:, :1]).sum().backward()
+        optimizer.step()
+        assert experts.active_lora_experts == {1}
+        assert all(state["step"].item() == 1 for state in optimizer.state.values())
+
+
+def test_routed_lora_nonzero_matches_explicit_projection_reference(tmp_path):
+    with _routed_fixture(tmp_path) as source:
+        experts = FrozenCheckpointExperts(source, "experts", 3, 16, 16)
+        experts.attach_lora(4, 8.0, device="cpu")
+        with torch.no_grad():
+            for projections in experts.lora_experts:
+                for adapter in projections.values():
+                    adapter.lora_B.copy_(torch.arange(64).reshape(16, 4).sin() * 0.01)
+        x = torch.linspace(-0.5, 0.5, 32).reshape(2, 16).requires_grad_()
+        routes = torch.tensor([[2, 0, 2], [0, 2, 0]])
+        weights = torch.tensor([[0.2, 0.3, 0.5], [0.1, 0.6, 0.3]], requires_grad=True)
+        actual = experts(x, routes, weights)
+        ref_x = x.detach().clone().requires_grad_()
+        ref_weights = weights.detach().clone().requires_grad_()
+        ref_parameters = {name: p.detach().clone().requires_grad_() for name, p in experts.named_parameters()}
+
+        def project(value, expert, part):
+            base = F.linear(value, source.decode_linear(f"experts.{expert}.{part}", "cpu", torch.float32))
+            a = ref_parameters[f"lora_experts.{expert}.{part}.lora_A"]
+            b = ref_parameters[f"lora_experts.{expert}.{part}.lora_B"]
+            return base + F.linear(F.linear(value, a), b) * 2
+
+        expected = ref_x * 0 + ref_weights.sum() * 0
+        for expert in (0, 2):
+            tokens, slots = torch.where(routes == expert)
+            selected = ref_x.index_select(0, tokens)
+            intermediate = F.silu(project(selected, expert, "gate_proj")) * project(selected, expert, "up_proj")
+            value = project(intermediate, expert, "down_proj") * ref_weights[tokens, slots, None]
+            expected.index_add_(0, tokens, value)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        actual.square().sum().backward()
+        expected.square().sum().backward()
+        torch.testing.assert_close(x.grad, ref_x.grad)
+        torch.testing.assert_close(weights.grad, ref_weights.grad)
+        for name, p in experts.named_parameters():
+            if p.grad is None:
+                assert ref_parameters[name].grad is None
+            else:
+                torch.testing.assert_close(p.grad, ref_parameters[name].grad)
+
+
+def test_routed_lora_config_keeps_legacy_metadata_and_canonical_order():
+    from qwen_exo_booster.native_mid_lora import MidLoraConfig, _targets
+
+    for rank, modules in ((8, ("down_proj",)), (32, ("down_proj",)),
+                          (32, ("gate_proj", "up_proj", "down_proj"))):
+        config = MidLoraConfig(rank=rank, target_modules=modules)
+        config.validate(48)
+        assert "routed_rank" not in config.to_dict() and "routed_alpha" not in config.to_dict()
+        assert ("target_modules" in config.to_dict()) == (len(modules) > 1)
+    config = MidLoraConfig(first_layer=16, last_layer=17, rank=32, alpha=16,
+                           target_modules=("gate_proj", "up_proj", "down_proj"), routed_rank=4)
+    config.validate(48)
+    assert config.to_dict()["routed_rank"] == 4 and config.to_dict()["routed_alpha"] == 8.0
+    targets = _targets(config)
+    assert len(targets) == 2 * 3 + 2 * 512 * 3
+    assert targets[:6] == [f"model.layers.{i}.mlp.shared_expert.{p}" for i in (16, 17)
+                            for p in config.target_modules]
+    assert targets[6:] == [f"model.layers.{i}.mlp.experts.{e}.{p}" for i in (16, 17)
+                           for e in range(512) for p in config.target_modules]
+    from dataclasses import replace
+    for changes in ({"routed_rank": 1}, {"routed_rank": True}, {"routed_alpha": float("nan")},
+                    {"routed_alpha": 4}, {"target_modules": ("down_proj",)}):
+        with pytest.raises(ValueError, match="routed"):
+            replace(config, **changes).validate(48)
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_routed_lora_native_suffix_schema_activity_roundtrip(tmp_path, checkpointed):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from qwen_exo_booster.native_mid_lora import (
+        MidLoraConfig, _targets, build_persistent_mid_lora, collect_prefix,
+    )
+    from qwen_exo_booster.native_ple_training_backend import _tiny_native_ple_fixture
+
+    with _tiny_native_ple_fixture() as (_, model, ids, history, _):
+        model.eval()
+        model.requires_grad_(False)
+        model.gradient_checkpointing_disable()
+        config = MidLoraConfig(first_layer=1, last_layer=1, rank=32, alpha=16,
+                               target_modules=("gate_proj", "up_proj", "down_proj"),
+                               routed_rank=4, gradient_checkpointing=checkpointed)
+        state = collect_prefix(model, ids, first_layer=1, ple_history=history)
+        with torch.no_grad():
+            baseline = model.forward_hidden(ids, ple_history=history, ple_mode="off")
+        suffix = build_persistent_mid_lora(model, config)
+        try:
+            tensors = suffix._adapter_tensors()
+            assert suffix.target_names == _targets(config, model.config.num_experts)
+            assert list(tensors) == [target + part for target in suffix.target_names
+                                     for part in (".lora_A", ".lora_B")]
+            assert [id(p) for p in suffix.adapter_parameters()] == [id(p) for p in tensors.values()]
+            assert {id(p) for p in model.parameters() if p.requires_grad} == {id(p) for p in tensors.values()}
+            with torch.no_grad():
+                torch.testing.assert_close(suffix.forward_hidden(state), baseline, rtol=0, atol=0)
+            suffix.zero_grad(set_to_none=True)
+            assert suffix.active_parameter_names() == set(tensors) - suffix.optional_parameter_names()
+            suffix.loss(state, ids, chunk_size=3).backward()
+            active = suffix.active_parameter_names()
+            assert active - (set(tensors) - suffix.optional_parameter_names())
+            for name, p in tensors.items():
+                assert (p.grad is not None) == (name in active)
+                if p.grad is not None:
+                    assert torch.isfinite(p.grad).all()
+            assert all(p.grad is None for p in model.parameters() if not p.requires_grad)
+            metadata = suffix._adapter_metadata()
+            assert metadata["schema"] == "native-mid-lora-shared-routed-v5-fp32-block8"
+            with torch.no_grad():
+                for name, p in tensors.items():
+                    if name.endswith("lora_B"):
+                        p.fill_(0.001)
+            path = tmp_path / "adapter.safetensors"
+            suffix.save_adapter(path)
+            saved = {name: p.detach().clone() for name, p in tensors.items()}
+            with torch.no_grad():
+                for p in tensors.values():
+                    p.zero_()
+            suffix.load_adapter(path)
+            assert all(torch.equal(p, saved[name]) for name, p in tensors.items())
+            with safe_open(path, framework="pt", device="cpu") as source:
+                saved_metadata = json.loads(source.metadata()["native_mid_lora"])
+            for bad_kind in ("schema", "config", "targets", "missing", "shape", "nonfinite"):
+                bad_metadata = json.loads(json.dumps(saved_metadata))
+                bad_tensors = {name: p.clone() for name, p in saved.items()}
+                key = next(name for name in saved if ".experts." in name)
+                if bad_kind == "schema":
+                    bad_metadata["schema"] = "native-mid-lora-shared-mlp-v4-fp32-block8"
+                elif bad_kind == "config":
+                    bad_metadata["config"]["routed_alpha"] = 4
+                elif bad_kind == "targets":
+                    bad_metadata["targets"].reverse()
+                elif bad_kind == "missing":
+                    del bad_tensors[key]
+                elif bad_kind == "shape":
+                    bad_tensors[key] = bad_tensors[key][:1].contiguous()
+                else:
+                    bad_tensors[key].fill_(float("nan"))
+                bad_path = tmp_path / f"bad-{bad_kind}.safetensors"
+                save_file(bad_tensors, bad_path, metadata={"native_mid_lora": json.dumps(bad_metadata)})
+                with pytest.raises(ValueError, match="adapter"):
+                    suffix.load_adapter(bad_path)
+                assert all(torch.equal(p, saved[name]) for name, p in tensors.items())
+            suffix.zero_grad()
+            assert all(p.grad is None for p in tensors.values())
+            assert suffix.active_parameter_names() == set(tensors) - suffix.optional_parameter_names()
+        finally:
+            suffix.close()
+
+
+def test_routed_lora_cpu_verification_entrypoint():
+    from qwen_exo_booster.native_mid_lora import verify_tiny_mid_lora_backward
+
+    report = verify_tiny_mid_lora_backward(
+        target_modules=("gate_proj", "up_proj", "down_proj"), rank=32, alpha=16,
+        routed_rank=4, routed_alpha=8.0)
+    assert report["adapter_schema"] == "native-mid-lora-shared-routed-v5-fp32-block8"
+    assert report["route_evidence_gradients_verified"]
+    assert report["active_adapter_parameters"] > 6
+    assert report["original_gradients"] == 0
+    assert report["original_weights_unchanged"] and report["adapter_roundtrip_exact"]

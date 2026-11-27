@@ -267,11 +267,13 @@ CUDA 单阶段、非 speculative 调度在后台 prefill 分块边界交替让�
 
 未合并 LoRA 可作为固定模型 profile 运行：在独立模型目录的 `config.json` 中设置 `qwen_exo_runtime_lora`，字段为 `schema: 1`、adapter 的 `name`、相对模型目录的 `path`、以及 `file_hashes`（`adapter_config.json` 与 `adapter_model.bin` 或 `adapter_model.safetensors` 的 SHA-256）。不修改原始权重；使用硬链接组织 checkpoint 时，不得原地修改链接文件。配置内容参与模型指纹，adapter 哈希在启动时校验。`service_launcher` 自动加载单个 adapter，TokenizerManager 在批处理规范化前给所有外部与内部请求绑定该 adapter；禁止请求另一个 adapter，以及动态加载/卸载绕过 profile 身份。更换 adapter 要切换 profile 并重启，原生状态重新构建，不能沿用另一 adapter 的 GDN/KV。已验证单卡 Dense Qwen 的原始底模在线 FP8 + 独立 rank-4 LoRA、FlashInfer、六请求 Decode Graph 捕获；这不是量化精度或模型能力提升证明。
 
-Flash-Next 原生中层训练检查点使用独立的 `qwen_exo_native_mid_lora` profile，不走通用 PEFT 加载器。schema 为 `1`，声明 `name`、绝对路径 `adapter_path` / `base_profile`、`adapter_sha256`、`base_config_sha256`、`base_index_sha256`，以及检查点元数据中的 `base_identity`。候选目录必须使用原始权重分片的硬链接和独立 config；除该字段外不得改变底模配置。当前仅支持 TP=PP=1、48 层 Qwen4Exp 主模型第 16–31 层的非融合 `shared_expert.down_proj`，rank=8、alpha=16。启动时验证完整 FP32 adapter，并以 FP32 计算残差、转回 BF16 后缩放相加；不修改原始权重，也不注入 MTP draft。所有推理路径共享固定残差，拒绝请求另选 adapter、动态 LoRA 和原地权重更新。更换检查点须切换 profile、重启并重建对应原生状态；draft 词表映射须重新绑定候选 config 哈希，但保留 token IDs。真实验证覆盖普通/流式 Responses、六行生成、零生成评分和 target/draft Decode Graph 捕获；训练 W4A16 与线上量化路径仍有差异，这些检查不证明质量提升。
+Flash-Next 原生中层训练检查点使用独立的 `qwen_exo_native_mid_lora` profile，不走通用 PEFT 加载器。schema 为 `1`，声明 `name`、绝对路径 `adapter_path` / `base_profile`、`adapter_sha256`、`base_config_sha256`、`base_index_sha256`，以及检查点元数据中的 `base_identity`。候选目录必须使用原始权重分片的硬链接和独立 config；除该字段及经过校验的 SM120 执行标记外，不得改变底模配置。支持 TP=EP=PP=1、48 层 Qwen4Exp 主模型第16–31层：v2/rank8 与 v3/rank32 保留旧共享 down-only，v4 增加共享 gate/up/down，v5 另加全部512个路由专家 gate/up/down 的 rank4/alpha8。共享分支 alpha16；其他组合明确拒绝。rank32 按训练时相同的四个 rank8 块顺序计算并相加，B 块在启动时连续打包，不能替换成一次 rank32 GEMM。启动时验证完整 FP32 adapter，并以 FP32 计算残差、转回 BF16 后缩放相加；共享 gate/up 残差写入合并投影对应半区，发生在 SiLU／乘法之前。路由专家保留原始 NVFP4 权重，使用 BF16 解码权重、FP32 计算和完整 gate/up/down LoRA 的独立推理路径，不重新量化合并，也不注入 MTP draft。所有推理路径共享固定残差，拒绝请求另选 adapter、动态 LoRA 和原地权重更新。更换检查点须切换 profile、重启并重建对应原生状态；draft 词表映射须重新绑定候选 config 哈希，但保留 token IDs。真实验证覆盖普通/流式 Responses、六行生成、零生成评分和 target/draft Decode Graph 捕获；训练 W4A16 与线上量化路径仍有差异，这些检查不证明质量提升。
 
 原生 adapter 为显式可选：加载后的外层配置没有 `qwen_exo_native_mid_lora` 时，不访问本地 adapter profile，普通 Hugging Face 模型 ID 保持可用；字段存在但格式无效、缺少 QWEN-EXO 隔离或磁盘声明消失时明确拒绝。
 
 测试模型本身时，可在启动环境设置 `QWEN_EXO_MEMORY_ENABLED=0` 后重启，临时关闭服务端记忆工具、提示／人格／Cognition 注入、记忆 GDN 初始化、自动反思／摘要／dream 和压缩服务。默认 `1`；仅接受 `0`/`1`。该开关不关闭 QWEN-EXO 运行时、固定 LoRA、普通会话历史或正常前缀缓存，客户端工具仍可调用；管理接口和已有记忆文件保留。`/qwen-exo/status` 的 `memory_enabled` 与各服务状态反映实际生效值，持久化服务配置仍保留恢复时的偏好。改回 `1` 并重启即可恢复；开关不是热切换，A/B 测试请新开会话，客户端已发送的旧记忆文本不会被自动删除。
+
+`SGLANG_ENABLE_QSA_COMPACT_PREFILL=1` 启用小 query／长 NVFP4 prefix 的选中 KV 并集 staging；`SGLANG_ENABLE_QSA_DENSE_PREFILL=1` 启用完整因果选集下的 dense FlashAttention。不满足条件时保持原 sparse 路径，开关开启不代表每个请求都命中。当前 SM120 FA4 安装还需要 cp.async kernel 的 `use_tma_O=False`、256 维 Q/K/V 使用不超 99 KiB 的 tile，并关闭不兼容的 packed-GQA ragged epilogue。依赖修复位于安装环境的 `flash_attn/cute/flash_fwd.py` 与 `interface.py`，不在仓库源码树内；重新安装依赖后必须重新验证。GPU 检查应覆盖非单位 NVFP4 scale、host/GPU 混合 KV、prefix 因果边界和 compact scratch 复用；组件通过不等于端到端提速证明。
 
 ### 可选 Engram 外挂表
 
@@ -301,6 +303,8 @@ QSA 仅接收无 padding、无缓存的完整因果窗口；非因果／非连�
 
 ### Flash-Next 中间层 LoRA：准备与受控实验
 
+已采集 Agent 轨迹的组相对训练使用独立入口 `prepare_agent_grpo.py` / `train_agent_grpo.py`，不运行采样或自动评分。默认三题各十条、每条完整原生轨迹最多 30,000 tokens；须提供真实每轮 token IDs、旧 logprob 与独立评分。只有旧策略重放概率门禁通过后才允许一次批次级 LoRA 更新（clipped objective＋sampled KL），不会把终局奖励按切片重复累加。支持先一题试点；模型/参考 adapter 显式绑定，默认仅 CPU 校验，真实训练需双重授权。完整格式、可复制给采集端和评审端的提示、命令及尚未验证的线上概率/32K容量边界见 [原生 Agent GRPO 契约](docs/native_agent_grpo_rollouts.md)。
+
 `PYTHONPATH=python /path/to/isolated/python scripts/qwen_exo/prepare_mid_lora.py --profile PROFILE --output PRIVATE_PLAN` 默认只做 CPU 配置／原生 checkpoint 清单检查，计划为 **32768 tokens、batch 1、零起始层号 16–31（含两端）**，rank 8、alpha 16；输出必须位于源码目录外。它不读取语料、不加载真实完整主模型、不分配 GPU、不安装包、不改在线服务，也不自动训练；`--start-training` 会明确拒绝。
 
 加 `--verify-code` 可运行合成小型原生混合 checkpoint 的 CPU 检查：完整 HC 前缀状态与完整前向的一致性、经过上层冻结 suffix 和分块 LM loss 的 LoRA 梯度、冻结参数／原始文件不变，以及 adapter 保存／重载。只在每个选定层的 `mlp.shared_expert.down_proj` 上添加 adapter；router、routed experts、其他主模型权重、PLE、reader 和 LM head 全部冻结，32–47 层仍须传递输入梯度。零初始化 B 时 A 的初始梯度为零是正常的；检查不执行 optimizer step。缓存需要完整四分支 HC 和对应因果／PLE 状态，不能只保存混合后的 2560 维 hidden；仅对相同输入和初始状态的新序列复用，不支持 recurrent／KV 续接。
@@ -309,11 +313,67 @@ QSA 仅接收无 padding、无缓存的完整因果窗口；非因果／非连�
 
 `prepare_mid_lora_self_think.py --profile PROFILE --source REPAIRED_JSONL --output PRIVATE_DATA` 用真实 tokenizer/Jinja 为每个 assistant 目标保留完整因果前缀，去掉源 assistant Think，先预留完整答案与边界，再分配 Think 预算；总长度不超过 32768，不截断标准答案，不拼接脱离上下文的工具结果。任务根分组隔离 train/heldout；超长样本明确排除，实验采样上限不会截短完整准备索引。`--verify-only --output PRIVATE_RECEIPT` 是不占 GPU 的模板、答案隔离、mask 和边界检查。
 
+针对已有推理轨迹的完整上下文 SFT，Python 准备接口 `prepare_example(..., preserve_history_reasoning=True)` 可显式保留当前目标之前的原始文本思考及全部工具结果；当前目标的原始 Think 仍由 supplied cache 单独监督，未来消息不进入输入。默认清理策略和 32768 预算不变；只有该完整历史模式可显式准备至 131072，超预算目标保留在排除记录，不以隐藏正文或截断凑合。数据范围变更通过显式 dataset transfer 保留父 checkpoint 的 Adam/RNG，并重置新数据游标。
+
 `run_mid_lora_experiment.py` 提供 `--mode verify-cpu|capacity|experiment`。真实 GPU 需要 `--authorize-gpu`，优化器更新还需要 `--authorize-training --data PREPARED_JSONL`。实验从同一零 adapter 比较底座、空 Think 的答案 SFT、自生成 Think 的答案 SFT；两种训练使用相同模板、相同接受样本和相同更新数。生成函数只接收问题 token，按当前 adapter 每样本重新生成 Think；未闭合或越界的 Think 被拒绝。重放时问题和 Think 的 labels 为 `-100`，但整个 suffix 的 Think 计算保持 autograd，使答案 loss 可经过其状态回传。普通反向不穿过离散采样；没有 GRPO、Think token loss 或线上 adapter 接入。
+
+长序列 SFT 必须显式使用 `--long-context`，配合 `--query-chunk-size`、`--execution-checkpoint-group-size` 与 `--offload-checkpoints-runtime`。它仅适用于完整 v5 adapter＋Adam、固定 supplied Think 和关闭评测／生成的训练；内存执行策略不修改 checkpoint 中的规范 LoRA 配置。未启用时仍拒绝超过 32768 的实际序列。`check_long_context_training.py` 是独立、需授权的数值／容量验收入口，支持短序列原生重复对照、完整长序列前后向及测试更新；其产物不得部署或当作正式续训状态。配置上限与 CPU 检查不代表 64K／128K 已通过真实 GPU 验收。
+
+真实 RTX PRO 6000 96GB 上，完整 shared32＋routed4 v5 adapter 的 65536-token／2048-supervised-token SFT 容量检查已完成前向、反向、测试更新及精确 Adam/RNG 保存重载：单层 checkpoint＋CPU 卸载、query chunk128、packed cache1024MiB，峰值已分配约65.3GiB。两层一组的64K重计算曾 OOM，因此不能把更大的分组当作更省显存；128K尚未完成容量验收。GPU attention 回归7项和完整4K原生重复/分块对照通过既定门槛；loss一致，梯度存在原生重复本身也有的浮点噪声，不宣称逐位一致。实现固定 CUDA BF16 efficient-SDPA 前向及其已测舍入边界，完整历史仍参与梯度；内存有界不等于计算量变成线性，也不等于真实任务效果提升。
+
+持续训练的 CPU 激活卸载使用 pageable 内存（`save_on_cpu(pin_memory=False)`）。锁页分配器会跨不同序列长度缓存大块内存：实测旧路径在样本间保留的共享/锁页驻留量从64GiB增长至107.5GiB，不能用单次容量通过证明长期稳定。隔离 GPU 对照确认 pageable 卸载保留相同 loss、梯度及一次 Adam 更新，并避免该锁页缓存累积；代价是同步拷贝可能变慢。诊断需同时记录进程 RSS/匿名/共享内存、cgroup 事件、训练阶段和已提交检查点；`-9` 只证明 SIGKILL，零 cgroup OOM 计数不能判定外部信号发送者。监控心跳不是训练进度，不应盲目循环重启。
 
 训练分支仅支持 `--arms self_think_sft`，或按 `self_think_sft ordinary_sft` 顺序执行匹配对照；单独 ordinary 或倒序配置会在模型分配前拒绝，避免使用尚未产生的接受样本集合。
 
 共享专家 LoRA 的 A/B 参数与 Adam 状态使用 FP32，残差结果仍保持底座激活精度；这降低 BF16 小更新舍入风险，但不保证 MoE 路由或行为不会退化。路由权重冻结不等于路由选择不变，因此报告同时保留每层专家计数与逐 token 路由哈希。FP32 adapter 使用独立版本元数据，旧 dtype／身份不匹配的文件明确拒绝。
+
+离线训练入口另支持 `--target-modules gate_proj up_proj down_proj --rank 32 --alpha 16 --first-layer 16 --last-layer 31`。目标必须是 gate/up/down 标准顺序的非空子集，扩展目标仅接受 rank32；默认仍为旧 down-only。扩展 adapter 使用严格的 `native-mid-lora-shared-mlp-v4-fp32-block8` 元数据与 `config.target_modules`，目标顺序为层号递增、层内 gate/up/down，每个目标依次 A/B。rank32 保留四个 rank8 块的有序 FP32 残差求和，然后转换底座 dtype 并乘 alpha/rank，不替换为单个 rank32 GEMM。新增 B 为零；旧 down-only rank8 v2 与 rank32 block8 v3 元数据保持不变，不能把旧非 block8 rank32 文件冒充 v3。`--mode verify-cpu` 配合上述 targets/rank 会额外准备小型原生三投影梯度、零 B、保存／重载检查；不等于真实 GPU／上线验证。
+
+扩展参数的 Adam 出生时间使用状态文件 `progress.parameter_step_offsets` 的完整参数名映射：恢复、每次保存和最终检查要求 `parameter.step = optimizer_session_step - offset`。原 down 参数 offset=0；例如会话 Adam 第1243步新增 gate/up 时，其 step=0、动量／方差为零、offset=1243，后续检查点继续保存该偏移，不伪造新参数已经训练1243步。缺少映射的历史状态按全零偏移处理，显式映射缺项或越界则拒绝。权重／状态迁移必须独立准备，运行入口不会静默扩展旧文件。
+
+可选 `--routed-rank 4 --routed-alpha 8` 在所选16–31层的全部512个 routed experts 的 gate/up/down 增加独立 FP32 LoRA，保留共享三投影 rank32/alpha16，router 与底座仍冻结。v5 元数据严格区分该扩展；参数顺序为全部共享目标在前，再按层／专家／gate-up-down 排列 routed A/B。不物化全专家批量梯度：只有实际执行路由的专家应有梯度，未执行者必须 `grad=None`，Adam 权重、动量、方差和年龄均不更新；已执行专家缺梯度仍报错。
+
+v5 状态另保存完整 `parameter_birth_steps` 与仅 routed 参数的 `parameter_inactive_steps`，要求 `offset = birth + inactive` 且 `Adam step = session step - offset`。共享 down 的0、gate/up 的1243偏移保持不变；例如在会话1696新增 routed 参数时，出生1696、Adam0、动量零，未选中一次才增加一次 inactive/offset。梯度有限性与最大值汇总避免逐专家 GPU 主机同步，裁剪仍使用原 L2 数学。
+
+`--restart-dataset-epoch` 仅允许与父状态相同的 prepared SHA、相同固定 Think 缓存及数值配置，要求新游标0，不能与 `--transfer-dataset` 同用。它重置本轮 accepted-index 列表而不是模型或 Adam；每个新检查点的 `dataset_epoch` 保存轮次、父状态路径／SHA、adapter SHA、父游标与累计／会话步数，继续普通断点恢复时保留这些来源。新增专家和重放轮次不等于训练已开始：仍需受控窗口中的真实零增量、选中／未选中更新与恢复、短序列及32K GPU 资源门禁，以及首个真实数据更新证据；没有服务加载器变更或自动部署。
+
+`prepare_routed_mid_lora.py --parent-receipt PRIVATE_PARENT_RECEIPT --output PRIVATE_OUTPUT` 在 CPU 上校验并保留已归档 v4 权重、Adam 和 RNG，生成 v5 新专家 A／零 B、Adam0 及独立参数年龄元数据。`verify_routed_mid_lora_gpu.py --root PRIVATE_ROOT --authorize-gpu` 另外需要匹配 root 的批准文件，先验证零增量 logits 和 router 不变，再执行256 token及实际最长32K样本的 forward/backward/Adam 检查；测试更新丢弃，不写入正式训练进度。512专家×16层的三投影 rank4 新增314,572,800参数，不能只按每token的Top10估计优化器和检查点大小。保持最近10份＋每100次新更新＋最终检查点时，须在启动前计算磁盘余量，保留所有历史父检查点。
+
+`--attention-rank 16 --attention-alpha 16` 在完整 v5 MLP adapter 上追加同层段 Attention/GDN 投影，使用 `native-mid-lora-attention-gdn-v6-fp32-block8`。全注意力层为 q/k/v/o（q 包含输出门控），GDN 为 in_proj_qkv、in_proj_z、in_proj_a、in_proj_b、out_proj；不训练离散 QSA indexer、卷积、A_log/dt_bias、router、HC、PLE 或 LM head。`prepare_attention_mid_lora.py --parent-adapter V5 --parent-state STATE --output PRIVATE_DIR` 只在 CPU 上迁移：保留旧参数／Adam／RNG／数据游标，新增参数按目标名确定性初始化 A、B 与动量为零、Adam 年龄为0；不重放已完成样本。随后从迁移后的成对文件恢复，显式传入上述两个 CLI 参数。
+
+GDN 的 TP 拓扑校验读取 `layer.linear_attn.attn_tp_size`；外层 decoder 没有该字段不代表分片。上线验收比较实际服务配置，允许 `applied_at`／`healthy_at` 随正常启动更新；候选启动异常或自动回退到其他模型时应立即停止，避免新 draft map 与旧模型混用。
+
+原生 v6 推理的兼容融合不合并或重新量化 LoRA 权重：共享 MLP 保留原 INT8 gate/up/down 投影，将 gate/up 的 LoRA 收尾与 SwiGLU 融合；GDN 适配层保留原 gated RMSNorm 和主投影，将两块 rank8 的 FP32 和、BF16 转换／缩放／残差加法融合。自定义 hook、非标准 activation dispatch 或不支持的布局走原始路径，不能跳过额外行为。通用 `disable_shared_experts_fusion` 仍用于控制把 shared expert 并入 packed MoE 的另一条路径，不能据此判断原生 shared-LoRA 融合是否执行。
+
+路由专家推理按规模选择保持原精度的路径：1–8行使用合并 gate/up A、主投影和 epilogue 的 decode 实现；64–1024行使用 GPU 直方图／前缀和／scatter 分组，每个专家小组共享解码后的权重，缺失行不计算。9–63行及更大调用保留有界64-token分块路径，避免小批量分组开销或无界工作区。所有路径保留原 NVFP4、LoRA 插入位置、BK256 FP32 归约顺序、BF16 边界及稳定专家归约，不依赖 CPU 读取路由、不合并或重新量化权重。`verify_routed_decode_fast.py` 与 `benchmark_native_routed_prefill.py` 分别检验真实权重、重复／padding／偏斜路由以及改变输入后的图回放；实际收益以完整请求测量为准。
+
+SM120 关闭 TF32 时，无梯度、连续二维输入另可合并 LoRA 的 A 投影，B 投影仍按原 rank8 块计算并保持 FP32 求和顺序：Attention/GDN 的 rank16 仅接纳1–8行与精确1024行；共享 MLP 的 rank32 接纳1–8行，精确1024行仅接纳 gate/up，down 保留原路径。其他形状、设备、TF32 或有梯度调用不使用该合并。路由 decode 的 SiLU 与乘法共用一个内核，但两次 BF16 舍入均保留。更宽专家分组、打包读取、循环展开及复杂 down 融合不因理论上减少工作就自动启用；须通过实际权重的零差异、图回放和完整请求性能验收。
+
+磁盘 PLE 的 Qwen4 可显式试用 `QWEN_EXO_QWEN4_EXPERIMENTAL_BREAKABLE_PREFILL=1`、`QWEN_EXO_CUDA_GRAPH_BACKEND_PREFILL=breakable`、`QWEN_EXO_CUDA_GRAPH_BS_PREFILL="128 256 512 1024"`。这是分段 prefill graph，不是 full-prefill graph：当前仅接纳单请求、普通 target EXTEND、精确 token bucket；动态 PLE/QSA/attention 保留 eager break，draft prefill、多请求混合、非精确桶和不支持的诊断／多模态请求保持 eager。EAGLE target 的 Mamba tracking 三字段必须分配并刷新，PLE 缓存 checkpoint 不能只更新 working slot。
+
+启用 Observer 的请求保持 eager prefill，即使没有附加 span 或诊断数据；不能因图捕获跳过该请求的 prefill 观察和后续 decode 观察槽初始化。
+
+数值验收分别记录组件误差、相同路径重复性、图状态与真实请求结果。现有 routed MoE 计算可能产生同路径重复差异；不能将冻结 routed 输出的诊断证明称为整机逐位等价，也不能只凭图捕获成功宣称速度提升。性能结果必须来自移除诊断插桩后的实际运行路径。
+
+`verify_attention_mid_lora_gpu.py --root PRIVATE_ROOT --authorize-gpu` 比较真实 v5/v6 的零增量 logits，验证256/4K/8K和完整近64K样本的新增投影梯度与测试 Adam 更新；测试更新丢弃，不能当作正式训练步。v6 推理同时要求新加载器与 GDN 公共输入投影回调：融合 QKVZ/BA 后应用增量，适配层关闭融合 norm/output 以取得真实归一化输入，其他层保留融合；因此可能增加推理开销。CPU 检查不替代实际 GPU 容量、完整在线生成或任务质量验收。
+
+CPU 迁移入口为 `scripts/qwen_exo/prepare_expanded_mid_lora.py --adapter OLD_ADAPTER --training-state OLD_STATE --adapter-sha256 OLD_ADAPTER_SHA --state-sha256 OLD_STATE_SHA --output PRIVATE_DIR --seed 193`，输出 `initial.safetensors`、`initial.training.pt` 和 `receipt.json`，不加载主模型、不执行优化器更新、不修改旧文件。新增初始化与状态迁移不代表训练已开始；v4/v5 推理要求相应的完整加载器及路由专家内核通过 GPU 检查；仅准备完成不授权部署，旧加载器仍应拒绝不支持的格式。
+
+`verify_expanded_mid_lora_gpu.py --root PRIVATE_PREPARATION_ROOT --authorize-gpu` 只用于另行批准后的隔离 GPU 窗口，还要求该目录下匹配 root 的 `gpu-approval.json` 显式声明 `authorized: true`。它不控制服务、不训练、不部署；加载真实旧／新 adapter 比较零增量 logits，并对256/4K/8K/32K长度执行梯度与显存检查。没有参数或授权文件时，在加载模型前拒绝。此门禁脚本的存在不是已经通过 GPU 验证的证据。
+
+训练包装器要求 `native-mid-lora-capacity-v1` 容量绑定：已测 adapter SHA、完整拓扑与底模身份、精度／checkpoint／offload／QSA／缓存策略、物理 GPU UUID 与硬件属性、完整固定缓存数据 SHA，以及已测最大序列长度。只有 backward 的共享分支检查明确不证明 Adam 容量，旧版仅 `passed:true` 回执不能授权训练。同拓扑后续权重须提供显式、哈希匹配的恢复伴随文件；更换数据或执行策略需重新提供匹配验收。该门禁不保证启动时仍有足够空闲显存。包装器使用训练器同一解析器的最终参数值核对数据授权和游标，显式排除样本不计作已完成更新或无效 loss。
+
+`--fixed-loss-diagnostic-limit 16` 从同一 seed 的训练排列固定选择前16个样本，使用原 prepared／固定 Think cache 的完整 tokens 和 labels，在加载初始 adapter 后、恢复 RNG 前测量 before，在训练更新后测量 after；复用现有 teacher-forced loss，不生成 Think、不改变监督目标。事件记录样本来源／哈希、token-label SHA、有效 token 数、零起点半开监督 label 区间（因果移位排除位置0）及 loss 差值，不输出 token 内容。它是有训练重叠的同例诊断，不是 heldout 泛化、执行成功率或思考质量证明；原 answer-only heldout NLL 保持不变。混合历史教师／已有推理来源须显式使用 `--precomputed-think-manifest`，其 SHA 纳入训练状态恢复绑定。以上均为离线准备能力；准备不授权占用 GPU、训练、停服或重启。
+
+显式批准的单轮训练可用 `run_expanded_mid_lora_training.py` 托管 trainer、每30秒 loss 快照与本轮检查点清理。`mid_lora_checkpoint_retention.py` 只处理该训练目录中已发布事件且 SHA 验证通过的 adapter＋Adam 成对文件，保留最近10份、相对于本轮初始 step 每100次更新的里程碑，以及始终属于最近窗口的最终检查点；不会删除历史目录、未发布文件或 partial，删除意图和完成记录落盘。固定样本评测可选：`--fixed-loss-diagnostic-limit 0 --fixed-loss-interval-seconds 0` 完全跳过基线和同例评测，直接训练；非零 limit 配合 interval 才会定时评测。监控独立持续写入 `monitor-history.jsonl`、`monitor-latest.json`，启动约8小时后写入训练趋势快照 `eight-hour-loss.json`，不触发额外推理、不停止训练；不同样本的 loss 不是同例前后对照。GPU-window plan 的显式 `restore_serving: false` 保留用户要求的不自动恢复推理策略，独立 watchdog 仍负责终止孤立训练进程；`service_already_stopped: true` 只接受 supervisor 明确为 STOPPED 的已释放服务。
+
+严格限定训练来源时，在 `gpu-approval.json` 中设置 `approved_data_sha256`；包装器在创建 trainer 前核对 `--data` 的完整文件 SHA，不符即拒绝。原始目录白名单、文件／行号与来源哈希应另存私有验收记录。`retention_initial_step` 可显式指定里程碑计数起点；未指定时使用本次 `--initial-optimizer-steps`。换数据集要使用独立输出目录、明确的 dataset-transfer 和新数据游标0；保留指定父检查点的权重／Adam，不把旧数据游标直接套到新数据。
+
+`gpu-approval.json` 可显式指定正整数 `retention_keep_recent` 和 `retention_milestone_every`（默认10和100）。只保留最新完整对时，可将里程碑间隔设为超过本轮更新数；历史父断点和独立初始迁移断点不在清理范围。包装器记录 trainer PID 与 `/proc` starttime，避免暂停／监控误认复用的 PID。
+
+混合缓存 manifest 使用 `native-precomputed-think-merge-v1`，绑定合并 prepared/cache SHA，并逐条指向保留的原缓存路径、文件 SHA、物理行号与记录 SHA。加载时验证原记录，原则上只允许重绑 prepared SHA；同一目标存在不同的真实 Think 时，通过原 sample hash 与原记录 SHA 派生显式 variant identity，禁止无依据改名或重写教师身份／token／mask。未提供 manifest 时仍拒绝混合教师。`summarize_mid_lora_loss.py --events EVENTS_JSONL --output PRIVATE_JSON` 输出全局和最近20/100步的样本均值、监督 token 加权均值，并按 source SHA＋监督策略分组；忽略尚未写完的末行，非有限 loss 单独报错计数。这些不同样本的训练统计不能替代固定样本 before/after，也不能混淆 answer-only 与 Think+answer loss。
+
+离线 trainer 默认使用磁盘索引 prepared Sequence／固定 Think Mapping：GPU 加载前逐行验证完整数据、profile、split、原始子集一致性、缓存 digest／来源 manifest；内存只保留行位置和哈希，train／heldout 切片及固定 loss cases 均按需读入，不重写或截断 token／label，不改变 seed、排列、cursor、Adam／RNG。旧 eager API 保留供对照。请求行读取时再次核验文件身份及行 SHA。训练生成 token 完整保存在 `events.jsonl`，常驻 report 仅保留 token hash／数量；heldout 回放 token 仅按显式 heldout limit 保留，limit0 不加载 tokenizer。`--packed-cache-mib` 默认256，必须为正整数，加载后设置 native checkpoint 的 packed expert 缓存上限并写入 receipt；它仅是性能设置，不进入数值 resume 配置，不改变 FP32 累加、rank32 顺序 block8 或监督策略。更大缓存是否更快需要同一完整更新的实际基准证明。
 
 默认解码可用 fresh 完整前向；`--generation-mode native-cache` 只在 tiny 与当前实际前缀通过 fresh/cached logits 和 greedy 一致性门禁后启用。缓存仅存在于一次 no-grad 生成，原生 NGram/GDN/QSA 状态不跨样本或 adapter 版本复用；训练仍是 fresh 全序列。持久训练模式保留冻结下层以支持下一次生成，其显存不能套用释放下层的准备估算。每次 optimizer step 保存独立 adapter，以及同名 `.training.pt` 优化器状态：包含 AdamW 参数组、动量／方差／步数、参数顺序、Torch CPU/CUDA 与 Python/NumPy RNG、下一数据游标、数据 SHA 和训练参数，并绑定 adapter SHA。两份文件持久化后才发布带状态 SHA 的 checkpoint 事件；不要把孤立 adapter 或 `.partial` 当成完整恢复点。CPU 实测保存／恢复后的下一 AdamW 更新与不中断路径逐位一致。仅指定 `--initial-adapter --initial-optimizer-steps --start-sample-index` 是 adapter-only warm-start；额外指定 `--resume-training-state COMPANION` 才恢复优化器和 RNG，当前限单独的 `self_think_sft` arm。恢复前校验 adapter／数据 SHA、底模路径、训练配置、参数顺序、Adam 超参数／张量／步数和数据游标；CUDA RNG 设备数也必须一致，失败不回退到重新初始化。累计 adapter 步数、延续的 Adam 步数和本次新增更新数分开记录，旧检查点不覆盖。这是训练状态恢复能力，不是跨硬件或不同内核的逐位复现承诺。
 
@@ -464,6 +524,8 @@ python scripts/qwen_exo/prepare_draft_vocab_map.py \
 
 输入是已审查的整数 ID 数组；工具去重排序、补齐 special token，并记录来源文件 SHA256；可用 `--source-url`、`--source-revision` 添加来源信息。输出默认禁止覆盖，配置或 tokenizer 变化需重新准备。97,800 行、hidden=2560 的 BF16 副本额外占用 500,736,000 bytes，**不是释放目标 Head 显存**；需给初始化和 Graph 留出空间。启用后在线 disk/distributed/tensor/IPC 权重更新在修改目标前被拒绝；换 checkpoint 要重启并重建选行快照。CPU 回归只验证映射、目标权重不变、全宽输出和启用边界；`test/registered/kernels/test_qwen4_draft_head.py` 与 `test/registered/jit/benchmark/bench_qwen4_draft_head.py` 是独立 GPU 验收入口。尚无该实验的整模型加速保证：须另测接受率、每验证步耗时、实际 tokens/s、Graph/overlap 和目标词表外输出，不能把减少的词表行数当作提速百分比。
 
+SM120 fast profile 的 INT8 目标 Head 也可生成该快照：按块选取 INT8 行及其 BF16 存储的 scale，计算时提升到 FP32 相乘，再转为独立 BF16 草稿行；不改变目标 INT8 权重或 scale，也不生成整张 BF16 目标词表。源权重或 scale 被替换、修改后必须重建，不能继续使用旧快照。
+
 压缩 QSA 的 `draft_extend_cuda_graph=false` 是动态接受长度的能力边界，MTP 草稿 extend 保持 eager；目标 TARGET_VERIFY 和草稿 decode 捕获 full Graph。QSA 不导入未使用的 DeepSeek DSV4/FlashMLA 依赖。MTP LM head 的 `enable_dp_lm_head` 来自运行 `ServerArgs`，不是 `ParallelContext` 字段。
 
 js4090 的真实组合验收：固定空闲单请求、相同原生 prompt、温度 0、强制 128 token，原 eager 总耗时 `10.412s`（TTFT `0.237s`，decode `12.48 token/s`）；full Graph + 原生 MTP 两次为 `1.397s`/`1.209s`（decode `105.52`/`121.86 token/s`）。MTP 草稿接受率 `0.644`/`0.699`，每次验证输出长度 `2.909`/`3.122`；真实日志有 `cuda graph: True`。这是固定短请求的组合收益，不是 Graph/MTP 独立归因，也不是所有任务或 200K 长窗吞吐承诺；混合精度下前后及重复生成非逐 token 一致，不宣称 bit-exact。
@@ -502,7 +564,7 @@ Responses 会话关联优先已验证的 `previous_response_id`／压缩 lineage
 | 截断 proposal＋exact RS | 草稿按自身温度／top-k／top-p 产生并保留真实完整词表 q；target 按 p/q 与 residual 验证。无静态 hot map，词表仍为 248320。 |
 | GDN／Top-K／Sampling | 小行数 gated RMSNorm＋输出投影融合、sorted Top-K≤64；设备端证明 cutoff ties 完整时使用稀疏 verify，否则完整词表回退，不用固定“多留 8 个”冒充严格覆盖。 |
 
-每个串行目标 CUDA Graph 为所有 routed 层复用一份私有 MoE arena，不为每层重复分配；不同 graph／stream 不共享控制计数器。preset 要求 SM120 PRO6000 resident-grid 几何、BF16 激活、TP/EP/PP/DP=1、untied head、无 LoRA／CPU expert paging。原有 host KV、磁盘 PLE、上下文与并发上限不因 preset 被压到两路。精确 RS 保持的是**该 INT8/W4A16 目标的分布**，不恢复量化前目标。
+每个串行目标 CUDA Graph 为所有 routed 层复用一份私有 MoE arena，不为每层重复分配；不同 graph／stream 不共享控制计数器。preset 要求 SM120 PRO6000 resident-grid 几何、BF16 激活、TP/EP/PP/DP=1、untied head，不支持通用运行时 LoRA 或 CPU expert paging；启动时绑定的原生完整 LoRA 可使用独立 fast profile。原有 host KV、磁盘 PLE、上下文与并发上限不因 preset 被压到两路。精确 RS 保持的是**该 INT8/W4A16 目标的分布**，不恢复量化前目标。
 
 Marlin 加载按专家在原 packed 存储内重排权重／FP8 scale，不累积整层输出后再 `stack`；不分配仅 FlashInfer 消费的 swizzled scale 副本。PLE 加载结束即释放参数索引，避免闭包循环将已被 INT8 替换的 BF16 参数保留到 GC。HC 的大行数 BF16 回退仍保留，不将其误当作无用副本删除。显式 JSON Graph 配置先归一化，再执行磁盘 PLE／CPU expert paging 的 Graph 兼容性检查。
 
@@ -515,6 +577,8 @@ PYTHONPATH=python python scripts/qwen_exo/build_sm120_profile.py \
 ```
 
 权重硬链接但不改字节；config 和可编辑 metadata 独立复制。新 config 参与模型指纹，必须重建该模型的 KV/GDN 状态。选择该模型后，`service_launcher` 在托管设置之后派生 `--qwen-exo-sm120-fast`、Marlin、原生 EAGLE 3/1/4 与 exact-RS／threshold=1 的耦合参数；不能只给原模型附加一个 fast flag 来绕过指纹隔离。
+
+原生 LoRA 的 fast profile 继续绑定原训练基座的 config/index SHA 与完整 adapter SHA；只允许独立、经过校验的 SM120 执行标记作为基座 config 比较的例外，不能借此修改模型结构、权重或 adapter。Marlin 仍是 MoE 后端；不能将 fast 理解为换掉 Marlin，也不能把目标 INT8 数值等同于原精度。LoRA 专家的原有 prefill 路径仍可能成为瓶颈，须分别报告冷 prefill、缓存命中首 token 和持续 decode，不能只凭 fast 标记宣称全链路加速。
 
 验证已从离线编译推进到真实 PRO6000：sampling 7 项、INT8 dense 3 项、GDN 94 项、HC 7 项、MoE 8 项及 QSA state 5 项 GPU 检查通过；MoE 重排与原实现逐位一致，覆盖不同 Graph／stream 的私有 scratch。147 组小行数 INT8 MMA／replay 与 FP32 累加 oracle 在原容差内一致；9 组大行数回退保持原 BF16 cuBLAS 行为，不把其 reduction rounding 差异冒充 MMA 错误。Graph 参数校验及 PLE／scale 的最新 CPU 回归另通过 32 项、81 个 subtests，3 项 CUDA-only 跳过。
 

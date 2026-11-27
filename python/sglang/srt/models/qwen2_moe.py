@@ -211,6 +211,12 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
+        if getattr(self.gate_up_proj, "_qwen_exo_native_mid_lora", None) is not None:
+            from qwen_exo_booster.native_shared_lora import try_native_shared_lora
+
+            fused = try_native_shared_lora(self, x)
+            if fused is not None:
+                return fused
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)

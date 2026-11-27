@@ -207,6 +207,9 @@ if _is_npu:
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
+    # Native adapters require this common boundary, not bypassable Linear hooks.
+    _qwen_exo_native_attention_input_contract = 1
+
     def __init__(
         self,
         config: Qwen3_5TextConfig,
@@ -660,6 +663,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
             hidden_states
         )
+        native_input = getattr(self, "_qwen_exo_native_attention_input", None)
+        if native_input is not None:
+            projected_states_qkvz, projected_states_ba = native_input(
+                hidden_states, projected_states_qkvz, projected_states_ba
+            )
 
         if (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
@@ -709,6 +717,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out_pad = torch.zeros_like(z)
             core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
             core_attn_out = core_attn_out_pad
+        # Native adapters preserve norm/base GEMMs and fuse only their residual
+        # epilogue. Unsupported contracts keep the ordinary module hook below.
         if self._sm120_fused_output:
             output = try_fused_gdn_output(
                 core_attn_out,

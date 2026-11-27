@@ -13,7 +13,10 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     should_apply_lm_head_quant_method,
 )
-from sglang.srt.layers.quantization.sm120_dense import is_sm120_int8_linear
+from sglang.srt.layers.quantization.sm120_dense import (
+    dequantize_sm120_int8,
+    is_sm120_int8_linear,
+)
 
 _MAX_MAP_BYTES = 8 * 1024 * 1024
 _SCHEMA = "qwen4-draft-vocab-v1"
@@ -178,13 +181,27 @@ class DraftVocabLogitsProcessor(LogitsProcessor):
         self._source_data_ptr = weight.data_ptr()
         self._source_stride = weight.stride()
         self._source_device = weight.device
+        scale = lm_head.sm120_weight_scale if is_sm120_int8_linear(lm_head) else None
+        self._source_scale = weakref.ref(scale) if scale is not None else None
+        self._source_scale_version = _tensor_version(scale) if scale is not None else None
+        self._source_scale_ptr = scale.data_ptr() if scale is not None else None
+        self._source_scale_stride = scale.stride() if scale is not None else None
         # Independent, nonpersistent snapshots cannot be restored from an old
         # state_dict whose rows refer to a different target checkpoint.
         ids = token_ids.to(device=weight.device, copy=True)
         self.register_buffer("token_ids", ids, persistent=False)
-        self.register_buffer(
-            "selected_weight", weight.detach().index_select(0, ids), persistent=False
-        )
+        if scale is None:
+            selected = weight.detach().index_select(0, ids)
+        else:
+            # Keep only independent BF16 selected rows. Chunk conversion so a
+            # large vocabulary never materializes a second full FP32 head.
+            selected = torch.empty((ids.numel(), self.hidden_size),
+                                   dtype=torch.bfloat16, device=weight.device)
+            for start in range(0, ids.numel(), 4096):
+                subset = ids[start:start + 4096]
+                selected[start:start + subset.numel()].copy_(dequantize_sm120_int8(
+                    weight.detach().index_select(0, subset), scale.detach().index_select(0, subset)))
+        self.register_buffer("selected_weight", selected, persistent=False)
 
     def _validate_scale(self):
         scale = self.logit_scale
@@ -198,28 +215,35 @@ class DraftVocabLogitsProcessor(LogitsProcessor):
 
     def _validate_head(self, lm_head):
         weight = getattr(lm_head, "weight", None)
+        fast_int8 = is_sm120_int8_linear(lm_head)
         if (
             not isinstance(weight, torch.Tensor)
-            or weight.dtype != torch.bfloat16
+            or weight.dtype != (torch.int8 if fast_int8 else torch.bfloat16)
             or weight.layout != torch.strided
             or weight.device.type not in ("cpu", "cuda")
             or tuple(weight.shape) != (self.vocab_size, self.hidden_size)
             or not weight.is_contiguous()
         ):
-            raise ValueError("Draft vocabulary head requires a full-width contiguous resident BF16 weight")
+            raise ValueError("Draft vocabulary head requires full-width contiguous BF16 or validated SM120 INT8 weights")
         if (
-            is_sm120_int8_linear(lm_head)
-            or should_apply_lm_head_quant_method(lm_head, getattr(lm_head, "quant_method", None))
+            (not fast_int8 and should_apply_lm_head_quant_method(lm_head, getattr(lm_head, "quant_method", None)))
             or hasattr(lm_head, "set_lora")
             or hasattr(lm_head, "apply_lora")
             or getattr(lm_head, "bias", None) is not None
         ):
-            raise ValueError("Draft vocabulary head does not support active quantization, LoRA, or bias")
+            raise ValueError("Draft vocabulary head does not support this quantization, LoRA, or bias")
 
     def _compute_lm_head(self, hidden_states, lm_head, embedding_bias=None):
         self._validate_head(lm_head)
         self._validate_scale()
         weight = lm_head.weight
+        scale = getattr(lm_head, "sm120_weight_scale", None)
+        if self._source_scale is not None:
+            if (scale is not self._source_scale() or _tensor_version(scale) != self._source_scale_version
+                    or scale.data_ptr() != self._source_scale_ptr or scale.stride() != self._source_scale_stride):
+                raise RuntimeError("Draft vocabulary source scales changed; rebuild the selected rows")
+        elif scale is not None:
+            raise RuntimeError("Draft vocabulary source quantization changed; rebuild the selected rows")
         if (
             lm_head is not self._source_head()
             or weight is not self._source_weight()

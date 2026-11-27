@@ -6,6 +6,7 @@ continues to identify the original prepared file when that set is filtered.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -206,9 +207,79 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _validate_merge_manifest(manifest_path, cache_path, records, prepared_data_sha256):
+    """Prove every rebound row against its hash-bound original cache, streaming."""
+    def digest(path):
+        with Path(path).open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    try:
+        manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"),
+                              object_pairs_hook=_json_object)
+        if (not isinstance(manifest, dict)
+                or manifest.get("schema") != "native-precomputed-think-merge-v1"
+                or manifest.get("prepared_data_sha256") != prepared_data_sha256
+                or manifest.get("cache_sha256") != digest(cache_path)):
+            raise ValueError("precomputed_think_merge_binding_invalid")
+        sources, rows = manifest.get("sources"), manifest.get("records")
+        if not isinstance(sources, list) or not sources or not isinstance(rows, list):
+            raise ValueError("precomputed_think_merge_manifest_invalid")
+        wanted = [{} for _ in sources]
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("precomputed_think_merge_row_invalid")
+            sample = _require_digest(row.get("sample_hash"))
+            source, line = row.get("source_index"), row.get("source_line")
+            if (sample in seen or sample not in records or type(source) is not int
+                    or not 0 <= source < len(sources) or type(line) is not int
+                    or line < 1 or line in wanted[source]):
+                raise ValueError("precomputed_think_merge_row_invalid")
+            seen.add(sample)
+            original_sample = row.get("original_sample_hash")
+            if original_sample is not None:
+                _require_digest(original_sample)
+            wanted[source][line] = (sample, _require_digest(row.get("source_record_sha256")), original_sample)
+        if seen != records.keys() or any(not requested for requested in wanted):
+            raise ValueError("precomputed_think_merge_coverage_invalid")
+        for source, requested in zip(sources, wanted):
+            if not isinstance(source, dict) or not isinstance(source.get("cache_path"), str):
+                raise ValueError("precomputed_think_merge_source_invalid")
+            original_path = Path(source["cache_path"])
+            if (not original_path.is_absolute()
+                    or digest(original_path) != _require_digest(source.get("cache_sha256"))):
+                raise ValueError("precomputed_think_merge_source_digest_mismatch")
+            found = set()
+            with original_path.open(encoding="utf-8") as stream:
+                for line_number, line in enumerate(stream, 1):
+                    if line_number not in requested:
+                        continue
+                    sample, expected_digest, original_sample = requested[line_number]
+                    original = json.loads(line, object_pairs_hook=_json_object)
+                    if not isinstance(original, dict) or _hash(original) != expected_digest:
+                        raise ValueError("precomputed_think_merge_original_record_mismatch")
+                    if original_sample is not None:
+                        variant = _hash({"schema": "native-merged-example-v1",
+                            "original_sample_hash": original_sample,
+                            "original_record_sha256": expected_digest})
+                        if original.get("sample_hash") != original_sample or sample != variant:
+                            raise ValueError("precomputed_think_merge_variant_identity_invalid")
+                        original["sample_hash"] = sample
+                    _require_digest(original.get("prepared_data_sha256"))
+                    original["prepared_data_sha256"] = prepared_data_sha256
+                    if original != records[sample]:
+                        raise ValueError("precomputed_think_merge_record_changed")
+                    found.add(line_number)
+            if found != requested.keys():
+                raise ValueError("precomputed_think_merge_original_record_missing")
+    except (OSError, UnicodeError):
+        raise ValueError("precomputed_think_merge_source_unreadable") from None
+
+
 def load_precomputed_thinks(path: str | Path, examples: Iterable[PreparedExample], *,
-                           prepared_data_sha256: str) -> dict[str, dict[str, Any]]:
-    """Load JSONL with exact coverage and one immutable teacher binding.
+                           prepared_data_sha256: str,
+                           merge_manifest: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load exact coverage with one binding, or an explicitly proven source merge.
 
     Shaping budgets may differ per sample. Neither a filtered examples list nor
     its ordering changes the caller-supplied original prepared-data digest.
@@ -242,7 +313,7 @@ def load_precomputed_thinks(path: str | Path, examples: Iterable[PreparedExample
                 validate_record(record, expected[sample_hash], prepared_data_sha256=prepared_data_sha256)
                 binding = ((record["schema"], record["source_sha256"]) if record["schema"] == "native-supplied-think-v1"
                            else (record["schema"], *(record[key] for key in _TEACHER_FIELDS)))
-                if teacher_binding is not None and binding != teacher_binding:
+                if merge_manifest is None and teacher_binding is not None and binding != teacher_binding:
                     raise ValueError("precomputed_think_teacher_inconsistent")
                 teacher_binding = binding
                 records[sample_hash] = record
@@ -250,4 +321,6 @@ def load_precomputed_thinks(path: str | Path, examples: Iterable[PreparedExample
         raise ValueError("precomputed_think_file_unreadable") from None
     if records.keys() != expected.keys():
         raise ValueError("precomputed_think_missing_records")
+    if merge_manifest is not None:
+        _validate_merge_manifest(merge_manifest, path, records, prepared_data_sha256)
     return records

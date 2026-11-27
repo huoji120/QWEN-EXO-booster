@@ -57,6 +57,8 @@ def terminate(pid, started):
 
 
 def restore(plan):
+    if plan.get('restore_serving', True) is False:
+        return {'restored': True, 'inference_left_stopped': True, 'policy': 'explicit_no_auto_restart'}
     result = subprocess.run(plan['supervisor'] + ['start', 'qwen'], capture_output=True, text=True, timeout=180)
     deadline = time.monotonic() + plan.get('recovery_seconds', 1200)
     while time.monotonic() < deadline:
@@ -95,7 +97,14 @@ def run(plan_path, authorize_stop):
     out = Path(plan['output']).resolve(); out.mkdir(parents=True, exist_ok=False)
     if not plan['stages'] or any(not stage.get('argv') for stage in plan['stages']):
         raise ValueError('Empty execution plan')
-    if health(plan['health_url']) != 200:
+    already_stopped = plan.get('service_already_stopped', False)
+    if already_stopped:
+        status = subprocess.run(plan['supervisor'] + ['status', 'qwen'],
+                                capture_output=True, text=True, timeout=30)
+        fields = status.stdout.split()
+        if len(fields) < 2 or fields[0] != 'qwen' or fields[1] != 'STOPPED':
+            raise RuntimeError('Explicit stopped-service handoff requires qwen STOPPED')
+    elif health(plan['health_url']) != 200:
         raise RuntimeError('Original service is not healthy; refusing to acquire GPU window')
     config_hashes = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in plan['immutable_config_files']}
     state_path = out / 'state.json'
@@ -113,7 +122,8 @@ def run(plan_path, authorize_stop):
     child = None
     try:
         state.update(phase='stopping_service', stop_requested=True); save(state_path, state)
-        subprocess.run(plan['supervisor'] + ['stop', 'qwen'], check=True, timeout=180)
+        if not already_stopped:
+            subprocess.run(plan['supervisor'] + ['stop', 'qwen'], check=True, timeout=180)
         deadline = time.monotonic() + 90
         while True:
             query = subprocess.run(['nvidia-smi', '--query-gpu=memory.free', '--format=csv,noheader,nounits'],

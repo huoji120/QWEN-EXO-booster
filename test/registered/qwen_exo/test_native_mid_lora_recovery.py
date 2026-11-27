@@ -412,3 +412,51 @@ def test_assembly_rejects_think_and_total_budget_overflow(tokenizer, native_mess
     with pytest.raises(ValueError, match="^assembled_sequence_overflow$"):
         assemble_self_think(replace(example, total_tokens=total - 1), think,
                             adapter_revision="synthetic-adapter", generation_seconds=0.0)
+
+
+def test_complete_sft_preserves_history_without_target_or_future_leakage(tokenizer, native_messages):
+    original = deepcopy(native_messages)
+    result = prepare_example(tokenizer, native_messages, 6, max_think_tokens=64,
+                             preserve_history_reasoning=True)
+    assert result.question_input_ids == _encode(tokenizer, _render(
+        tokenizer, original[:6], thinking=True, generation=True))
+    text = _text(tokenizer, result.question_input_ids)
+    assert "SYNTHETIC_HISTORICAL_THINK" in text
+    assert "SYNTHETIC_NATIVE_OUTPUT" in text
+    assert "SYNTHETIC_TARGET_THINK" not in text
+    assert "SYNTHETIC_TARGET_ANSWER" not in text
+    assert "SYNTHETIC_FUTURE_USER" not in text
+    assert example_from_record(example_to_record(result)) == result
+    assert native_messages == original
+
+
+def test_complete_sft_rejects_overflow_instead_of_hiding_history(tokenizer, native_messages):
+    original = deepcopy(native_messages)
+    result = prepare_example(tokenizer, native_messages, 6, max_think_tokens=64,
+                             min_think_tokens=64, preserve_history_reasoning=True)
+    limit = len(result.question_input_ids) + len(result.answer_suffix_ids) + 63
+    with pytest.raises(ValueError):
+        prepare_example(tokenizer, native_messages, 6, total_tokens=limit,
+                        max_think_tokens=64, min_think_tokens=64,
+                        preserve_history_reasoning=True)
+    assert native_messages == original
+
+
+def test_long_complete_sft_requires_preserved_history_and_keeps_all_tokens(tokenizer):
+    messages = [{"role": "user", "content": "synthetic " * 40000},
+                {"role": "assistant", "content": "Synthetic target."}]
+    with pytest.raises(ValueError):
+        prepare_example(tokenizer, messages, 1, max_think_tokens=4)
+    with pytest.raises(ValueError):
+        prepare_example(tokenizer, messages, 1, total_tokens=65536, max_think_tokens=4)
+    result = prepare_example(tokenizer, messages, 1, total_tokens=65536,
+                             max_think_tokens=4, preserve_history_reasoning=True)
+    assert len(result.question_input_ids) > 32768
+    assert result.question_input_ids == _encode(tokenizer, _render(
+        tokenizer, messages[:1], thinking=True, generation=True))
+    assert example_from_record(example_to_record(result)) == result
+    malformed = example_to_record(result)
+    malformed["provenance"] = {k: v for k, v in malformed["provenance"].items()
+                               if k != "history_reasoning_policy"}
+    with pytest.raises(ValueError):
+        example_from_record(malformed)

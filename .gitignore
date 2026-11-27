@@ -297,6 +297,12 @@ internal-docs/
 
 
 # QWEN-EXO local runtime and experiment outputs
+/scratch/
+/checkpoints/
+/training-data/
+*.safetensors
+*.training.pt
+**/grpo-batch.json
 /.qwen_exo_*
 /qwen-exo-native-bank-smoke.json
 /qwen_exo_score_bias_server_sync.tar.gz

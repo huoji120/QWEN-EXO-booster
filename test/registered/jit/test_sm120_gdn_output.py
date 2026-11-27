@@ -102,9 +102,68 @@ def test_graph_shared_scratch_lifetime(weights):
             torch.testing.assert_close(actual, expected, atol=0.015, rtol=0.02)
 
 
+@pytest.mark.parametrize("rows", [1, 4, 8, 9, 128, 1024])
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+@torch.no_grad()
+def test_native_lora_epilogue_preserves_norm_and_base(weights, rows, activation):
+    from qwen_exo_booster.native_attention_lora_serving import ProjectionResidual, _linear_hook
+    from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm
+    from sglang.srt.layers.quantization.sm120_dense import apply_sm120_int8_linear
+    from unittest.mock import patch
+
+    norm_weight, weight, scale, _ = weights
+    core = torch.randn(rows * 48, 128, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn_like(core)
+    a = torch.randn(16, 6144, device="cuda", dtype=torch.float32) * .02
+    b = torch.randn(2560, 16, device="cuda", dtype=torch.float32) * .02
+    adapter = ProjectionResidual(a, b, .375, "out_proj", ("fixture", "0" * 64))
+    norm = RMSNorm(128, eps=1e-6, device="cuda", dtype=torch.bfloat16, activation=activation)
+    norm.weight.copy_(norm_weight)
+    projection = torch.nn.Module()
+    projection.weight, projection.bias = weight, None
+    projection._qwen_exo_native_attention_residual = adapter
+    projection.register_forward_hook(_linear_hook, with_kwargs=True)
+    if scale is not None:
+        projection.sm120_weight_scale, projection.sm120_group_size = scale, 128
+    projection.forward = lambda x: (
+        apply_sm120_int8_linear(projection, x) if scale is not None else F.linear(x, weight), None)
+
+    def dispatch():
+        return try_fused_gdn_output(core, gate, norm, projection, enabled=True,
+                                    tp_size=1, projection_is_unquantized=scale is None)
+
+    dispatch()  # Compile and observe before capture.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = dispatch()
+    for _ in range(3):
+        core.normal_()
+        gate.normal_()
+        graph.replay()
+        normalized = norm(core, gate).reshape(rows, 6144)
+        base = projection.forward(normalized)[0]
+        first = F.linear(F.linear(normalized.float(), a[:8]), b[:, :8].contiguous())
+        second = F.linear(F.linear(normalized.float(), a[8:]), b[:, 8:].contiguous())
+        expected = base + (first + second).bfloat16() * .375
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(actual, projection(normalized)[0], atol=0, rtol=0)
+        assert not torch.equal(actual, base)
+    for module in (norm, projection, adapter):
+        handle = module.register_forward_hook(lambda *args: None)
+        try:
+            with patch.object(norm, "forward", side_effect=AssertionError("executed before hook fallback")):
+                assert dispatch() is None
+        finally:
+            handle.remove()
+    del projection._qwen_exo_native_attention_residual
+    projection._qwen_exo_native_attention_residual = object()
+    assert dispatch() is None
+
+
 @pytest.mark.parametrize(
     "rows,overrides",
-    [(9, {}), (10, {}), (1, {"enabled": False}), (1, {"tp_size": 2}),
+    [(0, {}), (9, {}), (10, {}), (128, {}), (1024, {}),
+     (1, {"enabled": False}), (1, {"tp_size": 2}),
      (1, {"norm_before_gate": False}), (1, {"group_size": 64}),
      (1, {"activation": "relu"}), (1, {"norm_bias": True}),
      (1, {"projection_bias": True})],

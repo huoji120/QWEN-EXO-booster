@@ -3,7 +3,8 @@
 This is the native HF W4A16 reference, not a serving W4A4/hot-load integration.
 The prefix collector runs the ordinary native model under no_grad and stops at
 an inter-layer boundary. It is not an optimized online feature-capture hook.
-Only the shared expert down projection is adapted; routed experts stay frozen.
+Shared/routed expert and optional Attention/GDN projection adapters leave native
+base weights, indexer, router, convolution, recurrence parameters and norms frozen.
 No function in this module creates an optimizer or starts a training job.
 """
 from __future__ import annotations
@@ -23,6 +24,10 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from qwen_exo_booster.native_attention_lora_geometry import (
+    ATTENTION_LORA_SCHEMA, attention_projection_seed,
+    attention_projection_shapes, attention_projection_targets,
+)
 from qwen_exo_booster.native_ple_knowledge import NativePLEIdentity, SparseNativePLEDelta
 from qwen_exo_booster.native_ple_training_backend import (
     _checkpoint_contexts,
@@ -32,13 +37,16 @@ from qwen_exo_booster.native_ple_training_backend import (
     load_native_ple_training_model,
 )
 
-_TARGET = "mlp.shared_expert.down_proj"
+_SHARED_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 _ADAPTER_SCHEMA = "native-mid-lora-shared-down-v2-fp32"
+_BLOCK8_SCHEMA = "native-mid-lora-shared-down-v3-fp32-block8"
+_SHARED_MLP_SCHEMA = "native-mid-lora-shared-mlp-v4-fp32-block8"
+_ROUTED_MLP_SCHEMA = "native-mid-lora-shared-routed-v5-fp32-block8"
 
 
 @dataclass(frozen=True)
 class MidLoraConfig:
-    """Inclusive, zero-based layer range; one shared down projection per layer."""
+    """Inclusive layers with append-only shared, routed and Attention/GDN targets."""
 
     first_layer: int = 16
     last_layer: int = 31
@@ -47,6 +55,26 @@ class MidLoraConfig:
     gradient_checkpointing: bool = True
     checkpoint_group_size: int = 1
     offload_checkpoints: bool = False
+    target_modules: tuple[str, ...] = ("down_proj",)
+    routed_rank: int = 0
+    routed_alpha: float = 8.0
+    attention_rank: int = 0
+    attention_alpha: float = 16.0
+
+    def to_dict(self) -> dict:
+        """Keep historical down-only checkpoint config bytes/keys compatible."""
+        result = asdict(self)
+        if self.target_modules == ("down_proj",):
+            del result["target_modules"]
+        else:
+            result["target_modules"] = list(self.target_modules)
+        if not self.routed_rank:
+            del result["routed_rank"]
+            del result["routed_alpha"]
+        if not self.attention_rank:
+            del result["attention_rank"]
+            del result["attention_alpha"]
+        return result
 
     def validate(self, num_layers: int) -> None:
         if (type(self.first_layer) is not int or type(self.last_layer) is not int
@@ -62,10 +90,35 @@ class MidLoraConfig:
             raise ValueError("mid_lora_checkpoint_group_size_invalid")
         if type(self.offload_checkpoints) is not bool:
             raise ValueError("mid_lora_offload_checkpoints_invalid")
+        if (not isinstance(self.target_modules, tuple) or not self.target_modules
+                or self.target_modules != tuple(name for name in _SHARED_PROJECTIONS
+                                                if name in self.target_modules)):
+            raise ValueError("mid_lora_target_modules_invalid")
+        if self.target_modules != ("down_proj",) and self.rank != 32:
+            raise ValueError("mid_lora_shared_mlp_requires_rank32_block8")
+        if type(self.routed_rank) is not int or self.routed_rank not in (0, 4):
+            raise ValueError("mid_lora_routed_requires_rank4_alpha8")
+        if type(self.routed_alpha) not in (int, float) or self.routed_alpha != 8.0:
+            raise ValueError("mid_lora_routed_requires_rank4_alpha8")
+        if self.routed_rank and (self.target_modules != _SHARED_PROJECTIONS or self.rank != 32):
+            raise ValueError("mid_lora_routed_requires_full_shared_rank32")
+        if type(self.attention_rank) is not int or self.attention_rank not in (0, 16):
+            raise ValueError("mid_lora_attention_requires_rank16_alpha16")
+        if type(self.attention_alpha) not in (int, float) or self.attention_alpha != 16.0:
+            raise ValueError("mid_lora_attention_requires_rank16_alpha16")
+        if self.attention_rank and (not self.routed_rank or self.alpha != 16.0):
+            raise ValueError("mid_lora_attention_requires_full_shared_routed")
 
 
-def _targets(config: MidLoraConfig) -> list[str]:
-    return [f"model.layers.{i}.{_TARGET}" for i in range(config.first_layer, config.last_layer + 1)]
+def _targets(config: MidLoraConfig, num_experts: int = 512, layer_types=()) -> list[str]:
+    targets = [f"model.layers.{i}.mlp.shared_expert.{name}"
+               for i in range(config.first_layer, config.last_layer + 1)
+               for name in config.target_modules]
+    if config.routed_rank:
+        targets.extend(f"model.layers.{i}.mlp.experts.{expert}.{name}"
+                       for i in range(config.first_layer, config.last_layer + 1)
+                       for expert in range(num_experts) for name in _SHARED_PROJECTIONS)
+    return targets + attention_projection_targets(config, layer_types)
 
 
 def _zero_delta(identity: NativePLEIdentity, device="cpu") -> SparseNativePLEDelta:
@@ -87,20 +140,29 @@ def inspect_mid_lora_profile(profile, config: MidLoraConfig = MidLoraConfig()) -
     source = IndexedCheckpoint(root)
     try:
         targets = []
-        for target in _targets(config):
-            source_name = "model.language_model." + target[6:] + ".weight"
-            info = source.metadata(source_name)
-            shape = info["shape"]
-            if (len(shape) != 2 or shape[0] != raw["hidden_size"]
-                    or shape[1] != raw["shared_expert_intermediate_size"]
-                    or info["dtype"] not in {"BF16", "F16", "F32"}):
-                raise ValueError(f"mid_lora_target_not_ordinary_shared_projection: {target}")
+        attention_shapes = attention_projection_shapes(config, raw)
+        for target in _targets(config, raw["num_experts"], raw["layer_types"]):
+            source_prefix = "model.language_model." + target[6:]
+            routed = ".mlp.experts." in target
+            info = source.metadata(source_prefix + ".weight")
+            shape = source.linear_shape(source_prefix) if routed else info["shape"]
+            if target in attention_shapes:
+                expected_shape = list(attention_shapes[target])
+            else:
+                expected_shape = [raw["hidden_size"], raw["moe_intermediate_size"] if routed
+                                  else raw["shared_expert_intermediate_size"]]
+                if not target.endswith(".down_proj"):
+                    expected_shape.reverse()
+            if (list(shape) != expected_shape
+                    or (not routed and info["dtype"] not in {"BF16", "F16", "F32"})):
+                raise ValueError(f"mid_lora_target_projection_geometry_invalid: {target}")
             targets.append({"name": target, "shape": list(shape), "dtype": info["dtype"],
-                            "adapter_parameters": config.rank * sum(shape)})
+                            "adapter_parameters": (config.attention_rank if target in attention_shapes
+                                                   else config.routed_rank if routed else config.rank) * sum(shape)})
     finally:
         source.close()
     return {"profile": str(root), "identity": identity.to_dict(),
-            "identity_fingerprint": identity.fingerprint(), "config": asdict(config),
+            "identity_fingerprint": identity.fingerprint(), "config": config.to_dict(),
             "num_hidden_layers": raw["num_hidden_layers"], "hidden_size": raw["hidden_size"],
             "hc_count": raw["hc_count"], "targets": targets,
             "trainable_parameters": sum(t["adapter_parameters"] for t in targets),
@@ -251,25 +313,59 @@ def collect_prefix(reference, input_ids: torch.Tensor, *, first_layer=16,
         _prefix_revision(reference, first_layer), _tensor_versions(values))
 
 
-class SharedDownLoRA(nn.Module):
-    """Ordinary frozen shared projection plus a zero-initialized low-rank update."""
+class SharedProjectionLoRA(nn.Module):
+    """Frozen native projection plus a zero-initialized FP32 low-rank update."""
 
-    def __init__(self, base: nn.Linear, config: MidLoraConfig):
+    def __init__(self, base: nn.Linear, config: MidLoraConfig, *, target_name=None):
         super().__init__()
         if not isinstance(base, nn.Linear) or base.weight.device.type == "meta":
             raise ValueError("mid_lora_target_requires_materialized_native_linear")
         self.base = base.requires_grad_(False)
-        self.scale = float(config.alpha) / config.rank
-        self.lora_A = nn.Parameter(torch.empty(config.rank, base.in_features, device=base.weight.device, dtype=torch.float32))
-        self.lora_B = nn.Parameter(torch.zeros(base.out_features, config.rank, device=base.weight.device, dtype=torch.float32))
-        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        rank = config.attention_rank if target_name is not None else config.rank
+        alpha = config.attention_alpha if target_name is not None else config.alpha
+        self.scale = float(alpha) / rank
+        self.lora_A = nn.Parameter(torch.empty(rank, base.in_features, device=base.weight.device, dtype=torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, rank, device=base.weight.device, dtype=torch.float32))
+        if target_name is None:
+            nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        else:
+            generator = torch.Generator(device="cpu").manual_seed(attention_projection_seed(target_name))
+            initial = torch.empty(rank, base.in_features, dtype=torch.float32, device="cpu")
+            nn.init.kaiming_uniform_(initial, a=math.sqrt(5), generator=generator)
+            with torch.no_grad():
+                self.lora_A.copy_(initial)
+
+    @property
+    def weight(self):
+        """Expose frozen native storage for dtype/device consumers, never merge LoRA."""
+        return self.base.weight
+
+    @property
+    def bias(self):
+        return self.base.bias
+
+    @property
+    def in_features(self):
+        return self.base.in_features
+
+    @property
+    def out_features(self):
+        return self.base.out_features
 
     def forward(self, hidden):
         result = self.base(hidden)
         # FP32 adapters/Adam moments avoid losing small updates in BF16 MoE
         # projections. Preserve the native activation dtype and input gradient.
         with torch.autocast(device_type=hidden.device.type, enabled=False):
-            delta = F.linear(F.linear(hidden.to(self.lora_A.dtype), self.lora_A), self.lora_B)
+            inputs = hidden.to(self.lora_A.dtype)
+            if self.lora_A.shape[0] in (16, 32):
+                # Preserve the inherited rank-8 arithmetic and ordered FP32 sums.
+                delta = F.linear(F.linear(inputs, self.lora_A[:8]), self.lora_B[:, :8].contiguous())
+                for start in range(8, self.lora_A.shape[0], 8):
+                    delta = delta + F.linear(F.linear(inputs, self.lora_A[start:start + 8]),
+                                             self.lora_B[:, start:start + 8].contiguous())
+            else:
+                delta = F.linear(F.linear(inputs, self.lora_A), self.lora_B)
         return result + delta.to(result.dtype) * self.scale
 
 
@@ -289,9 +385,27 @@ class NativeMidLoraSuffix(nn.Module):
             raise ValueError("mid_lora_collect_prefix_before_releasing_reference")
         self.prefix_revision = _prefix_revision(reference, config.first_layer)
         # Validate every target before changing ownership or replacing modules.
-        bases = [reference.get_submodule(name) for name in _targets(config)]
+        shared_targets = [f"model.layers.{i}.mlp.shared_expert.{name}"
+                          for i in range(config.first_layer, config.last_layer + 1)
+                          for name in config.target_modules]
+        attention_targets = attention_projection_targets(config, reference.config.layer_types)
+        attention_shapes = attention_projection_shapes(config, reference.config.to_dict())
+        attention_bases = [reference.get_submodule(name) for name in attention_targets]
+        for name, base in zip(attention_targets, attention_bases):
+            if (not isinstance(base, nn.Linear) or base.weight.device.type == "meta"
+                    or tuple(base.weight.shape) != attention_shapes[name]):
+                raise ValueError(f"mid_lora_target_projection_geometry_invalid: {name}")
+        bases = [reference.get_submodule(name) for name in shared_targets]
         if any(not isinstance(base, nn.Linear) or base.weight.device.type == "meta" for base in bases):
             raise ValueError("mid_lora_target_requires_materialized_native_linear")
+        routed_bases = []
+        if config.routed_rank:
+            from qwen_exo_booster.native_ple_checkpoint import FrozenCheckpointExperts
+            routed_bases = [reference.model.layers[i].mlp.experts
+                            for i in range(config.first_layer, config.last_layer + 1)]
+            if any(not isinstance(base, FrozenCheckpointExperts) or base.lora_experts
+                   or base.num_experts != reference.config.num_experts for base in routed_bases):
+                raise ValueError("mid_lora_target_requires_frozen_checkpoint_experts")
         reference.requires_grad_(False)
         reference.gradient_checkpointing_disable()
         reference.eval()
@@ -301,10 +415,18 @@ class NativeMidLoraSuffix(nn.Module):
         self.native_checkpoint = reference.native_checkpoint
         self.fp32_linear_accumulation = bool(getattr(reference, "_mid_lora_fp32_accumulation", False))
         self.hc_width = reference.config.hc_count * reference.config.hidden_size
-        self.target_names = _targets(config)
+        self.target_names = _targets(config, reference.config.num_experts, reference.config.layer_types)
+        self.attention_target_names = attention_targets
         self._closed = False
-        for global_index, base in zip(range(config.first_layer, config.last_layer + 1), bases):
-            self.layers[global_index - config.first_layer].mlp.shared_expert.down_proj = SharedDownLoRA(base, config)
+        for name, base in zip(shared_targets, bases):
+            parent_name, projection = name.rsplit(".", 1)
+            setattr(reference.get_submodule(parent_name), projection, SharedProjectionLoRA(base, config))
+        for base in routed_bases:
+            base.attach_lora(config.routed_rank, config.routed_alpha, device=self.lm_head.weight.device)
+        for name, base in zip(attention_targets, attention_bases):
+            parent_name, projection = name.rsplit(".", 1)
+            setattr(reference.get_submodule(parent_name), projection,
+                    SharedProjectionLoRA(base, config, target_name=name))
         self._owns_resources = not retain_reference
         if retain_reference:
             # Borrow, do not register a second module tree or copy base tensors.
@@ -346,9 +468,14 @@ class NativeMidLoraSuffix(nn.Module):
 
     def forward_hidden(self, state: CompletePrefixState):
         self._validate_state(state)
+        size = getattr(self, "_execution_checkpoint_group_size", self.config.checkpoint_group_size)
+        offload = getattr(self, "_execution_offload_checkpoints", self.config.offload_checkpoints)
+        if type(size) is not int or not 1 <= size <= self.config.first_layer + len(self.layers):
+            raise ValueError("mid_lora_execution_checkpoint_group_size_invalid")
+        if type(offload) is not bool:
+            raise ValueError("mid_lora_execution_offload_flag_invalid")
         hidden = state.hidden_states
         with _window_context((state.ple_history, "off", None)):
-            size = self.config.checkpoint_group_size
             for start in range(0, len(self.layers), size):
                 group = tuple(self.layers[start:start + size])
                 def run_group(value, group=group):
@@ -356,8 +483,10 @@ class NativeMidLoraSuffix(nn.Module):
                         value = layer(value, **state.layer_kwargs)
                     return value
                 if self.config.gradient_checkpointing and torch.is_grad_enabled():
-                    storage = (torch.autograd.graph.save_on_cpu(pin_memory=True)
-                               if self.config.offload_checkpoints else nullcontext())
+                    # Variable-length checkpoints otherwise retain large pinned
+                    # allocator size classes across samples and exhaust host RAM.
+                    storage = (torch.autograd.graph.save_on_cpu(pin_memory=False)
+                               if offload else nullcontext())
                     with storage:
                         hidden = checkpoint(run_group, hidden, use_reentrant=False,
                                             context_fn=_checkpoint_contexts)
@@ -379,22 +508,64 @@ class NativeMidLoraSuffix(nn.Module):
         return chunked_causal_cross_entropy(self.forward_hidden(state), self.lm_head.weight, labels, chunk_size)
 
     def adapter_parameters(self):
-        for layer in self.layers[:self.config.last_layer - self.config.first_layer + 1]:
-            adapter = layer.mlp.shared_expert.down_proj
+        for adapter in self._adapters():
             yield adapter.lora_A
             yield adapter.lora_B
 
+    def _adapters(self):
+        for layer in self.layers[:self.config.last_layer - self.config.first_layer + 1]:
+            for name in self.config.target_modules:
+                yield getattr(layer.mlp.shared_expert, name)
+        if self.config.routed_rank:
+            for layer in self.layers[:self.config.last_layer - self.config.first_layer + 1]:
+                for expert in layer.mlp.experts.lora_experts:
+                    for name in _SHARED_PROJECTIONS:
+                        yield expert[name]
+        for name in self.attention_target_names:
+            _, _, index, owner, projection = name.split(".")
+            yield getattr(getattr(self.layers[int(index) - self.config.first_layer], owner), projection)
+
+    def begin_adapter_step(self):
+        """Reset route evidence before a fresh optimizer step, not recomputation."""
+        if self.config.routed_rank:
+            for layer in self.layers[:self.config.last_layer - self.config.first_layer + 1]:
+                layer.mlp.experts.active_lora_experts.clear()
+
+    def zero_grad(self, set_to_none=True):
+        super().zero_grad(set_to_none=set_to_none)
+        self.begin_adapter_step()
+
+    def optional_parameter_names(self):
+        """Only unrouted expert leaves may lack gradients in a training step."""
+        return frozenset(name + suffix for name in self.target_names if ".mlp.experts." in name
+                         for suffix in (".lora_A", ".lora_B"))
+
+    def active_parameter_names(self):
+        """Expected gradient names from executed routes, never from observed grads."""
+        names = {name + suffix for name in self.target_names if ".mlp.experts." not in name
+                 for suffix in (".lora_A", ".lora_B")}
+        if self.config.routed_rank:
+            for offset, layer in enumerate(self.layers[:self.config.last_layer - self.config.first_layer + 1]):
+                index = self.config.first_layer + offset
+                for expert in layer.mlp.experts.active_lora_experts:
+                    names.update(f"model.layers.{index}.mlp.experts.{expert}.{projection}.{suffix}"
+                                 for projection in _SHARED_PROJECTIONS for suffix in ("lora_A", "lora_B"))
+        return frozenset(names)
+
     def _adapter_tensors(self):
         tensors = {}
-        for name, layer in zip(self.target_names, self.layers):
-            adapter = layer.mlp.shared_expert.down_proj
+        for name, adapter in zip(self.target_names, self._adapters()):
             tensors[name + ".lora_A"] = adapter.lora_A
             tensors[name + ".lora_B"] = adapter.lora_B
         return tensors
 
     def _adapter_metadata(self):
-        return {"schema": _ADAPTER_SCHEMA, "identity": self.identity.to_dict(),
-                "config": asdict(self.config), "targets": self.target_names,
+        schema = (ATTENTION_LORA_SCHEMA if self.config.attention_rank else
+                  _ROUTED_MLP_SCHEMA if self.config.routed_rank else
+                  _SHARED_MLP_SCHEMA if self.config.target_modules != ("down_proj",) else
+                  _BLOCK8_SCHEMA if self.config.rank == 32 else _ADAPTER_SCHEMA)
+        return {"schema": schema, "identity": self.identity.to_dict(),
+                "config": self.config.to_dict(), "targets": self.target_names,
                 "shapes": {name: list(tensor.shape) for name, tensor in self._adapter_tensors().items()},
                 "adapter_dtype": "torch.float32",
                 "weight_reference": "frozen NVFP4 decoded W4A16, not serving W4A4"}
@@ -457,18 +628,22 @@ def build_persistent_mid_lora(reference, config: MidLoraConfig = MidLoraConfig()
     return NativeMidLoraSuffix(reference, config, retain_reference=True)
 
 
-def verify_tiny_mid_lora_backward() -> dict:
+def verify_tiny_mid_lora_backward(*, target_modules=("down_proj",), rank=2, alpha=4.0,
+                                  routed_rank=0, routed_alpha=8.0, attention_rank=0,
+                                  attention_alpha=16.0) -> dict:
     """Explicit CPU proof only; three native layers, no optimizer and no GPU.
 
-    Native GR4/GDN/PLE layer 1 is adapted and native QSA layer 2 remains frozen.
-    Tests loss-to-adapter backward through that upper suffix and the real head.
+    Native GR4/GDN/PLE layer 1 is adapted; expansion also adapts QSA layer 2.
+    Tests loss-to-adapter backward through the native suffix and real head.
     """
     from dataclasses import replace
     from safetensors import safe_open
     from safetensors.torch import save_file
     from qwen_exo_booster.native_ple_knowledge import sha256_file
 
-    config = MidLoraConfig(first_layer=1, last_layer=1, rank=2, alpha=4.0)
+    config = MidLoraConfig(first_layer=1, last_layer=2 if attention_rank else 1, rank=rank, alpha=alpha,
+                           target_modules=target_modules, routed_rank=routed_rank, routed_alpha=routed_alpha,
+                           attention_rank=attention_rank, attention_alpha=attention_alpha)
     with _tiny_native_ple_fixture() as (root, model, ids, history, _delta):
         model.requires_grad_(False)
         model.gradient_checkpointing_disable()
@@ -489,22 +664,34 @@ def verify_tiny_mid_lora_backward() -> dict:
                       if not tensor.requires_grad and tensor.device.type != "meta"}
             frozen_buffers = {name: tensor.detach().clone() for name, tensor in suffix.named_buffers()
                               if tensor.device.type != "meta"}
+            suffix.zero_grad()
             loss = suffix.loss(state, ids.clone(), chunk_size=3)
             torch.testing.assert_close(loss.detach(), full_loss, rtol=1e-6, atol=1e-6)
             loss.backward()
             parameters = list(suffix.adapter_parameters())
-            if not bool(torch.isfinite(loss)) or any(p.grad is None or not bool(torch.isfinite(p.grad).all()) for p in parameters):
-                raise AssertionError("Native suffix loss did not produce finite adapter gradients")
+            tensors = suffix._adapter_tensors()
+            active = suffix.active_parameter_names()
+            if not bool(torch.isfinite(loss)) or any(
+                    tensors[name].grad is None or not bool(torch.isfinite(tensors[name].grad).all())
+                    for name in active):
+                raise AssertionError("Native suffix loss did not produce finite active adapter gradients")
+            inactive = set(tensors) - active
+            if not inactive <= suffix.optional_parameter_names() or any(tensors[name].grad is not None for name in inactive):
+                raise AssertionError("Native suffix inactive expert acquired a gradient")
+            if routed_rank and not active & suffix.optional_parameter_names():
+                raise AssertionError("Native suffix loss did not execute routed adapters")
             # B starts at zero: A's initially zero gradient is correct.
-            if not any(bool((p.grad != 0).any()) for p in parameters[1::2]):
-                raise AssertionError("Native suffix loss did not reach LoRA B")
+            if any(not bool(tensors[name].grad.any()) for name in active if name.endswith(".lora_B")):
+                raise AssertionError("Native suffix loss did not reach every active LoRA B")
+            if any(bool(tensors[name].grad.any()) for name in active if name.endswith(".lora_A")):
+                raise AssertionError("Zero-B initialization produced a nonzero LoRA A gradient")
             if any(p.grad is not None for p in suffix.parameters() if not p.requires_grad):
                 raise AssertionError("Frozen native weight acquired a gradient")
             if any(not torch.equal(dict(suffix.named_parameters())[name], tensor) for name, tensor in frozen.items()):
                 raise AssertionError("Frozen native weight changed")
             if any(not torch.equal(dict(suffix.named_buffers())[name], tensor) for name, tensor in frozen_buffers.items()):
                 raise AssertionError("Frozen native buffer changed")
-            gradient_max = max(float(p.grad.abs().max()) for p in parameters)
+            gradient_max = max(float(tensors[name].grad.abs().max()) for name in active)
             # Deterministic nonzero fixture values, NOT an optimizer/training step.
             with torch.no_grad():
                 for parameter in parameters[1::2]:
@@ -543,7 +730,7 @@ def verify_tiny_mid_lora_backward() -> dict:
                 if invalid_kind == "targets":
                     bad["targets"] = ["model.layers.1.mlp.experts.0.down_proj"]
                 else:
-                    bad["config"]["last_layer"] = 2
+                    bad["config"]["last_layer"] = config.last_layer + 1
                 bad_path = root / f"wrong-{invalid_kind}.safetensors"
                 save_file(payload, str(bad_path), metadata={"native_mid_lora": json.dumps(bad)})
                 try:
@@ -565,8 +752,11 @@ def verify_tiny_mid_lora_backward() -> dict:
                     "cache_full_forward_max_difference": float((cached_hidden - full_hidden).abs().max()),
                     "loss": float(loss.detach()), "causal_loss_difference": float((loss.detach() - full_loss).abs()),
                     "adapter_gradient_abs_max": gradient_max, "original_gradients": 0,
+                    "active_adapter_parameters": len(active), "inactive_adapter_parameters": len(inactive),
+                    "route_evidence_gradients_verified": True,
+                    "config": config.to_dict(), "adapter_schema": suffix._adapter_metadata()["schema"],
                     "original_weights_unchanged": True, "original_artifact_bytes_unchanged": True,
-                    "lower_ordinary_tensors_released": True, "frozen_upper_suffix_layers": 1,
+                    "lower_ordinary_tensors_released": True, "frozen_upper_suffix_layers": 0 if attention_rank else 1,
                     "adapter_roundtrip_exact": True, "invalid_adapter_targets_and_range_rejected": True,
                     "invalid_prefix_rejected": rejected, "targets": suffix.target_names,
                     "nonzero_adapter_hidden_max_difference": float((adapted - cached_hidden).abs().max())}

@@ -42,6 +42,9 @@ def _resolve_dense_varlen(device_index: int) -> Optional[Callable]:
             return None
 
         def run(**kwargs):
+            # SM120 FA4's packed ragged epilogue does not support this layout.
+            if capability == (12, 0):
+                kwargs["pack_gqa"] = False
             result = flash_attn_varlen_func(**kwargs)
             return result[0] if isinstance(result, tuple) else result
 

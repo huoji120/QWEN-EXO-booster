@@ -28,6 +28,25 @@ from torch import nn
 
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import is_in_breakable_cuda_graph
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import _is_stream_capturing
+from sglang.srt.runtime_context import get_server_args
+
+
+def _check_disk_gather_capture(device, stream=None):
+    """Only an opted-in eager break may bypass the broad graph-mode flag."""
+    device = torch.device(device)
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            if _is_stream_capturing(torch.cuda.current_stream(device)):
+                raise ValueError("disk PLE cannot run inside CUDA stream capture")
+            if stream is not None and _is_stream_capturing(stream):
+                raise ValueError("disk PLE output stream is being captured")
+    if get_is_capture_mode() and not (
+        is_in_breakable_cuda_graph()
+        and getattr(get_server_args(), "qwen4_experimental_breakable_prefill", False)
+    ):
+        raise ValueError("disk PLE requires eager execution outside CUDA graph capture")
 
 
 class PLESourceIdentity(str, Enum):
@@ -789,8 +808,7 @@ class NVMePLEEmbedding(nn.Module):
                     self._record_staging_event(slot, copy_stream)
 
     def start_gather(self, input_ids: torch.Tensor) -> PendingGather:
-        if get_is_capture_mode():
-            raise ValueError("disk PLE requires CUDA graph backends disabled")
+        _check_disk_gather_capture(input_ids.device)
         ids = input_ids.detach().reshape(-1).to(device="cpu", dtype=torch.int64).tolist()
         raw_only = (
             input_ids.is_cuda
@@ -805,8 +823,7 @@ class NVMePLEEmbedding(nn.Module):
     def finish_gather(
         self, pending: PendingGather, device: torch.device, out=None, stream=None
     ):
-        if get_is_capture_mode():
-            raise ValueError("disk PLE gather must finish before CUDA graph capture")
+        _check_disk_gather_capture(device, stream)
         payload = pending.future.result()
         shape = (*pending.shape, self.embedding_dim)
         output = out if out is not None else self.allocate_output(shape, device)

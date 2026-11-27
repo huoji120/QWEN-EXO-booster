@@ -138,13 +138,23 @@ def load_profile_tokenizer(profile: str | Path):
 
 def prepare_example(tokenizer, messages: Sequence[dict[str, Any]], target_index: int, *,
                     total_tokens: int = 32768, max_think_tokens: int = 8192,
-                    min_think_tokens: int = 1, provenance: dict[str, Any] | None = None) -> PreparedExample:
+                    min_think_tokens: int = 1, provenance: dict[str, Any] | None = None,
+                    preserve_history_reasoning: bool = False) -> PreparedExample:
     """Take one complete original prefix; never truncate or select later evidence."""
-    if not 2 <= total_tokens <= 32768 or min_think_tokens < 1 or max_think_tokens < min_think_tokens:
+    if type(total_tokens) is not int or not 2 <= total_tokens <= 131072 or min_think_tokens < 1 or max_think_tokens < min_think_tokens:
         raise ValueError("token_budget_invalid")
+    if total_tokens > 32768 and preserve_history_reasoning is not True:
+        raise ValueError("long_context_requires_preserved_history")
     if not 0 < target_index < len(messages) or messages[target_index].get("role") != "assistant":
         raise ValueError("target_not_causal_assistant")
     cleaned = [clean_message(message) for message in messages[:target_index + 1]]
+    if type(preserve_history_reasoning) is not bool:
+        raise ValueError("history_reasoning_policy_invalid")
+    if preserve_history_reasoning:
+        # Reuse the established full-history normalization; the current target's
+        # reasoning remains separately supplied by the supervised cache.
+        from .native_mid_lora_recovery import _generation_message
+        cleaned[:-1] = [_generation_message(message) for message in messages[:target_index]]
     history, target = cleaned[:-1], cleaned[-1]
     if not any(message["role"] == "user" for message in history):
         raise ValueError("target_without_user_root")
@@ -207,6 +217,8 @@ def prepare_example(tokenizer, messages: Sequence[dict[str, Any]], target_index:
         ordinary_policy="empty_think_matched_template", reasoning_effort="xhigh",
         prefix_policy="complete_original_prefix_no_truncation", question_tokens=len(question),
         answer_suffix_tokens=len(suffix), ordinary_tokens=len(ordinary))
+    if preserve_history_reasoning:
+        metadata["history_reasoning_policy"] = "preserve_original_text_reasoning"
     return PreparedExample(question, suffix, allowed, metadata, ordinary,
         (-100,) * len(ordinary_prefix) + ordinary[len(ordinary_prefix):], close, total_tokens,
         suffix_labels, opening, termination, tuple(sorted(forbidden)))
@@ -277,10 +289,13 @@ def example_from_record(record: dict[str, Any]) -> PreparedExample:
             raise ValueError("prepared_generation_prefix_mismatch")
     if (len(example.ordinary_input_ids) != len(example.ordinary_labels)
             or len(example.answer_suffix_ids) != len(example.answer_suffix_labels)
-            or not 2 <= example.total_tokens <= 32768
+            or type(example.total_tokens) is not int or not 2 <= example.total_tokens <= 131072
             or len(example.ordinary_input_ids) > example.total_tokens
             or len(example.question_input_ids) + example.allowed_think_tokens + len(example.answer_suffix_ids) > example.total_tokens):
         raise ValueError("prepared_example_budget_or_mask_invalid")
+    if example.total_tokens > 32768 and (schema != SCHEMA or
+            example.provenance.get("history_reasoning_policy") != "preserve_original_text_reasoning"):
+        raise ValueError("prepared_long_context_requires_preserved_history")
     if _hash(example.question_input_ids) != example.provenance.get("question_sha256") or _hash(example.answer_suffix_ids) != example.provenance.get("answer_sha256"):
         raise ValueError("prepared_example_token_digest_mismatch")
     if _hash(example.ordinary_input_ids) != example.provenance.get("ordinary_sha256"):
@@ -315,6 +330,9 @@ def validate_prepared_profile(examples: Sequence[PreparedExample], profile: str 
     model_config = json.loads((profile / "config.json").read_text(encoding="utf-8"))
     model_capacity = model_config.get("text_config", model_config).get("max_position_embeddings")
     for example in examples:
+        if (type(model_capacity) is not int or max(len(example.ordinary_input_ids),
+                len(example.question_input_ids) + example.allowed_think_tokens + len(example.answer_suffix_ids)) > model_capacity):
+            raise ValueError("prepared_training_exceeds_model_capacity")
         if example.generation_input_ids is not None:
             if type(model_capacity) is not int or example.generation_context_tokens > model_capacity:
                 raise ValueError("prepared_generation_exceeds_model_capacity")

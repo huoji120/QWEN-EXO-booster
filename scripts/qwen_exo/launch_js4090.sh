@@ -74,6 +74,8 @@ fi
 : "${QWEN_EXO_CUDA_GRAPH_MAX_BS:=6}"
 : "${QWEN_EXO_CUDA_GRAPH_BACKEND_DECODE:=full}"
 : "${QWEN_EXO_CUDA_GRAPH_BACKEND_PREFILL:=disabled}"
+: "${QWEN_EXO_QWEN4_EXPERIMENTAL_BREAKABLE_PREFILL:=0}"
+: "${QWEN_EXO_CUDA_GRAPH_BS_PREFILL:=128 256 512 1024}"
 if [[ "${QWEN_EXO_CPU_EXPERT_PAGING}" == "1" ]]; then
   # CPU expert transfers remain eager-only. Disk PLE is staged before full
   # decode graph replay and therefore does not require disabling that graph.
@@ -450,6 +452,26 @@ server_args=(
   --host 127.0.0.1
   --port "${QWEN_EXO_PORT}"
 )
+case "${QWEN_EXO_QWEN4_EXPERIMENTAL_BREAKABLE_PREFILL}" in
+  0) ;;
+  1)
+    if [[ "${QWEN_EXO_CUDA_GRAPH_BACKEND_PREFILL}" != "breakable" ]]; then
+      echo "Experimental Qwen4 prefill requires QWEN_EXO_CUDA_GRAPH_BACKEND_PREFILL=breakable." >&2
+      exit 1
+    fi
+    if [[ ! "${QWEN_EXO_CUDA_GRAPH_BS_PREFILL}" =~ ^[1-9][0-9]*([[:blank:]]+[1-9][0-9]*)*$ ]]; then
+      echo "QWEN_EXO_CUDA_GRAPH_BS_PREFILL must be a space-separated list of positive integers." >&2
+      exit 1
+    fi
+    read -r -a prefill_graph_buckets <<< "${QWEN_EXO_CUDA_GRAPH_BS_PREFILL}"
+    server_args+=( --qwen4-experimental-breakable-prefill --cuda-graph-bs-prefill "${prefill_graph_buckets[@]}" )
+    unset prefill_graph_buckets
+    ;;
+  *)
+    echo "QWEN_EXO_QWEN4_EXPERIMENTAL_BREAKABLE_PREFILL must be 0 or 1." >&2
+    exit 1
+    ;;
+esac
 if [[ -n "${QWEN_EXO_MM_PROCESS_CONFIG:-}" ]]; then
   server_args+=( --mm-process-config "${QWEN_EXO_MM_PROCESS_CONFIG}" )
 fi

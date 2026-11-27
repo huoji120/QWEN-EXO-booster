@@ -2193,6 +2193,10 @@ class ServerArgs:
         str,
         Arg(help="Native Qwen4 PLE disk reader.", choices=["pread", "mmap"]),
     ] = "pread"
+    qwen4_experimental_breakable_prefill: A[
+        bool,
+        "Opt in to Qwen4 TP1 breakable prefill for exact token buckets; unsupported requests run eagerly. Not full-prefill capture.",
+    ] = False
     qwen4_host_kv_cache: A[
         bool,
         "Keep active Qwen4 FP8/NVFP4 K/V GPU-first with pinned host overflow; retain QSA/GDN/PLE state on CUDA.",
@@ -3471,8 +3475,26 @@ class ServerArgs:
         from sglang.srt.arg_groups.overrides import materialize_declarations
 
         materialize_declarations(self)
+        self._validate_qwen4_experimental_prefill()
         self._handle_offload_compatibility()
         self._handle_host_kv_compatibility()
+
+    def _validate_qwen4_experimental_prefill(self):
+        # Hardware defaults, graph config and topology overrides must be resolved.
+        if self.qwen4_experimental_breakable_prefill:
+            if (
+                self.tp_size != 1 or self.pp_size != 1 or self.dp_size != 1
+                or self.ep_size != 1 or self.moe_dp_size != 1
+                or self.device != "cuda"
+            ):
+                raise ValueError("Qwen4 experimental breakable prefill requires CUDA and TP/PP/DP/EP/MoE-DP=1")
+            if (
+                not isinstance(self.cuda_graph_config, CudaGraphConfig)
+                or self.cuda_graph_config.prefill.backend != Backend.BREAKABLE
+            ):
+                raise ValueError("Qwen4 experimental prefill requires explicit breakable backend")
+            if self.debug_cuda_graph:
+                raise ValueError("Qwen4 experimental prefill cannot use all-eager graph debug mode")
 
     def _handle_offload_compatibility(self):
         if self.ple_offload_embedding and (
@@ -3487,8 +3509,11 @@ class ServerArgs:
             if self.tp_size != 1:
                 raise ValueError("disk-backed Qwen4 PLE requires --tp-size=1")
             if isinstance(self.cuda_graph_config, CudaGraphConfig):
-                if self.cuda_graph_config.prefill.backend != Backend.DISABLED:
-                    raise ValueError("disk-backed Qwen4 PLE requires eager prefill")
+                if self.cuda_graph_config.prefill.backend != Backend.DISABLED and not (
+                    self.qwen4_experimental_breakable_prefill
+                    and self.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+                ):
+                    raise ValueError("disk-backed Qwen4 PLE requires eager prefill or explicit experimental breakable prefill")
                 if self.cuda_graph_config.decode.backend not in {Backend.DISABLED, Backend.FULL}:
                     raise ValueError("disk-backed Qwen4 PLE supports only full decode CUDA graphs")
             if self.qwen4_ple_disk_path:

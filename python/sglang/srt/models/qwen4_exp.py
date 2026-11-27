@@ -67,6 +67,16 @@ from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+    _current_capture_var,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5AttentionDecoderLayer,
@@ -133,6 +143,55 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     query_start_loc: Optional[torch.Tensor]
     ngram_context: Optional[torch.Tensor]
     ngram_eos_token_id: Optional[int]
+
+
+class _BreakablePLEBatch:
+    """Per-capture holder refreshed from the live batch on every eager replay."""
+
+    def __init__(self):
+        self.batch: Optional[_PLEBatch] = None
+
+
+@eager_on_graph(True)
+def _breakable_prepare_ple_batch(input_ids, *, ngram_size, ngram_eos_token_id, holder):
+    holder.batch = _prepare_ple_batch(
+        input_ids,
+        get_tc_piecewise_forward_context().forward_batch,
+        ngram_size=ngram_size,
+        ngram_eos_token_id=ngram_eos_token_id,
+    )
+
+
+@eager_on_graph(True)
+def _breakable_ple_prefetch(ple, holder):
+    ple.start_prefetch(holder.batch, get_tc_piecewise_forward_context().forward_batch)
+
+
+@eager_on_graph(True)
+def _breakable_ple_forward(ple, hidden_states, ple_query, holder, output):
+    forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if holder.batch is None:
+        ple.forward_idle(forward_batch)
+        output.copy_(hidden_states)
+        return
+    torch.add(hidden_states, ple(ple_query, forward_batch, holder.batch), out=output)
+
+
+@eager_on_graph(True)
+def _breakable_commit_ple_batch(holder):
+    _commit_ple_batch(holder.batch, get_tc_piecewise_forward_context().forward_batch)
+
+
+@eager_on_graph(True)
+def _breakable_qsa_indexer(layer, hidden_states, positions, output):
+    topk = layer._compute_qsa_topk_indices_eager(
+        hidden_states, positions, get_tc_piecewise_forward_context().forward_batch
+    )
+    if output is None:
+        output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
+        layer._qsa_prefill_topk_bridges.insert(0, output)
+    output.zero_()
+    output[:topk.shape[0]].copy_(topk)
 
 
 def _prepare_ple_batch(
@@ -1461,7 +1520,12 @@ class Qwen4ExpLayerExtensionMixin:
             )
 
         if self.ple is not None:
-            if ple_batch is None:
+            if isinstance(ple_batch, _BreakablePLEBatch):
+                ple_query = hidden_states if residual is None else hidden_states + residual
+                output = torch.empty_like(hidden_states)
+                _breakable_ple_forward(self.ple, hidden_states, ple_query, ple_batch, output)
+                hidden_states = output
+            elif ple_batch is None:
                 if not _get_ple_forward_mode(forward_batch).is_idle():
                     raise RuntimeError(
                         "non-idle Qwen4 PLE forward is missing its batch"
@@ -1629,6 +1693,7 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self._qsa_prefill_topk_bridges = []
         if self.is_qsa:
             self.indexer = build_qsa_indexer(
                 config=config,
@@ -1639,7 +1704,22 @@ class Qwen4ExpAttentionDecoderLayer(
             )
         self._init_qwen4_exp_layer_extensions(config, layer_id, quant_config, prefix)
 
-    def _compute_qsa_topk_indices(
+    def _compute_qsa_topk_indices(self, hidden_states, positions, forward_batch):
+        if (
+            is_in_breakable_cuda_graph()
+            and forward_batch.forward_mode.is_extend()
+            and getattr(get_server_args(), "qwen4_experimental_breakable_prefill", False)
+        ):
+            rows = hidden_states.shape[0]
+            bridges = self._qsa_prefill_topk_bridges
+            output = bridges[0][:rows] if bridges and bridges[0].shape[0] >= rows else None
+            if output is None and _current_capture_var.get() is not None:
+                raise RuntimeError("QSA top-k bridge must be allocated during warmup")
+            _breakable_qsa_indexer(self, hidden_states, positions, output)
+            return bridges[0][:rows] if output is None else output
+        return self._compute_qsa_topk_indices_eager(hidden_states, positions, forward_batch)
+
+    def _compute_qsa_topk_indices_eager(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
@@ -1687,6 +1767,7 @@ class Qwen4ExpAttentionDecoderLayer(
             self.is_qsa
             and self.alt_stream is not None
             and get_is_capture_mode()
+            and not is_in_breakable_cuda_graph()
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
         attention_kwargs = {}
@@ -1833,14 +1914,27 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         inputs_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hidden_states = inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
-        ple_batch = (
-            _prepare_ple_batch(
+        breakable_ple = (
+            self.has_ple
+            and is_in_breakable_cuda_graph()
+            and forward_batch.forward_mode.is_extend()
+            and getattr(get_server_args(), "qwen4_experimental_breakable_prefill", False)
+        )
+        ple_batch = None
+        if breakable_ple:
+            ple_batch = _BreakablePLEBatch()
+            _breakable_prepare_ple_batch(
+                input_ids,
+                ngram_size=self.ple_ngram_size,
+                ngram_eos_token_id=self.ple_ngram_eos_token_id,
+                holder=ple_batch,
+            )
+        elif self.has_ple:
+            ple_batch = _prepare_ple_batch(
                 input_ids, forward_batch,
                 ngram_size=self.ple_ngram_size,
                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
             )
-            if self.has_ple else None
-        )
         latent_specs = tuple(forward_batch.qwen_exo_latent_transplants or ())
         lengths = tuple(int(n) for n in (forward_batch.extend_seq_lens_cpu or ()))
         extending = forward_batch.forward_mode.is_extend()
@@ -1883,7 +1977,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if i + 1 < self.end_layer and forward_batch.qwen4_ple_graph_embeddings is None:
                 next_ple = getattr(self.layers[i + 1], "ple", None)
                 if next_ple is not None:
-                    next_ple.start_prefetch(ple_batch, forward_batch)
+                    if breakable_ple:
+                        _breakable_ple_prefetch(next_ple, ple_batch)
+                    else:
+                        next_ple.start_prefetch(ple_batch, forward_batch)
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 hidden_states, residual = layer(
                     positions=positions,
@@ -1902,7 +1999,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
                 if edited is not None:
                     hidden_states = edited
-        _commit_ple_batch(ple_batch, forward_batch)
+        if breakable_ple:
+            _breakable_commit_ple_batch(ple_batch)
+        else:
+            _commit_ple_batch(ple_batch, forward_batch)
         latent_info = (
             self.qwen_exo_latent_capture_accumulator.update(
                 latent_captured, latent_specs, lengths,

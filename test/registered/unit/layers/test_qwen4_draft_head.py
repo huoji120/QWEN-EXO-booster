@@ -267,7 +267,7 @@ class TestDraftVocabLogits(CustomTestCase):
         for weight in (original.float(), original.to(torch.int8), original[:32], original[:, :16], original.T.contiguous().T):
             with self.subTest(dtype=weight.dtype, shape=weight.shape):
                 self.head.weight = torch.nn.Parameter(weight, requires_grad=False)
-                with self.assertRaisesRegex(ValueError, "full-width contiguous resident BF16"):
+                with self.assertRaises(ValueError):
                     self.make_processor()
         self.head.weight = original
         for attr, value in (("quant_method", SimpleNamespace(apply=lambda *args: None)), ("set_lora", lambda: None), ("apply_lora", lambda: None), ("bias", torch.nn.Parameter(torch.zeros(64)))):

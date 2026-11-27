@@ -1,4 +1,4 @@
-"""Explicitly authorized offline native shared-down LoRA experiments.
+"""Explicitly authorized offline native shared/routed-expert LoRA experiments.
 
 Fresh full-prefix decoding is the default. Optional native-cache decoding is
 fail-closed behind tiny and actual-prefix parity gates, including QSA/PLE/GDN.
@@ -14,8 +14,8 @@ import os
 import random
 import re
 import time
-from contextlib import contextmanager, nullcontext
-from dataclasses import asdict
+from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
@@ -29,13 +29,174 @@ from qwen_exo_booster.native_ple_training_backend import (
     _tiny_native_ple_fixture, native_generation_cache_context,
 )
 
+_ROUTED_PARAMETER = re.compile(r"^model\.layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.lora_[AB]$")
+
+
+def _file_sha256(path):
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _parameter_age_metadata(progress, parameter_names):
+    """Offsets equal immutable birth plus observed inactive updates, never fake Adam ages."""
+    offsets = _parameter_step_offsets(progress, parameter_names)
+    routed = {name for name in parameter_names if _ROUTED_PARAMETER.fullmatch(name)}
+    births = progress.get("parameter_birth_steps")
+    inactive = progress.get("parameter_inactive_steps")
+    if births is None and inactive is None and not routed:
+        return dict(offsets), {}
+    if (not isinstance(births, dict) or set(births) != set(parameter_names)
+            or not isinstance(inactive, dict) or set(inactive) != routed):
+        raise ValueError("Invalid optimizer parameter birth/inactive maps")
+    for name in parameter_names:
+        birth, skipped = births[name], inactive.get(name, 0)
+        if (type(birth) is not int or birth < 0 or type(skipped) is not int or skipped < 0
+                or birth + skipped != offsets[name]):
+            raise ValueError("Optimizer parameter birth/inactive step offset mismatch")
+    return dict(births), dict(inactive)
+
+
+def _adapter_gradient_parameters(suffix):
+    tensors = suffix._adapter_tensors()
+    optional = set(suffix.optional_parameter_names())
+    active = set(suffix.active_parameter_names())
+    routed = {name for name in tensors if _ROUTED_PARAMETER.fullmatch(name)}
+    if optional != routed or not active <= tensors.keys() or not tensors.keys() - optional <= active:
+        raise RuntimeError("Invalid routed gradient activity evidence")
+    if optional and not active & optional:
+        raise RuntimeError("No routed experts executed during adapter backward")
+    parameters = []
+    for name, parameter in tensors.items():
+        if (parameter.grad is not None) != (name in active):
+            raise FloatingPointError(f"Missing or unexpected LoRA gradient: {name}")
+        if name in active:
+            parameters.append(parameter)
+    return parameters, optional - active
+
+
+def _finite_tensors(tensors, *, nonnegative=False, zero=False):
+    """Bound scalar reductions, synchronizing once per device rather than per expert."""
+    totals = {}
+    for tensor in tensors:
+        flag = torch.isfinite(tensor).all()
+        if nonnegative:
+            flag = flag & (tensor >= 0).all()
+        if zero:
+            flag = flag & (tensor == 0).all()
+        totals[tensor.device] = flag if tensor.device not in totals else totals[tensor.device] & flag
+    return all(bool(flag) for flag in totals.values())
+
+
+def _advance_inactive_offsets(suffix, offsets, inactive):
+    _, skipped = _adapter_gradient_parameters(suffix)
+    for name in skipped:
+        offsets[name] += 1
+        inactive[name] += 1
+
+
+def _initialize_optimizer_states(optimizer):
+    """Adam's CPU step and zero moments also exist for never-selected experts."""
+    for group in optimizer.param_groups:
+        for parameter in group["params"]:
+            if not optimizer.state[parameter]:
+                optimizer.state[parameter] = {
+                    "step": torch.tensor(0.),
+                    "exp_avg": torch.zeros_like(parameter, memory_format=torch.preserve_format),
+                    "exp_avg_sq": torch.zeros_like(parameter, memory_format=torch.preserve_format),
+                }
+
+
+def _validate_dataset_epoch(epoch, prepared_sha256):
+    if (not isinstance(epoch, dict) or type(epoch.get("index")) is not int or epoch["index"] < 0
+            or epoch.get("prepared_sha256") != prepared_sha256 or not isinstance(epoch.get("lineage"), list)):
+        raise ValueError("Invalid dataset epoch metadata")
+    for parent in epoch["lineage"]:
+        if (not isinstance(parent, dict)
+                or any(type(parent.get(key)) is not int or parent[key] < 0
+                       for key in ("next_sample_index", "optimizer_step", "optimizer_session_step"))
+                or parent["optimizer_session_step"] > parent["optimizer_step"]
+                or any(not isinstance(parent.get(key), str) or not parent[key]
+                       for key in ("training_state", "training_state_sha256", "adapter_sha256", "prepared_sha256"))):
+            raise ValueError("Invalid dataset epoch lineage")
+    if epoch["lineage"] and (epoch.get("origin") != epoch["lineage"][-1]
+                             or epoch.get("start_sample_index") != 0):
+        raise ValueError("Invalid dataset epoch origin")
+
+
+def _validate_adam_item(item, parameter, expected_step):
+    if not isinstance(item, dict) or set(item) != {"step", "exp_avg", "exp_avg_sq"}:
+        raise ValueError("Invalid optimizer parameter state")
+    step = item["step"]
+    if not isinstance(step, torch.Tensor) or step.numel() != 1 or step.item() != expected_step:
+        raise ValueError("Optimizer parameter step mismatch")
+    for key in ("exp_avg", "exp_avg_sq"):
+        tensor = item[key]
+        if (not isinstance(tensor, torch.Tensor) or tensor.shape != parameter.shape
+                or tensor.dtype != parameter.dtype or not _finite_tensors([tensor])):
+            raise ValueError(f"Invalid optimizer tensor: {key}")
+    if (item["exp_avg_sq"] < 0).any():
+        raise ValueError("Negative optimizer variance")
+    if expected_step == 0 and (bool(item["exp_avg"].any()) or bool(item["exp_avg_sq"].any())):
+        raise ValueError("Unstepped optimizer parameter has nonzero moments")
+
+
+def _dataset_epoch_metadata(state, *, restart, state_path, prepared_sha256):
+    if state is None:
+        return {"index": 0, "prepared_sha256": prepared_sha256, "lineage": []}
+    previous = state["progress"].get("dataset_epoch", {
+        "index": 0, "prepared_sha256": state["training"]["prepared_sha256"], "lineage": []})
+    _validate_dataset_epoch(previous, state["training"]["prepared_sha256"])
+    if not restart and prepared_sha256 == previous["prepared_sha256"]:
+        return previous
+    parent = {"training_state": str(Path(state_path).resolve()),
+              "training_state_sha256": _file_sha256(state_path),
+              "adapter_sha256": state["adapter_sha256"],
+              "prepared_sha256": state["training"]["prepared_sha256"],
+              "next_sample_index": state["progress"]["next_sample_index"],
+              "optimizer_step": state["progress"]["optimizer_step"],
+              "optimizer_session_step": state["progress"]["optimizer_session_step"]}
+    return {"index": previous["index"] + 1 if restart else 0, "prepared_sha256": prepared_sha256,
+            "start_sample_index": 0, "origin": parent,
+            "lineage": [*previous["lineage"], parent]}
+
+def _parameter_step_offsets(progress, parameter_names):
+    """Absent means legacy all-zero offsets; explicit maps must cover every name."""
+    names = list(parameter_names)
+    session_step = progress.get("optimizer_session_step")
+    if (type(session_step) is not int or session_step < 0
+            or len(set(names)) != len(names)):
+        raise ValueError("Invalid optimizer session step or parameter names")
+    offsets = progress.get("parameter_step_offsets", dict.fromkeys(names, 0))
+    if (not isinstance(offsets, dict) or set(offsets) != set(names)
+            or any(type(value) is not int or not 0 <= value <= session_step
+                   for value in offsets.values())):
+        raise ValueError("Invalid optimizer parameter step offsets")
+    return dict(offsets)
+
+
+def _optimizer_parameter_steps(optimizer, parameter_names, session_step, offsets):
+    parameters = [p for group in optimizer.param_groups for p in group["params"]]
+    if len(parameters) != len(parameter_names):
+        raise ValueError("Optimizer parameter count mismatch")
+    offsets = _parameter_step_offsets({"optimizer_session_step": session_step,
+                                      "parameter_step_offsets": offsets}, parameter_names)
+    values = []
+    for name, parameter in zip(parameter_names, parameters):
+        step = optimizer.state.get(parameter, {}).get("step")
+        if (not isinstance(step, torch.Tensor) or step.numel() != 1
+                or step.item() != session_step - offsets[name]):
+            raise ValueError("Optimizer parameter step mismatch")
+        values.append(int(step.item()))
+    return values
+
+
 def _save_training_state(path, *, optimizer, adapter_path, parameter_names, progress, training):
     """Publish a hash-bound, CPU-loadable optimizer/RNG companion after its adapter."""
     import numpy as np
 
     def cpu(value):
         if isinstance(value, torch.Tensor):
-            return value.detach().cpu().clone()
+            return value.detach().to(device="cpu", copy=True)
         if isinstance(value, dict):
             return {key: cpu(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
@@ -47,10 +208,16 @@ def _save_training_state(path, *, optimizer, adapter_path, parameter_names, prog
     if path.exists() or pending.exists():
         raise FileExistsError(f"Refusing to overwrite training state: {path}")
     numpy_state = np.random.get_state()
+    progress = dict(progress)
+    progress["parameter_step_offsets"] = _parameter_step_offsets(progress, parameter_names)
+    births, inactive = _parameter_age_metadata(progress, parameter_names)
+    progress.update(parameter_birth_steps=births, parameter_inactive_steps=inactive)
+    _optimizer_parameter_steps(optimizer, parameter_names, progress["optimizer_session_step"],
+                               progress["parameter_step_offsets"])
     state = {
         "schema": "native-mid-lora-training-state-v1",
         "adapter_path": str(Path(adapter_path).resolve()),
-        "adapter_sha256": hashlib.sha256(Path(adapter_path).read_bytes()).hexdigest(),
+        "adapter_sha256": _file_sha256(adapter_path),
         "parameter_names": list(parameter_names),
         "optimizer": cpu(optimizer.state_dict()),
         "progress": dict(progress), "training": dict(training),
@@ -59,6 +226,15 @@ def _save_training_state(path, *, optimizer, adapter_path, parameter_names, prog
                 "python": random.getstate(),
                 "numpy": (numpy_state[0], numpy_state[1].tolist(), *numpy_state[2:])},
     }
+    if "dataset_epoch" in progress:
+        _validate_dataset_epoch(progress["dataset_epoch"], training["prepared_sha256"])
+    identifiers = [identifier for group in state["optimizer"]["param_groups"] for identifier in group["params"]]
+    parameters = [parameter for group in optimizer.param_groups for parameter in group["params"]]
+    if len(set(identifiers)) != len(identifiers) or set(identifiers) != set(state["optimizer"]["state"]):
+        raise ValueError("Unexpected optimizer parameter IDs")
+    for name, identifier, parameter in zip(parameter_names, identifiers, parameters):
+        _validate_adam_item(state["optimizer"]["state"][identifier], parameter,
+                            progress["optimizer_session_step"] - progress["parameter_step_offsets"][name])
     with pending.open("xb") as target:
         torch.save(state, target)
         target.flush()
@@ -70,17 +246,23 @@ def _save_training_state(path, *, optimizer, adapter_path, parameter_names, prog
             os.fsync(fd)
         finally:
             os.close(fd)
-    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    return {"path": str(path), "sha256": _file_sha256(path),
             "adapter_sha256": state["adapter_sha256"]}
 
 
 def _load_training_state(path, *, adapter_path, expected_training, optimizer_step, next_sample_index,
-                         transfer_dataset=False, override_learning_rate=False):
+                         transfer_dataset=False, override_learning_rate=False, restart_dataset_epoch=False):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if state.get("schema") != "native-mid-lora-training-state-v1":
         raise ValueError("Unsupported training-state schema")
-    if hashlib.sha256(Path(adapter_path).read_bytes()).hexdigest() != state.get("adapter_sha256"):
+    if _file_sha256(adapter_path) != state.get("adapter_sha256"):
         raise ValueError("Training state does not match adapter bytes")
+    if restart_dataset_epoch and transfer_dataset:
+        raise ValueError("Dataset epoch restart and transfer are mutually exclusive")
+    if restart_dataset_epoch and (next_sample_index != 0
+            or not expected_training.get("prepared_sha256")
+            or state["training"].get("prepared_sha256") != expected_training["prepared_sha256"]):
+        raise ValueError("Dataset epoch restart requires identical data SHA and zero cursor")
     if override_learning_rate:
         requested = expected_training.get("learning_rate")
         previous = state["training"].get("learning_rate")
@@ -93,7 +275,7 @@ def _load_training_state(path, *, adapter_path, expected_training, optimizer_ste
         if not old_hash or not new_hash or old_hash == new_hash or next_sample_index != 0:
             raise ValueError("Dataset transfer requires distinct data hashes and a zero new-data cursor")
     for key, value in expected_training.items():
-        if transfer_dataset and key == "prepared_sha256":
+        if transfer_dataset and key in {"prepared_sha256", "precomputed_think_manifest_sha256"}:
             continue
         if override_learning_rate and key == "learning_rate":
             continue
@@ -101,11 +283,16 @@ def _load_training_state(path, *, adapter_path, expected_training, optimizer_ste
             raise ValueError(f"Training-state configuration mismatch: {key}")
     progress = state["progress"]
     if (progress.get("arm") != "self_think_sft" or progress.get("optimizer_step") != optimizer_step
-            or (not transfer_dataset and progress.get("next_sample_index") != next_sample_index)):
+            or (not transfer_dataset and not restart_dataset_epoch
+                and progress.get("next_sample_index") != next_sample_index)):
         raise ValueError("Training-state step/cursor mismatch")
     session_step = progress.get("optimizer_session_step")
     if type(session_step) is not int or not 0 < session_step <= optimizer_step:
         raise ValueError("Invalid saved optimizer session step")
+    _parameter_step_offsets(progress, state["parameter_names"])
+    _parameter_age_metadata(progress, state["parameter_names"])
+    if "dataset_epoch" in progress:
+        _validate_dataset_epoch(progress["dataset_epoch"], state["training"]["prepared_sha256"])
     return state
 
 
@@ -115,6 +302,8 @@ def _restore_training_state(state, optimizer, parameter_names, *, override_learn
 
     if list(parameter_names) != state["parameter_names"]:
         raise ValueError("Training-state parameter order mismatch")
+    offsets = _parameter_step_offsets(state["progress"], parameter_names)
+    _parameter_age_metadata(state["progress"], parameter_names)
     saved = state["optimizer"]
     if len(saved["param_groups"]) != len(optimizer.param_groups):
         raise ValueError("Optimizer group count mismatch")
@@ -128,7 +317,7 @@ def _restore_training_state(state, optimizer, parameter_names, *, override_learn
         raise ValueError("Saved optimizer learning rate disagrees with training metadata")
     ids = []
     for previous, current in zip(saved["param_groups"], optimizer.param_groups):
-        for key in ("lr", "betas", "eps", "weight_decay", "amsgrad", "maximize", "foreach", "capturable", "differentiable", "fused"):
+        for key in ("lr", "betas", "eps", "weight_decay", "amsgrad", "maximize", "foreach", "capturable", "differentiable", "fused", "decoupled_weight_decay"):
             if override_learning_rate and key == "lr":
                 continue
             if previous.get(key) != current.get(key):
@@ -137,15 +326,8 @@ def _restore_training_state(state, optimizer, parameter_names, *, override_learn
             raise ValueError("Optimizer parameter count mismatch")
         for identifier, parameter in zip(previous["params"], current["params"]):
             ids.append(identifier)
-            item = saved["state"][identifier]
-            if item["step"].item() != state["progress"]["optimizer_session_step"]:
-                raise ValueError("Optimizer parameter step mismatch")
-            for key in ("exp_avg", "exp_avg_sq"):
-                tensor = item[key]
-                if tensor.shape != parameter.shape or tensor.dtype != parameter.dtype or not torch.isfinite(tensor).all():
-                    raise ValueError(f"Invalid optimizer tensor: {key}")
-            if (item["exp_avg_sq"] < 0).any():
-                raise ValueError("Negative optimizer variance")
+            expected_step = state["progress"]["optimizer_session_step"] - offsets[parameter_names[len(ids) - 1]]
+            _validate_adam_item(saved["state"].get(identifier), parameter, expected_step)
     if len(set(ids)) != len(ids) or set(ids) != set(saved["state"]):
         raise ValueError("Unexpected optimizer parameter IDs")
     rng = state["rng"]
@@ -209,7 +391,7 @@ def _assert_only_adapter(reference, suffix):
     expected = {id(p) for p in suffix.adapter_parameters()}
     actual = {id(p) for p in reference.parameters() if p.requires_grad}
     if not expected or actual != expected:
-        raise RuntimeError("Only shared-down LoRA parameters may be trainable")
+        raise RuntimeError("Only configured shared/routed LoRA parameters may be trainable")
     if any(p.grad is not None for p in reference.parameters() if id(p) not in expected):
         raise RuntimeError("Frozen native parameter acquired a gradient")
 
@@ -545,13 +727,18 @@ def _backward(reference, suffix, input_ids, labels, *, clip_norm, chunk_size=128
     if not bool(torch.isfinite(loss)):
         raise FloatingPointError("Nonfinite answer-only loss")
     loss.backward()
-    parameters = list(suffix.adapter_parameters())
-    if any(p.grad is None or not bool(torch.isfinite(p.grad).all()) for p in parameters):
-        raise FloatingPointError("Missing or nonfinite LoRA gradient")
+    parameters, inactive = _adapter_gradient_parameters(suffix)
+    if not _finite_tensors(p.grad for p in parameters):
+        raise FloatingPointError("Nonfinite LoRA gradient")
     norm = torch.nn.utils.clip_grad_norm_(parameters, clip_norm, error_if_nonfinite=True)
+    maxima = []
+    for start in range(0, len(parameters), 256):
+        maxima.append(torch.stack([p.grad.abs().max() for p in parameters[start:start + 256]]).max())
+    maximum = float(torch.stack(maxima).max())
     _assert_only_adapter(reference, suffix)
     return {"loss": float(loss.detach()), "gradient_norm_before_clip": float(norm),
-            "gradient_abs_max_after_clip": max(float(p.grad.abs().max()) for p in parameters),
+            "active_adapter_parameters": len(parameters), "inactive_routed_parameters": len(inactive),
+            "gradient_abs_max_after_clip": maximum,
             "supervised_tokens": int((labels[:, 1:] != -100).sum()),
             "sequence_tokens": input_ids.shape[1]}
 
@@ -781,6 +968,94 @@ def _answer_nll(reference, suffix, assembled):
     return float(loss)
 
 
+def _materialize_fixed_loss_cases(examples, indices, *, precomputed=None, source_sha256=None):
+    """Freeze existing token/label views; no generation, relabeling or new objective."""
+    cases = []
+    for index in indices:
+        example = examples[index]
+        if precomputed is None:
+            assembled = {"input_ids": example.ordinary_input_ids, "labels": example.ordinary_labels}
+            policy = "prepared_ordinary_labels"
+        else:
+            from qwen_exo_booster.native_precomputed_think import validate_record
+            record = precomputed[example.provenance["sample_hash"]]
+            assembled = validate_record(record, example, prepared_data_sha256=source_sha256)
+            policy = record.get("supervision", "answer_only")
+        frozen = {key: tuple(assembled[key]) for key in ("input_ids", "labels")}
+        labels = frozen["labels"]
+        supervised = sum(label != -100 for label in labels[1:])
+        if len(labels) != len(frozen["input_ids"]) or not supervised:
+            raise ValueError("Fixed loss diagnostic requires aligned supervised labels")
+        spans = []
+        for position in range(1, len(labels)):
+            if labels[position] == -100:
+                continue
+            if spans and spans[-1][1] == position:
+                spans[-1][1] = position + 1
+            else:
+                spans.append([position, position + 1])
+        metadata = {"example_index": index, "sample_hash": example.provenance["sample_hash"],
+                    "source": example.provenance, "supervision": policy,
+                    "sequence_tokens": len(labels), "supervised_tokens": supervised,
+                    "supervised_label_spans": spans,
+                    "token_label_sha256": hashlib.sha256(json.dumps(frozen,
+                        separators=(",", ":")).encode()).hexdigest()}
+        cases.append((frozen, metadata))
+    return cases
+
+
+class _FixedLossCases(Sequence):
+    def __init__(self, examples, indices, *, precomputed=None, source_sha256=None):
+        self.examples, self.indices = examples, tuple(indices)
+        self.precomputed, self.source_sha256 = precomputed, source_sha256
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return type(self)(self.examples, self.indices[index], precomputed=self.precomputed,
+                              source_sha256=self.source_sha256)
+        return _materialize_fixed_loss_cases(self.examples, [self.indices[index]],
+            precomputed=self.precomputed, source_sha256=self.source_sha256)[0]
+
+
+def _fixed_loss_cases(examples, indices, *, precomputed=None, source_sha256=None):
+    return _FixedLossCases(examples, indices, precomputed=precomputed, source_sha256=source_sha256)
+
+
+def _training_sample_summary(sample):
+    """Full generated tokens live in events.jsonl, not the lifetime report list."""
+    result = dict(sample)
+    if "think_generation" in sample:
+        generation = dict(sample["think_generation"])
+        tokens = generation.pop("token_ids", None)
+        if tokens is not None:
+            from qwen_exo_booster.native_mid_lora_self_think import _hash
+            generation.update(token_ids_sha256=_hash(tokens), generated_tokens=len(tokens),
+                              token_ids_artifact="events.jsonl:training_sample")
+        result["think_generation"] = generation
+    return result
+
+
+def _fixed_loss_diagnostics(reference, suffix, cases, *, revision, emit, before=None):
+    """Same examples/masks before and after; train-overlap NLL is not heldout quality."""
+    if before is not None and (len(before) != len(cases) or any(
+            (old["sample_hash"], old["example_index"], old["token_label_sha256"]) !=
+            (metadata["sample_hash"], metadata["example_index"], metadata["token_label_sha256"])
+            for old, (_, metadata) in zip(before, cases))):
+        raise ValueError("Fixed loss diagnostic identity/order mismatch")
+    rows = []
+    for index, (assembled, metadata) in enumerate(cases):
+        loss = _answer_nll(reference, suffix, assembled)
+        row = {**metadata, "adapter_revision": revision, "loss": loss,
+               "delta_from_before": None if before is None else loss - before[index]["loss"],
+               "in_sample": True, "semantic_reasoning_proof": False}
+        rows.append(row)
+        emit("fixed_loss_diagnostic", row)
+    return rows
+
+
 def _think_replay_nll(reference, suffix, example, donor, *, revision, fresh_nll, ordinary_nll):
     """Evaluate captured heldout Think under current weights; never generate/train."""
     from qwen_exo_booster.native_mid_lora_self_think import assemble_self_think
@@ -817,6 +1092,8 @@ def _evaluate(reference, suffix, examples, tokenizer, *, max_answer_tokens, rout
                 row.get("provenance", {}).get("sample_hash") != example.provenance.get("sample_hash")
                 for row, example in zip(baseline_rows, examples)):
             raise ValueError("Heldout baseline Think replay identity/order mismatch")
+    if not examples:
+        return rows
     end = tuple(tokenizer.encode("<|im_end|>", add_special_tokens=False))
     separator = tuple(tokenizer.encode("\n\n", add_special_tokens=False))
     for index, example in enumerate(examples):
@@ -984,6 +1261,38 @@ def _validate_training_arms(arms):
   raise ValueError("arms must be self_think_sft or self_think_sft then ordinary_sft")
  return normalized
 
+def _long_context_adapter_config(path):
+    """Use the complete checkpoint's canonical config, never runtime memory knobs."""
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt", device="cpu") as source:
+        metadata = json.loads((source.metadata() or {}).get("native_mid_lora", "null"))
+    schemas = {"native-mid-lora-shared-routed-v5-fp32-block8": 0,
+               "native-mid-lora-attention-gdn-v6-fp32-block8": 16}
+    if not isinstance(metadata, dict) or metadata.get("schema") not in schemas:
+        raise ValueError("Long-context SFT requires a complete native full-routed v5 or attention/GDN v6 adapter")
+    values = dict(metadata["config"])
+    values["target_modules"] = tuple(values.get("target_modules", ("down_proj",)))
+    config = MidLoraConfig(**values)
+    config.validate(32)
+    if (config.first_layer, config.last_layer, config.rank, config.alpha,
+            config.routed_rank, config.routed_alpha, config.target_modules) != (
+            16, 31, 32, 16., 4, 8., ("gate_proj", "up_proj", "down_proj")):
+        raise ValueError("Long-context SFT requires layers16-31 shared32/16 routed4/8")
+    if config.attention_rank != schemas[metadata["schema"]]:
+        raise ValueError("Long-context SFT attention configuration does not match adapter schema")
+    if not config.gradient_checkpointing or config.to_dict() != metadata["config"]:
+        raise ValueError("Long-context SFT requires exact checkpointed canonical adapter metadata")
+    return config
+
+
+def _validate_assembled_context(assembled, limit):
+    length = len(assembled["input_ids"])
+    if not 2 <= length <= limit or len(assembled["labels"]) != length:
+        raise ValueError(f"Assembled SFT sequence must have matching labels and length 2..{limit}; no truncation")
+    return length
+
+
 def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_training=False,
                    data=None, lengths=(256, 4096, 8192, 32768), steps=8, heldout_limit=4,
                    learning_rate=1e-5, clip_norm=1., seed=193, max_answer_tokens=128,
@@ -993,8 +1302,13 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
                    reference_dtype="bfloat16", fp32_linear_accumulation=False,
                    allow_numeric_drift_research=False, arms=("self_think_sft", "ordinary_sft"),
                    initial_adapter=None, initial_optimizer_steps=0, start_sample_index=0,
-                   resume_training_state=None, transfer_dataset=False, generation_expert_backend="reference",
-                   precomputed_think=None, precomputed_think_source=None, override_learning_rate=False):
+                   resume_training_state=None, transfer_dataset=False, restart_dataset_epoch=False,
+                   generation_expert_backend="reference",
+                   precomputed_think=None, precomputed_think_source=None, override_learning_rate=False,
+                   precomputed_think_manifest=None, fixed_loss_diagnostic_limit=0,
+                   fixed_loss_interval_seconds=0, packed_cache_mib=256,
+                   long_context=False, query_chunk_size=128,
+                   execution_checkpoint_group_size=2, offload_checkpoints_runtime=False):
     """Capacity backward-only or three-snapshot controlled optimizer experiment.
 
     Outputs are private, append-only evidence. Capacity inputs are explicitly
@@ -1002,6 +1316,26 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
     exists in capacity mode. Training samples share one deterministic order across
     arms; every self-Think sample regenerates with the latest adapter revision.
     """
+    if type(packed_cache_mib) is not int or packed_cache_mib <= 0:
+        raise ValueError("packed_cache_mib must be a positive integer")
+    if type(long_context) is not bool or type(offload_checkpoints_runtime) is not bool:
+        raise ValueError("Long-context and runtime-offload flags must be booleans")
+    if type(query_chunk_size) is not int or query_chunk_size <= 0:
+        raise ValueError("query_chunk_size must be a positive integer")
+    if type(execution_checkpoint_group_size) is not int or not 1 <= execution_checkpoint_group_size <= 16:
+        raise ValueError("execution_checkpoint_group_size must be between 1 and 16")
+    if not long_context and (query_chunk_size != 128 or execution_checkpoint_group_size != 2 or offload_checkpoints_runtime):
+        raise ValueError("Runtime long-context memory controls require explicit long_context")
+    if long_context:
+        if (mode != "experiment" or torch.device(device).type != "cuda"
+                or not precomputed_think or not precomputed_think_source
+                or not initial_adapter or not resume_training_state
+                or tuple(arms) != ("self_think_sft",)):
+            raise ValueError("Long-context SFT requires CUDA, fixed Think, full adapter/Adam resume and one self_think_sft arm")
+        if heldout_limit or fixed_loss_diagnostic_limit or fixed_loss_interval_seconds:
+            raise ValueError("Long-context SFT disables heldout and fixed diagnostics")
+        # Keep the parent's generation settings for exact Adam/resume identity.
+        # Fixed supplied Think and empty evaluation sets execute no generation.
     if generation_expert_backend not in {"reference", "nvfp4-gemv"}:
         raise ValueError("Unsupported generation expert backend")
     if generation_expert_backend != "reference" and not fp32_linear_accumulation:
@@ -1033,15 +1367,31 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
         raise ValueError("Invalid clipping, steps or heldout limit")
     if max_answer_tokens < 1:
         raise ValueError("Answer generation budget must be positive")
+    if (type(fixed_loss_diagnostic_limit) is not int or fixed_loss_diagnostic_limit < 0
+            or (mode != "experiment" and fixed_loss_diagnostic_limit)):
+        raise ValueError("Fixed loss diagnostics require experiment mode and a nonnegative limit")
+    if (type(fixed_loss_interval_seconds) is not int or fixed_loss_interval_seconds < 0
+            or (fixed_loss_interval_seconds and not fixed_loss_diagnostic_limit)):
+        raise ValueError("Periodic fixed loss requires a positive diagnostic sample count")
     lengths = tuple(int(x) for x in lengths)
     if mode == "capacity" and (not lengths or tuple(sorted(set(lengths))) != lengths
                                or any(x < 8 or x > 32768 for x in lengths)):
         raise ValueError("Capacity lengths must be strictly increasing between 8 and 32768")
     resume_state = None
+    if restart_dataset_epoch and (transfer_dataset or resume_training_state is None or start_sample_index != 0):
+        raise ValueError("Dataset epoch restart requires saved state, zero cursor and no dataset transfer")
     if transfer_dataset and resume_training_state is None:
         raise ValueError("Dataset transfer requires a saved optimizer companion")
     if override_learning_rate and resume_training_state is None:
         raise ValueError("Learning-rate override requires a saved optimizer companion")
+    if long_context:
+        config = _long_context_adapter_config(initial_adapter)
+    precomputed_manifest_sha256 = None
+    if precomputed_think_manifest is not None:
+        if precomputed_think is None:
+            raise ValueError("Precomputed Think manifest requires a cache")
+        with Path(precomputed_think_manifest).open("rb") as source:
+            precomputed_manifest_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
     if resume_training_state is not None:
         if mode != "experiment" or tuple(arms) != ("self_think_sft",) or initial_adapter is None or data is None:
             raise ValueError("Full-state resume requires one self_think_sft arm, data and initial adapter")
@@ -1050,36 +1400,73 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
         resume_state = _load_training_state(resume_training_state, adapter_path=initial_adapter,
             optimizer_step=initial_optimizer_steps, next_sample_index=start_sample_index,
             transfer_dataset=transfer_dataset, override_learning_rate=override_learning_rate,
+            restart_dataset_epoch=restart_dataset_epoch,
             expected_training={"prepared_sha256": data_sha256, "profile": str(Path(profile).resolve()),
-                "config": asdict(config), "seed": seed, "learning_rate": learning_rate, "clip_norm": clip_norm,
+                "config": config.to_dict(), "seed": seed, "learning_rate": learning_rate, "clip_norm": clip_norm,
                 "generation_mode": generation_mode, "cache_gate_policy": cache_gate_policy,
+                "precomputed_think_manifest_sha256": precomputed_manifest_sha256,
                 "allow_numeric_drift_research": allow_numeric_drift_research,
                 "reference_dtype": reference_dtype, "fp32_linear_accumulation": fp32_linear_accumulation})
     precomputed = None
     precomputed_source_sha256 = precomputed_sha256 = None
+    selected = train = heldout = None
+    prepared_sha256 = None
+    if mode == "experiment":
+        if data is None:
+            raise ValueError("Prepared Claude conversation data is required")
+        from qwen_exo_booster.native_lazy_training_data import load_prepared_examples_lazy
+        selected = load_prepared_examples_lazy(data, profile=profile)
+        prepared_sha256 = selected.sha256
+        if resume_state is not None and prepared_sha256 != data_sha256:
+            raise ValueError("Prepared data changed during resume preflight")
+        train = selected.split("train")
+        heldout = selected.split("heldout")[:heldout_limit]
+        if not train or (heldout_limit > 0 and not heldout):
+            raise ValueError("Nonempty train and requested heldout splits are required")
+        if fixed_loss_diagnostic_limit > len(train):
+            raise ValueError("Fixed loss diagnostic limit exceeds training examples")
     if (precomputed_think is None) != (precomputed_think_source is None):
         raise ValueError("Precomputed Think requires both cache and original prepared source")
     if precomputed_think is not None:
         if mode != "experiment" or data is None:
             raise ValueError("Precomputed Think requires experiment mode and prepared data")
-        from qwen_exo_booster.native_mid_lora_self_think import load_prepared_examples, file_sha256
-        from qwen_exo_booster.native_precomputed_think import load_precomputed_thinks
-        precomputed_source_sha256 = file_sha256(precomputed_think_source)
-        precomputed_sha256 = file_sha256(precomputed_think)
-        originals = {x.provenance["sample_hash"]: x for x in load_prepared_examples(precomputed_think_source)}
-        selected = load_prepared_examples(data)
-        if any(originals.get(x.provenance["sample_hash"]) != x for x in selected):
-            raise ValueError("Precomputed subset differs from original prepared examples")
-        precomputed = load_precomputed_thinks(precomputed_think, selected,
-            prepared_data_sha256=precomputed_source_sha256)
-        del originals, selected
+        from qwen_exo_booster.native_lazy_training_data import load_precomputed_thinks_lazy
+        if Path(precomputed_think_source).samefile(data):
+            originals = selected
+        else:
+            originals = load_prepared_examples_lazy(precomputed_think_source, profile=profile)
+        precomputed_source_sha256 = originals.sha256
+        if originals is not selected:
+            for example in selected:
+                sample_hash = example.provenance["sample_hash"]
+                if sample_hash not in originals.sample_indices or originals.by_sample(sample_hash) != example:
+                    raise ValueError("Precomputed subset differs from original prepared examples")
+            del example
+        precomputed = load_precomputed_thinks_lazy(precomputed_think, selected,
+            prepared_data_sha256=precomputed_source_sha256, merge_manifest=precomputed_think_manifest)
+        precomputed_sha256 = precomputed.sha256
+        del originals
     if resume_state is not None and not transfer_dataset:
         if resume_state["training"].get("precomputed_think_sha256") != precomputed_sha256:
             raise ValueError("Changing fixed Think policy requires explicit dataset transfer")
-    if data is not None and precomputed is None:
-        with Path(data).open(encoding="utf-8") as source:
-            if any(json.loads(line).get("schema") == 2 for line in source if line.strip()):
-                raise ValueError("Recovered dual-context samples require precomputed full-context Think")
+    if selected is not None and precomputed is None:
+        if any(example.generation_input_ids is not None for example in selected):
+            raise ValueError("Recovered dual-context samples require precomputed full-context Think")
+    sequence_limit = 131072 if long_context else 32768
+    max_assembled_tokens = 0
+    if selected is not None:
+        for example in selected:
+            ordinary = {"input_ids": example.ordinary_input_ids, "labels": example.ordinary_labels}
+            _validate_assembled_context(ordinary, sequence_limit)
+            if precomputed is not None:
+                from qwen_exo_booster.native_precomputed_think import validate_record
+                assembled = validate_record(precomputed[example.provenance["sample_hash"]], example,
+                    prepared_data_sha256=precomputed_source_sha256)
+                max_assembled_tokens = max(max_assembled_tokens, _validate_assembled_context(assembled, sequence_limit))
+                del assembled
+            elif len(example.question_input_ids) + example.allowed_think_tokens + len(example.answer_suffix_ids) > sequence_limit:
+                raise ValueError("Prepared SFT sequence requires explicit long-context mode; no truncation")
+        del example, ordinary
     output = Path(output).resolve()
     repo = Path(__file__).resolve().parents[2]
     if output.is_relative_to(repo):
@@ -1088,13 +1475,17 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
     if reference_dtype not in {"bfloat16", "float32"}:
         raise ValueError("reference_dtype must be bfloat16 or float32")
     started = time.perf_counter()
-    report = {"mode": mode, "config": asdict(config), "optimizer_steps": 0,
+    report = {"mode": mode, "config": config.to_dict(), "optimizer_steps": 0,
               "seed": seed, "learning_rate": learning_rate, "clip_norm": clip_norm,
               "weight_reference": "NVFP4 decoded W4A16, not serving W4A4",
               "decode_mode": generation_mode,
               "cache_gate_policy": cache_gate_policy,
               "generation_expert_backend": generation_expert_backend,
+              "packed_cache_mib": packed_cache_mib,
+              "dataset_loading": "validated_lazy_jsonl",
               "precomputed_think_sha256": precomputed_sha256,
+              "precomputed_think_manifest_sha256": precomputed_manifest_sha256,
+              "fixed_loss_diagnostic_limit": fixed_loss_diagnostic_limit,
               "think_policy": "fixed_precomputed_teacher_no_sampling_gradient" if precomputed is not None else "fresh_current_adapter",
               "numeric_policy": "exploratory_cached_decode_drift" if allow_numeric_drift_research else "strict_equivalence",
               "allow_numeric_drift_research": bool(allow_numeric_drift_research),
@@ -1106,6 +1497,20 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
                               "No serving deployment or online environment mutation",
                               "Frozen mapped expert/PLE files are read-only; full file-byte hashing is not performed",
                               "Fresh-prefix Think decoding can cost a full native model pass per token"]}
+    dataset_epoch = _dataset_epoch_metadata(resume_state, restart=restart_dataset_epoch,
+        state_path=resume_training_state, prepared_sha256=prepared_sha256)
+    report["dataset_epoch"] = dataset_epoch
+    report["restart_dataset_epoch"] = restart_dataset_epoch
+    report["router_frozen"] = True
+    report["execution_memory_policy"] = {
+        "long_context": long_context, "max_sequence_tokens": sequence_limit,
+        "max_assembled_tokens": max_assembled_tokens,
+        "query_chunk_size": query_chunk_size if long_context else None,
+        "checkpoint_group_size": execution_checkpoint_group_size if long_context else config.checkpoint_group_size,
+        "offload_checkpoints": offload_checkpoints_runtime if long_context else config.offload_checkpoints,
+        "canonical_adapter_config_unchanged": True, "cropping": False,
+        "one_optimizer_step_per_whole_example": True,
+        "numerical_and_capacity_acceptance": "external_gate_not_established_by_configuration"}
     report["limitations"].append("Training and cached generation share deterministic chunked QSA selection. Equal-score ties use lower block index, not native varying-width TopK's unspecified tie ordering. Adapter-revision policy validates one representative actual causal prefix per exact adapter tensor revision, not every subsequent prefix; native KV/GDN/PLE state is fresh per generation.")
     report["limitations"].append("Think admissibility/budget reserves the complete gold suffix length; no gold content reaches sampling. " +
         ("Fixed teacher Think is reused; it is not refreshed after learner updates, and evaluation generates actions from that fixed context."
@@ -1128,6 +1533,7 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
             report["native_cache_gates"].append(payload["native_cache_gate"])
         emit("generation_progress", payload)
     reference = suffix = None
+    runtime_context = ExitStack()
     try:
         if generation_mode == "native-cache" and mode == "experiment":
             if cpu_validation_receipt is None:
@@ -1147,12 +1553,24 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
         torch.manual_seed(seed)
         reference = load_mid_lora_reference(profile, device=device,
             dtype=getattr(torch, reference_dtype) if torch.device(device).type == "cuda" else torch.float32)
+        reference.native_checkpoint.packed_cache_bytes = packed_cache_mib * (1 << 20)
+        report["packed_cache_bytes"] = reference.native_checkpoint.packed_cache_bytes
         report["reference_activation_dtype"] = str(reference.lm_head.weight.dtype)
         report["weight_reference"] = "Frozen original NVFP4 experts decoded to " + report["reference_activation_dtype"] + "; not serving W4A4"
         if fp32_linear_accumulation:
             from qwen_exo_booster.native_mid_lora_precision import install_frozen_fp32_accumulation
             report["stable_linear_policy"] = install_frozen_fp32_accumulation(reference)
         suffix = build_persistent_mid_lora(reference, config)
+        if long_context:
+            if reference.config.num_experts != 512 or reference.config.num_experts_per_tok != 10:
+                raise ValueError("Long-context SFT requires the 512-expert/top10 native base")
+            if max_assembled_tokens > reference.config.max_position_embeddings:
+                raise ValueError("Assembled long-context SFT sequence exceeds model capacity")
+            suffix._execution_checkpoint_group_size = execution_checkpoint_group_size
+            suffix._execution_offload_checkpoints = offload_checkpoints_runtime
+            from qwen_exo_booster.native_long_context_qsa import bounded_qsa
+            report["bounded_qsa"] = runtime_context.enter_context(bounded_qsa(reference, query_chunk_size=query_chunk_size))
+            emit("long_context_memory_policy", report["execution_memory_policy"])
         reference._mid_lora_decode_mode = generation_mode
         reference._mid_lora_generation_expert_backend = generation_expert_backend
         reference._mid_lora_cache_gate_policy = cache_gate_policy
@@ -1163,13 +1581,14 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
         report["native_fast_paths"] = getattr(reference, "native_fast_path_report", {})
         base_hashes = frozen_fingerprint(reference)
         report["frozen_initial_sha256"] = base_hashes
-        # Only the tiny adapter is copied; all arms share identical immutable base storage.
-        pristine = {name: p.detach().clone() for name, p in suffix._adapter_tensors().items()}
+        # Only comparison arms need a pristine copy; routed adapters are not tiny.
+        pristine = ({name: p.detach().to(device="cpu", copy=True) for name, p in suffix._adapter_tensors().items()}
+                    if mode == "experiment" and len(arms) > 1 else {})
         def reset(load_initial=False):
             suffix.zero_grad(set_to_none=True)
             with torch.no_grad():
-                for name, parameter in suffix._adapter_tensors().items():
-                    parameter.copy_(pristine[name])
+                for name, original in pristine.items():
+                    suffix._adapter_tensors()[name].copy_(original)
             if load_initial:
                 if initial_adapter is None:
                     raise ValueError("warm-start adapter is required")
@@ -1199,19 +1618,11 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
         else:
             from transformers import AutoTokenizer
             from qwen_exo_booster.native_mid_lora_self_think import (
-                load_prepared_examples, assemble_self_think, generation_plan, validate_prepared_profile,
+                assemble_self_think, generation_plan,
             )
-            if data is None:
-                raise ValueError("Prepared Claude conversation data is required")
-            with Path(data).open("rb") as source:
-                prepared_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
-            train = load_prepared_examples(data, split="train")
-            heldout = load_prepared_examples(data, split="heldout")[:heldout_limit]
-            if not train or (heldout_limit > 0 and not heldout):
-                raise ValueError("Nonempty train and requested heldout splits are required")
             report["heldout_evaluation_enabled"] = heldout_limit > 0
-            validate_prepared_profile(train + heldout, profile)
-            tokenizer = AutoTokenizer.from_pretrained(profile, local_files_only=True, trust_remote_code=False)
+            tokenizer = (AutoTokenizer.from_pretrained(profile, local_files_only=True, trust_remote_code=False)
+                         if heldout else None)
             report["baseline"] = _evaluate(reference, suffix, heldout, tokenizer,
                 max_answer_tokens=max_answer_tokens, routing_probe_tokens=routing_probe_tokens,
                 revision="frozen-base-zero-adapter", emit=emit,
@@ -1226,37 +1637,66 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
             checkpoint_directory = output / "checkpoints"
             checkpoint_directory.mkdir()
             order = torch.randperm(len(train), generator=torch.Generator().manual_seed(seed)).tolist()
+            if fixed_loss_diagnostic_limit > len(train):
+                raise ValueError("Fixed loss diagnostic limit exceeds training examples")
+            fixed_cases = _fixed_loss_cases(train, order[:fixed_loss_diagnostic_limit],
+                precomputed=precomputed, source_sha256=precomputed_source_sha256)
+            report["fixed_loss_diagnostic_policy"] = {
+                "selection": "first N indices from seeded training permutation",
+                "count": len(fixed_cases), "in_sample": True,
+                "labels": "original prepared/fixed-cache labels; no generation or mask changes",
+                "boundaries": "zero-based half-open label spans; position zero excluded by causal shift",
+                "interpretation": "same-example teacher-forced NLL only, not generalization or tool success"}
             accepted_indices = []
             # Generate/train first, then replay the identical accepted examples
             # from pristine initialization for the ordinary control. Rejected
             # Think never silently removes examples from just one training arm.
             for arm in arms:
                 reset(load_initial=(arm == "self_think_sft" and initial_adapter is not None))
+                initial_revision = (f"initial-adapter:step-{initial_optimizer_steps}"
+                                    if arm == "self_think_sft" and initial_adapter is not None
+                                    else "frozen-base-zero-adapter")
+                fixed_before = _fixed_loss_diagnostics(reference, suffix, fixed_cases,
+                    revision=f"{arm}:{initial_revision}", emit=emit)
                 optimizer = torch.optim.AdamW(list(suffix.adapter_parameters()), lr=learning_rate,
                                               betas=(.9, .999), eps=1e-8, weight_decay=0., foreach=False)
                 restored_optimizer_steps = 0
+                parameter_names = list(suffix._adapter_tensors())
+                parameter_step_offsets = dict.fromkeys(parameter_names, 0)
+                parameter_birth_steps = dict(parameter_step_offsets)
+                parameter_inactive_steps = dict.fromkeys(suffix.optional_parameter_names(), 0)
                 if resume_state is not None:
                     restored_optimizer_steps = _restore_training_state(resume_state, optimizer,
-                        [name + ending for name in suffix.target_names for ending in (".lora_A", ".lora_B")],
+                        parameter_names,
                         override_learning_rate=override_learning_rate)
+                    parameter_step_offsets = _parameter_step_offsets(resume_state["progress"], parameter_names)
+                    parameter_birth_steps, parameter_inactive_steps = _parameter_age_metadata(
+                        resume_state["progress"], parameter_names)
                     emit("training_state_restored", {"path": str(resume_training_state),
                         "optimizer_step": initial_optimizer_steps, "optimizer_session_step": restored_optimizer_steps,
+                        "parameter_step_offsets": parameter_step_offsets,
                         "next_sample_index": start_sample_index, "adapter_sha256": resume_state["adapter_sha256"],
                         "dataset_transfer": transfer_dataset,
+                        "restart_dataset_epoch": restart_dataset_epoch,
+                        "dataset_epoch": dataset_epoch,
                         "learning_rate_override": override_learning_rate,
                         "previous_learning_rate": resume_state["training"]["learning_rate"],
                         "learning_rate": learning_rate,
                         "previous_data_sha256": resume_state["training"]["prepared_sha256"],
                         "current_data_sha256": prepared_sha256})
+                if resume_state is None:
+                    _initialize_optimizer_states(optimizer)
                 if arm == "self_think_sft":
                     accepted_indices = []
-                    if resume_state is not None and not transfer_dataset:
+                    if resume_state is not None and not transfer_dataset and not restart_dataset_epoch:
                         accepted_indices = list(resume_state["progress"]["accepted_example_indices"])
                 sample_indices = [order[i % len(order)] for i in range(start_sample_index, start_sample_index + steps)] if arm == "self_think_sft" else list(accepted_indices)
                 arm_report = {"optimizer_steps": initial_optimizer_steps if arm == "self_think_sft" and initial_adapter is not None else 0, "attempted_examples": len(sample_indices), "samples": [],
                               "optimizer_steps_this_run": 0, "start_sample_index": start_sample_index if arm == "self_think_sft" else 0,
                               "fresh_pristine_adapter": initial_adapter is None, "warm_start_adapter": initial_adapter}
                 report["arms"][arm] = arm_report
+                fixed_interval_started = time.monotonic()
+                next_fixed_loss = fixed_interval_started + fixed_loss_interval_seconds if fixed_loss_interval_seconds else float("inf")
                 for step, example_index in enumerate(sample_indices):
                     example = train[example_index]
                     revision = f"{arm}:step-{arm_report['optimizer_steps']}"
@@ -1288,13 +1728,15 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
                                 adapter_revision=revision, generation_seconds=generation["seconds"])
                         except ValueError as error:
                             sample["excluded"] = str(error)
-                            arm_report["samples"].append(sample)
                             emit("training_sample", {"arm": arm, **sample})
+                            arm_report["samples"].append(_training_sample_summary(sample))
                             continue
+                    _validate_assembled_context(assembled, min(sequence_limit, reference.config.max_position_embeddings))
                     metrics = _backward(reference, suffix, _ids(assembled["input_ids"], reference),
                                         _ids(assembled["labels"], reference), clip_norm=clip_norm)
                     optimizer.step()
-                    if any(not bool(torch.isfinite(p).all()) for p in suffix.adapter_parameters()):
+                    _advance_inactive_offsets(suffix, parameter_step_offsets, parameter_inactive_steps)
+                    if not _finite_tensors(suffix.adapter_parameters()):
                         raise FloatingPointError("Nonfinite adapter after optimizer step")
                     arm_report["optimizer_steps"] += 1
                     arm_report["optimizer_steps_this_run"] += 1
@@ -1310,24 +1752,31 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
                     training_state = _save_training_state(
                         checkpoint_path.with_suffix(".training.pt"), optimizer=optimizer,
                         adapter_path=checkpoint_path,
-                        parameter_names=[name + suffix_name for name in suffix.target_names
-                                         for suffix_name in (".lora_A", ".lora_B")],
+                        parameter_names=parameter_names,
                         progress={"arm": arm, "optimizer_step": arm_report["optimizer_steps"],
                                   "optimizer_session_step": restored_optimizer_steps + arm_report["optimizer_steps_this_run"],
+                                  "parameter_step_offsets": parameter_step_offsets,
+                                  "parameter_birth_steps": parameter_birth_steps,
+                                  "parameter_inactive_steps": parameter_inactive_steps,
+                                  "dataset_epoch": dataset_epoch,
                                   "next_sample_index": sample["sample_index"] + 1,
                                   "accepted_example_indices": accepted_indices + [example_index] if arm == "self_think_sft" else list(accepted_indices)},
                         training={"prepared_data": str(Path(data).resolve()), "prepared_sha256": prepared_sha256,
-                                  "profile": str(Path(profile).resolve()), "config": asdict(config),
+                                  "profile": str(Path(profile).resolve()), "config": config.to_dict(),
                                   "seed": seed, "learning_rate": learning_rate, "clip_norm": clip_norm,
                                   "generation_mode": generation_mode, "cache_gate_policy": cache_gate_policy,
                                   "generation_expert_backend": generation_expert_backend,
                                   "precomputed_think_sha256": precomputed_sha256,
                                   "precomputed_think_source_sha256": precomputed_source_sha256,
+                                  "precomputed_think_manifest_sha256": precomputed_manifest_sha256,
                                   "allow_numeric_drift_research": allow_numeric_drift_research,
                                   "reference_dtype": reference_dtype, "fp32_linear_accumulation": fp32_linear_accumulation,
+                                  "execution_memory_policy": report["execution_memory_policy"],
                                   "initial_adapter": str(initial_adapter) if initial_adapter is not None else None,
                                   "initial_optimizer_steps": initial_optimizer_steps,
                                   "dataset_transfer": transfer_dataset,
+                                  "restart_dataset_epoch": restart_dataset_epoch,
+                                  "dataset_epoch": dataset_epoch,
                                   "learning_rate_override": override_learning_rate,
                                   "previous_learning_rate": resume_state["training"]["learning_rate"] if resume_state is not None else None,
                                   "parent_training_state": str(resume_training_state) if resume_training_state is not None else None,
@@ -1339,6 +1788,7 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
                         "total_optimizer_steps": report["optimizer_steps"],
                         "sample_index": sample["sample_index"], "next_sample_index": sample["sample_index"] + 1,
                         "optimizer_session_step": restored_optimizer_steps + arm_report["optimizer_steps_this_run"],
+                        "dataset_epoch": dataset_epoch,
                         "adapter_revision": f"{arm}:step-{arm_report['optimizer_steps']}",
                         "path": str(checkpoint_path), "prepared_data": str(Path(data).resolve()),
                         "source": example.provenance, "adapter_only": True,
@@ -1348,15 +1798,34 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
                     _sync(device)
                     sample.update(metrics, seconds=time.perf_counter() - begin, memory=_memory(device),
                                   adapter_revision_after=f"{arm}:step-{arm_report['optimizer_steps']}")
-                    arm_report["samples"].append(sample)
                     emit("training_sample", {"arm": arm, **sample})
-                arm_report["optimizer_state_steps"] = [int(state["step"].item()) for state in optimizer.state.values()]
-                if any(value != restored_optimizer_steps + arm_report["optimizer_steps_this_run"] for value in arm_report["optimizer_state_steps"]):
-                    raise AssertionError("AdamW per-parameter update counters disagree")
+                    arm_report["samples"].append(_training_sample_summary(sample))
+                    if time.monotonic() >= next_fixed_loss:
+                        elapsed = time.monotonic() - fixed_interval_started
+                        periodic = _fixed_loss_diagnostics(reference, suffix, fixed_cases,
+                            revision=f"{arm}:step-{arm_report['optimizer_steps']}", emit=emit, before=fixed_before)
+                        emit("periodic_fixed_loss_summary", {"arm": arm,
+                            "elapsed_training_seconds": elapsed,
+                            "optimizer_step": arm_report["optimizer_steps"],
+                            "examples": len(periodic),
+                            "before_mean": sum(row["loss"] for row in fixed_before) / len(fixed_before),
+                            "current_mean": sum(row["loss"] for row in periodic) / len(periodic),
+                            "in_sample": True})
+                        next_fixed_loss = time.monotonic() + fixed_loss_interval_seconds
+                arm_report["parameter_step_offsets"] = parameter_step_offsets
+                arm_report["parameter_birth_steps"] = parameter_birth_steps
+                arm_report["parameter_inactive_steps"] = parameter_inactive_steps
+                arm_report["dataset_epoch"] = dataset_epoch
+                arm_report["optimizer_state_steps"] = _optimizer_parameter_steps(optimizer,
+                    parameter_names, restored_optimizer_steps + arm_report["optimizer_steps_this_run"],
+                    parameter_step_offsets)
                 del optimizer
                 if arm_report["optimizer_steps_this_run"] == 0:
                     raise RuntimeError(f"{arm}: no valid optimizer examples; refusing a fake trained arm")
                 arm_report["adapter_roundtrip"] = _roundtrip(suffix, output / f"{arm}.safetensors")
+                arm_report["fixed_loss_diagnostics"] = {"before": fixed_before,
+                    "after": _fixed_loss_diagnostics(reference, suffix, fixed_cases,
+                        revision=f"{arm}:step-{arm_report['optimizer_steps']}", emit=emit, before=fixed_before)}
                 arm_report["heldout"] = _evaluate(reference, suffix, heldout, tokenizer,
                     max_answer_tokens=max_answer_tokens, routing_probe_tokens=routing_probe_tokens,
                     revision=f"{arm}:step-{arm_report['optimizer_steps']}", emit=emit,
@@ -1378,6 +1847,7 @@ def run_experiment(*, profile, output, mode, authorize_gpu=False, authorize_trai
         report["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
+        runtime_context.close()
         report["seconds"] = time.perf_counter() - started
         report["memory"] = _memory(device)
         if reference is not None:

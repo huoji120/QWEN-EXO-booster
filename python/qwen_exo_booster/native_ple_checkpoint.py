@@ -548,6 +548,22 @@ def validate_cuda_linear_parity(checkpoint, prefix, *, device="cuda", dtype=torc
             "packed_cache": cache}
 
 
+class RoutedProjectionLoRA(nn.Module):
+    """One expert projection; no batched parameter or dense scatter gradient."""
+
+    def __init__(self, in_features, out_features, rank, alpha, *, device):
+        super().__init__()
+        self.scale = float(alpha) / rank
+        self.lora_A = nn.Parameter(torch.empty(rank, in_features, device=device, dtype=torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros(out_features, rank, device=device, dtype=torch.float32))
+        nn.init.kaiming_uniform_(self.lora_A, a=5 ** 0.5)
+
+    def forward(self, inputs, base):
+        with torch.autocast(device_type=inputs.device.type, enabled=False):
+            delta = F.linear(F.linear(inputs.float(), self.lora_A), self.lora_B)
+        return base + delta.to(base.dtype) * self.scale
+
+
 class FrozenCheckpointExperts(nn.Module):
     """HF eager experts API, preserving every top-K route and router derivative."""
 
@@ -567,9 +583,29 @@ class FrozenCheckpointExperts(nn.Module):
                                    ("down_proj", (hidden_size, intermediate_size))):
                 if checkpoint.linear_shape(f"{root}.{part}") != expected:
                     raise ValueError(f"{root}.{part}: checkpoint expert geometry mismatch")
+        self.lora_experts = nn.ModuleList()
+        self.active_lora_experts: set[int] = set()
+
+    def attach_lora(self, rank, alpha, *, device):
+        """Adapt every expert, retaining separate leaves for sparse Adam updates."""
+        if self.lora_experts:
+            raise ValueError("mid_lora_routed_experts_already_attached")
+        if rank != 4 or alpha != 8.0:
+            raise ValueError("mid_lora_routed_requires_rank4_alpha8")
+        self.lora_experts.extend(nn.ModuleDict({
+            "gate_proj": RoutedProjectionLoRA(self.hidden_size, self.intermediate_size, rank, alpha, device=device),
+            "up_proj": RoutedProjectionLoRA(self.hidden_size, self.intermediate_size, rank, alpha, device=device),
+            "down_proj": RoutedProjectionLoRA(self.intermediate_size, self.hidden_size, rank, alpha, device=device),
+        }) for _ in range(self.num_experts))
+
+    def _projection(self, inputs, expert, name):
+        base = frozen_linear(inputs, self.checkpoint, f"{self.prefix}.{expert}.{name}")
+        if self.lora_experts:
+            return self.lora_experts[expert][name](inputs, base)
+        return base
 
     def _generation_decode(self, hidden_states, top_k_index, top_k_weights):
-        if (_GENERATION_EXPERT_BACKEND.get() != "nvfp4-gemv" or torch.is_grad_enabled()
+        if (self.lora_experts or _GENERATION_EXPERT_BACKEND.get() != "nvfp4-gemv" or torch.is_grad_enabled()
                 or not hidden_states.is_cuda or hidden_states.dtype != torch.bfloat16
                 or hidden_states.shape != (1, 2560) or self.intermediate_size != 640
                 or not hidden_states.is_contiguous() or not top_k_weights.is_contiguous()
@@ -632,10 +668,11 @@ class FrozenCheckpointExperts(nn.Module):
             tokens = selected // top_k_index.shape[1]
             slots = selected % top_k_index.shape[1]
             inputs = hidden_states.index_select(0, tokens)
-            root = f"{self.prefix}.{expert}"
-            gate = frozen_linear(inputs, self.checkpoint, root + ".gate_proj")
-            up = frozen_linear(inputs, self.checkpoint, root + ".up_proj")
-            values = frozen_linear(F.silu(gate) * up, self.checkpoint, root + ".down_proj")
+            if self.lora_experts and torch.is_grad_enabled():
+                self.active_lora_experts.add(expert)
+            gate = self._projection(inputs, expert, "gate_proj")
+            up = self._projection(inputs, expert, "up_proj")
+            values = self._projection(F.silu(gate) * up, expert, "down_proj")
             values = values * top_k_weights[tokens, slots].to(values.dtype).unsqueeze(-1)
             output.index_add_(0, tokens, values)
         return output

@@ -2157,6 +2157,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         Only supports pre-quantized checkpoints with FP8 weights and scales.
         """
+        routed_lora = getattr(layer, "_qwen_exo_routed_lora", None)
+        if routed_lora is not None:
+            return routed_lora.finalize()
         if getattr(layer, "qwen_exo_moe_cpu_offload", False):
             return layer.expert_bank.finalize()
         if getattr(layer, "inference_moe_w13_interleaved", False) and not getattr(
@@ -2534,6 +2537,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer: FusedMoE,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        routed_lora = getattr(layer, "_qwen_exo_routed_lora", None)
+        if routed_lora is not None:
+            return routed_lora.apply(dispatch_output)
 
         # Note: dispatch_output may be a DeepEPLLDispatchOutput (no topk_output
         # attribute -- topk_ids/topk_weights live directly on the dispatch

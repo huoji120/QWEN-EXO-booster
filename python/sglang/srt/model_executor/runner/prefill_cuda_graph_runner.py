@@ -118,6 +118,48 @@ logger = logging.getLogger(__name__)
 _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
 
 
+def _initialize_qwen4_prefill_capture_positions(positions, mrope_positions):
+    """The capture batch is one ordinary sequence, not repeated position zero."""
+    positions.copy_(torch.arange(positions.numel(), device=positions.device, dtype=positions.dtype))
+    if mrope_positions is not None:
+        mrope_positions.copy_(positions.unsqueeze(0).expand_as(mrope_positions))
+
+
+def _qwen4_breakable_batch_supported(batch, capture_tokens):
+    """No padding or mode coercion: prefix/chunk state stays in eager breaks."""
+    n = len(batch.input_ids)
+    if (
+        batch.forward_mode != ForwardMode.EXTEND
+        or batch.batch_size != 1
+        or n not in capture_tokens
+        or batch.extend_seq_lens_cpu != [n]
+        or batch.num_token_non_padded_cpu not in (None, n)
+        or batch.spec_info is not None
+    ):
+        return False
+    if any(item is not None for item in (getattr(batch, "mm_inputs", None) or ())):
+        return False
+    for name in (
+        "input_embeds", "replace_embeds", "encoder_lens",
+        "tbo_parent_token_range", "tbo_children", "attn_cp_metadata",
+        "qwen4_ple_graph_embeddings", "qwen_exo_engram_extend",
+        "qwen_exo_engram_mask",
+    ):
+        if getattr(batch, name, None) is not None:
+            return False
+    for name in (
+        "qwen_exo_observe",
+        "qwen_exo_latent_transplants", "qwen_exo_activation_editors",
+        "qwen_exo_attention_diagnostics", "qwen_exo_trajectory_spans",
+        "qwen_exo_user_query_spans", "qwen_exo_score_bias_anchor_spans",
+        "qwen_exo_persisted_user_queries", "qwen_exo_score_bias_blocks",
+        "qwen_exo_score_bias_phases",
+    ):
+        if any(getattr(batch, name, None) or ()):
+            return False
+    return True
+
+
 def prefill_failure_msg(backend_name: str) -> str:
     """Render PREFILL_CUDA_GRAPH_CAPTURE_FAILED_MSG with a backend-specific
     numbered suggestion list. The runner is only constructed for BREAKABLE
@@ -172,6 +214,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # --- prefill graph config -------------------------------------
         prefill_config = model_runner.server_args.cuda_graph_config.prefill
         self.prefill_backend_name = prefill_config.backend
+        self._qwen4_breakable = bool(getattr(
+            model_runner.server_args, "qwen4_experimental_breakable_prefill", False
+        ))
+        self._qwen4_prefill_eager = self._qwen4_breakable and model_runner.is_draft_worker
+        self._qwen4_breakable = self._qwen4_breakable and not model_runner.is_draft_worker
+        self._qwen4_hc_outputs = {}
+        self._qwen4_replay_logged = False
+        if self._qwen4_breakable:
+            from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+            if (
+                not isinstance(model_runner.model, Qwen4ExpForConditionalGeneration)
+                or self.prefill_backend_name != Backend.BREAKABLE
+            ):
+                raise ValueError("experimental Qwen4 prefill supports only target Qwen4 breakable graphs")
         # bs in prefill carries the captured shape (token count for
         # tc_piecewise) — one shape knob per phase.
         capture_tokens = prefill_config.bs
@@ -353,6 +410,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._input_embeds_arg_idx = (
                 params.index("input_embeds") if "input_embeds" in params else None
             )
+        if self._qwen4_breakable and not any(
+            getattr(layer, "is_qsa", False) for layer in self.layer_model.layers
+        ):
+            raise ValueError("experimental Qwen4 prefill requires QSA layers")
 
         # --- aiter chip info pre-warming (AMD) -------------------------
         maybe_pre_warm_aiter_chip_info()
@@ -369,7 +430,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return (
             self.model_runner.server_args.enable_mamba_extra_buffer()
             and not self.model_runner.server_args.disable_radix_cache
-            and self.model_runner.spec_algorithm.is_none()
+            and (self.model_runner.spec_algorithm.is_none() or self._qwen4_breakable)
         )
 
     def _cache_loc_dtype(self):
@@ -673,6 +734,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch.set_attn_attend_prefix_cache(False)
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        if self._qwen4_prefill_eager:
+            return False
+        if self._qwen4_breakable and not _qwen4_breakable_batch_supported(
+            forward_batch, self.capture_num_tokens
+        ):
+            return False
         if self._is_full_backend and forward_batch.batch_size > self._capture_req_slots:
             return False
         if forward_batch.input_embeds is not None:
@@ -766,6 +833,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         def _slot(name):
             return registry.get_slot(name).slice_for(bs, num_tokens)
 
+        if self._qwen4_breakable:
+            _initialize_qwen4_prefill_capture_positions(
+                _slot("positions"),
+                _slot("mrope_positions") if registry.has_slot("mrope_positions") else None,
+            )
+
         if self.require_mlp_tp_gather:
             global_num_tokens_cpu = [num_tokens] * self.dp_size
         elif self.require_attn_tp_gather:
@@ -851,6 +924,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return forward_batch, self.model_runner.attn_backend
 
     def capture(self) -> None:
+        if self._qwen4_prefill_eager:
+            return
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
@@ -917,6 +992,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             dummies=None,
             post_warmup_hook=post_warmup_hook,
         )
+        if self._qwen4_breakable:
+            # The model's Python attribute is not replayed by CUDA graphs.
+            # Retain each bucket's HC tensor rather than the last captured bucket.
+            self._qwen4_hc_outputs[num_tokens] = self.layer_model.last_hc_hidden_states
+            hc = self._qwen4_hc_outputs[num_tokens]
+            if hc is None or hc.shape[0] != num_tokens:
+                raise RuntimeError("Qwen4 prefill capture did not retain its exact-bucket HC output")
 
     def load_batch(self, forward_batch: ForwardBatch, **kwargs) -> ForwardBatch:
         """Pad, populate static buffers, and build the static_forward_batch
@@ -945,14 +1027,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         mamba_track_indices = (
             _slot("mamba_track_indices")
             if registry.has_slot("mamba_track_indices")
+            and (not self._qwen4_breakable or forward_batch.mamba_track_indices is not None)
             else None
         )
         mamba_track_mask = (
-            _slot("mamba_track_mask") if registry.has_slot("mamba_track_mask") else None
+            _slot("mamba_track_mask")
+            if registry.has_slot("mamba_track_mask")
+            and (not self._qwen4_breakable or forward_batch.mamba_track_mask is not None)
+            else None
         )
         mamba_track_seqlens = (
             _slot("mamba_track_seqlens")
             if registry.has_slot("mamba_track_seqlens")
+            and (not self._qwen4_breakable or forward_batch.mamba_track_seqlens is not None)
             else None
         )
 
@@ -1134,6 +1221,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         1, static_n
                     )[: ie.shape[0]].copy_(ie)
             hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
+            if self._qwen4_breakable:
+                self.layer_model.last_hc_hidden_states = self._qwen4_hc_outputs[static_n]
+                if not self._qwen4_replay_logged:
+                    logger.info(
+                        "Qwen4 experimental breakable prefill replayed=True tokens=%d batch_size=%d; draft_prefill=eager",
+                        raw_num_tokens, forward_batch.batch_size,
+                    )
+                    self._qwen4_replay_logged = True
             return hs[:raw_num_tokens] if full_path else hs
 
         original_layer_forward = self.layer_model.forward

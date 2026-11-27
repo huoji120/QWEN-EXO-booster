@@ -98,13 +98,13 @@ def try_fused_gdn_output(
 ) -> torch.Tensor | None:
     """Decline unsupported paths so the caller uses its normal norm/projection.
 
-    Never reinterpret a quantizer's storage as BF16. INT8 is recognized using
-    the Dense backend's shared marker API, not dtype alone. No weight copy or
-    dequantization allocation is performed by this dispatch.
+    Native adapters use the original norm and base projection at every positive
+    row count, fusing only the LoRA epilogue. Unadapted layers retain the small-M
+    norm/output kernel. INT8 storage is recognized by the Dense marker API.
     """
     if (not enabled or tp_size != 1 or not core.is_cuda
             or core.dtype != torch.bfloat16 or core.ndim != 2
-            or core.shape[1] != 128 or not 48 <= core.shape[0] <= 384
+            or core.shape[1] != 128 or core.shape[0] < 48
             or core.shape[0] % 48 or gate.shape != core.shape
             or not norm.norm_before_gate or norm.group_size not in (None, 128)
             or norm.activation not in ("sigmoid", "silu", "swish")
@@ -131,6 +131,20 @@ def try_fused_gdn_output(
             or (int8 and scale.dtype != torch.bfloat16)
             or any(not t.is_cuda or t.device != core.device or not t.is_contiguous()
                    or t.data_ptr() % 16 for t in tensors)):
+        return None
+    residual = getattr(projection, "_qwen_exo_native_attention_residual", None)
+    if residual is not None:
+        if (getattr(residual, "fused_gdn_output_contract", None) != 1
+                or not callable(getattr(residual, "allows_fused_gdn_output", None))
+                or not residual.allows_fused_gdn_output(norm, projection)):
+            return None
+        # Preserve the live norm and quantizer GEMMs. Calling forward directly
+        # bypasses only the native hook proven consumable above; apply it once
+        # through the exact four-GEMM residual and fused BF16 epilogue.
+        normalized = norm(core, gate).reshape(core.shape[0] // 48, 6144)
+        base, _ = projection.forward(normalized)
+        return residual.forward_fused_gdn_output(normalized, base)
+    if core.shape[0] > 384:
         return None
     return fused_gdn_output(
         core, gate, norm.weight, weight, eps=norm.eps,
