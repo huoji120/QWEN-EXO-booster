@@ -61,7 +61,7 @@ class ProjectionResidual(nn.Module):
         return (hook is _linear_hook
                 and bool(getattr(projection, "_forward_hooks_with_kwargs", {}).get(key)))
 
-    def _block_deltas(self, inputs, base):
+    def _block_deltas(self, inputs, base, *, _fp32_inputs=None):
         if (inputs.dtype != torch.bfloat16 or base.dtype != torch.bfloat16
                 or inputs.device != self.a.device or base.device != self.a.device
                 or inputs.shape[-1] != self.a.shape[1]
@@ -69,7 +69,10 @@ class ProjectionResidual(nn.Module):
                 or inputs.shape[:-1] != base.shape[:-1]):
             raise RuntimeError(f"native_attention_lora_activation_contract_changed: {self.target}")
         with torch.autocast(device_type=inputs.device.type, enabled=False):
-            x = inputs.float()
+            x = inputs.float() if _fp32_inputs is None else _fp32_inputs
+            if (x.dtype != torch.float32 or x.device != inputs.device
+                    or x.shape != inputs.shape):
+                raise RuntimeError("native_attention_lora_shared_input_contract_changed")
             # Only these SM120 row counts preserve the two original FP32
             # rank-eight products. Other GEMM shapes can change reduction order.
             if (inputs.device == self._joint_a_device and inputs.ndim == 2
@@ -91,8 +94,8 @@ class ProjectionResidual(nn.Module):
                          *self.identity, self.target, float(delta.detach().abs().sum().item()))
             self.observed = True
 
-    def forward(self, inputs, base):
-        first, second = self._block_deltas(inputs, base)
+    def forward(self, inputs, base, *, _fp32_inputs=None):
+        first, second = self._block_deltas(inputs, base, _fp32_inputs=_fp32_inputs)
         delta = first + second
         self._observe(delta)
         return base + delta.to(base.dtype) * self.scale
@@ -116,6 +119,29 @@ class FusedProjectionResidual(nn.Module):
     def forward(self, inputs, base):
         if base.shape[-1] != sum(self.widths):
             raise RuntimeError("native_attention_lora_fused_width_mismatch")
+        # One call-owned conversion for Q/K/V or a paired GDN projection.
+        # Custom hooks can mutate inputs between children, so preserve their
+        # original call signatures and per-child conversion behavior instead.
+        share = (not torch.is_grad_enabled() and inputs.device.type == "cuda"
+                 and inputs.dtype == torch.bfloat16 and inputs.ndim == 2
+                 and inputs.is_contiguous() and len(self.residuals) > 1)
+        if share:
+            share = not any(getattr(module_hooks, name, None) for name in (
+                "_global_forward_pre_hooks", "_global_forward_hooks",
+                "_global_backward_pre_hooks", "_global_backward_hooks"))
+        if share:
+            share = all(
+                type(residual) is ProjectionResidual
+                and getattr(residual.forward, "__func__", None) is ProjectionResidual.forward
+                and not any(getattr(residual, name, None) for name in (
+                    "_forward_pre_hooks", "_forward_hooks",
+                    "_backward_pre_hooks", "_backward_hooks"))
+                for residual in self.residuals)
+        if share:
+            fp32_inputs = inputs.float()
+            return torch.cat(tuple(
+                residual(inputs, part, _fp32_inputs=fp32_inputs)
+                for residual, part in zip(self.residuals, base.split(self.widths, dim=-1))), dim=-1)
         return torch.cat(tuple(residual(inputs, part) for residual, part in
                                zip(self.residuals, base.split(self.widths, dim=-1))), dim=-1)
 

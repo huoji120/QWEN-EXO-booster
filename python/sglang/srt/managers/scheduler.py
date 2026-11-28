@@ -1030,6 +1030,9 @@ class Scheduler(
         self._qwen_exo_prefill_fairness = (
             BackgroundPrefillFairness() if self.server_args.enable_qwen_exo else None
         )
+        # At most one short warm prefill between progress by the same chunk.
+        # Keep only its ID, never an additional request/KV/GDN owner.
+        self._qwen_exo_warm_prefill_owner_id = None
         self._install_qwen_exo_cache_lifecycle()
         # The native bank holds session-initial GDN state (CUDA only).
         if self.server_args.enable_qwen_exo and not use_mlx():
@@ -1895,7 +1898,9 @@ class Scheduler(
             pool_stats_observer=self.pool_stats_observer,
             get_last_batch=lambda: self.last_batch,
             get_running_batch=lambda: self.running_batch,
-            get_parked_requests=self._qwen_exo_parked_reqs,
+            # The invariant checker deduplicates owners; include a same-lane
+            # chunk held outside the short prefill's batch as well.
+            get_parked_requests=self._qwen_exo_owned_reqs,
             get_reserved_mamba_slots=lambda: (
                 self.qwen_exo_native_state_bank.reserved_mamba_slots()
                 if self.qwen_exo_native_state_bank is not None
@@ -4097,6 +4102,35 @@ class Scheduler(
             and is_dflash_target_only_request(self.chunked_req)
             != self._qwen_exo_active_target_only
         )
+        warm_owner = self.chunked_req
+        warm_head = next(
+            (req for req in self.waiting_queue
+             if not is_background_request(req) and getattr(req, "session", None) is None
+             and getattr(req, "session_id", None) is None),
+            None,
+        )
+        yield_warm_chunk = (
+            fairness is not None and resident_lanes
+            and prefill_delayer_single_pass is None
+            and self._qwen_exo_active_target_only is False
+            and warm_owner is not None and not warm_owner.finished()
+            and not is_background_request(warm_owner)
+            and not is_dflash_target_only_request(warm_owner)
+            and getattr(warm_owner, "session", None) is None
+            and getattr(warm_owner, "session_id", None) is None
+            and self.chunked_prefill_size is not None
+            and self.schedule_policy == "fcfs"
+            and not self.enable_hierarchical_cache
+            and not self.server_args.enable_flexkv
+            and not yield_background_chunk and not yield_parked_chunk
+            and warm_head is not None
+            and (not self.enable_priority_scheduling or all(
+                req.priority == warm_owner.priority for req in self.waiting_queue
+                if not is_background_request(req)
+            ))
+            and getattr(self, "_qwen_exo_warm_prefill_owner_id", None) != warm_owner.rid
+        )
+        warm_matches = 0
         work_admission = (
             WorkClassAdmission(
                 self.max_running_requests,
@@ -4179,39 +4213,60 @@ class Scheduler(
 
         # Prefill policy
         parked_batch = getattr(self, "_qwen_exo_parked_batch", None)
-        adder = PrefillAdder(
-            self.page_size,
-            self.tree_cache,
-            self.token_to_kv_pool_allocator,
-            running_batch,
-            self.new_token_ratio_tracker.current,
-            self.max_prefill_tokens,
-            chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
-            self.priority_scheduling_preemption_threshold,
-            max_prefill_bs=self.max_prefill_bs,
-            max_running_requests=self.max_running_requests,
-            prefill_max_requests=self.server_args.prefill_max_requests,
-            prefill_delayer_single_pass=prefill_delayer_single_pass,
-            dllm_config=self.dllm_config,
-            waiting_queue_len=len(self.waiting_queue),
-            parked_requests=self._qwen_exo_parked_reqs(),
-            parked_decode_tokens=(
+        def make_adder(yield_owner=False):
+            parked_reqs = self._qwen_exo_parked_reqs()
+            parked_tokens = (
                 parked_batch.new_tokens_required_next_decode()
-                if parked_batch is not None
-                and not parked_batch.is_empty()
-                and not parked_batch.is_prefill_only
-                else 0
-            ),
-        )
+                if parked_batch is not None and not parked_batch.is_empty()
+                and not parked_batch.is_prefill_only else 0
+            )
+            if yield_owner and all(req is not warm_owner for req in parked_reqs):
+                parked_reqs = [*parked_reqs, warm_owner]
+                # Keep room for the held owner's next chunk as well as its
+                # remaining output (reserved by PrefillAdder for parked owners).
+                next_chunk = min(
+                    chunked_prefill_size,
+                    len(warm_owner.full_untruncated_fill_ids) - len(warm_owner.prefix_indices),
+                )
+                parked_tokens += -(-next_chunk // self.page_size) * self.page_size
+            return PrefillAdder(
+                self.page_size,
+                self.tree_cache,
+                self.token_to_kv_pool_allocator,
+                running_batch,
+                self.new_token_ratio_tracker.current,
+                self.max_prefill_tokens,
+                chunked_prefill_size,
+                running_bs if self.is_mixed_chunk else 0,
+                self.priority_scheduling_preemption_threshold,
+                max_prefill_bs=self.max_prefill_bs,
+                max_running_requests=self.max_running_requests,
+                prefill_max_requests=self.server_args.prefill_max_requests,
+                prefill_delayer_single_pass=prefill_delayer_single_pass,
+                dllm_config=self.dllm_config,
+                waiting_queue_len=len(self.waiting_queue),
+                parked_requests=parked_reqs,
+                parked_decode_tokens=parked_tokens,
+            )
+
+        adder = make_adder(yield_owner=yield_warm_chunk)
 
         if (
             self.chunked_req is not None
             and not yield_background_chunk
             and not yield_parked_chunk
+            and not yield_warm_chunk
         ):
             self._resume_qwen_exo_chunked_prefill(self.chunked_req)
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            if warm_owner in adder.can_run_list:
+                if getattr(self, "_qwen_exo_warm_prefill_owner_id", None) == warm_owner.rid:
+                    logger.info(
+                        "QWEN_EXO_WARM_PREFILL_RESUME owner_id=%s extend_tokens=%s remaining_tokens=%s",
+                        warm_owner.rid, warm_owner.extend_range.length,
+                        len(warm_owner.full_untruncated_fill_ids) - warm_owner.extend_range.end,
+                    )
+                self._qwen_exo_warm_prefill_owner_id = None
 
         if self.enable_lora:
             running_loras = {
@@ -4244,9 +4299,20 @@ class Scheduler(
 
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
         if mamba_allocator is not None:
-            mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+            mamba_allocator.alloc_group_begin(
+                min(8, len(self.waiting_queue)) if yield_warm_chunk else len(self.waiting_queue)
+            )
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
+            if yield_warm_chunk:
+                if (is_background_request(req) or is_dflash_target_only_request(req)
+                        or getattr(req, "session", None) is not None
+                        or getattr(req, "session_id", None) is not None
+                        or (self.enable_priority_scheduling
+                            and req.priority != warm_owner.priority)):
+                    continue
+                if warm_matches >= 8:
+                    break
             if (
                 resident_lanes
                 and self._qwen_exo_active_target_only is not None
@@ -4311,7 +4377,7 @@ class Scheduler(
             running_bs = len(running_batch.reqs)
             num_held_rows = sum(r.req_pool_idx is not None for r in adder.can_run_list)
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                running_bs, num_held_rows=num_held_rows
+                running_bs + int(yield_warm_chunk), num_held_rows=num_held_rows
             ):
                 running_batch.batch_is_full = True
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -4324,6 +4390,8 @@ class Scheduler(
                     running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
+                if yield_warm_chunk:
+                    break  # Never retract another owner for this opportunistic slot.
                 if (
                     not self.enable_priority_preemption
                     or not adder.preempt_to_schedule(req, self.server_args)
@@ -4341,6 +4409,8 @@ class Scheduler(
                     req.storage_hit_length = loaded_tokens
 
             req.init_next_round_input(self.tree_cache)
+            if yield_warm_chunk:
+                warm_matches += 1
             try:
                 self._validate_qwen_exo_cached_reuse(req)
                 bind_session_gdn = getattr(
@@ -4354,6 +4424,15 @@ class Scheduler(
                 self._reject_qwen_exo_cached_reuse(req, exc)
                 rejected_qwen_reqs.append(req)
                 continue
+            if yield_warm_chunk:
+                uncached = len(req.full_untruncated_fill_ids) - len(req.prefix_indices)
+                if (uncached <= 0 or len(req.prefix_indices) == 0
+                        or req.host_hit_length
+                        or not fits_complete_prefill(
+                            req, remaining_chunk_tokens=min(512, adder.rem_chunk_tokens),
+                            page_size=self.page_size)):
+                    self._clear_unadmitted_mamba_match(req)
+                    continue
             if (
                 fairness is not None
                 and self.chunked_req is not None
@@ -4385,6 +4464,15 @@ class Scheduler(
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
+            if yield_warm_chunk and req in adder.can_run_list:
+                self._qwen_exo_warm_prefill_owner_id = warm_owner.rid
+                logger.info(
+                    "QWEN_EXO_WARM_PREFILL_ADMIT request_id=%s owner_id=%s "
+                    "cached_tokens=%s uncached_tokens=%s",
+                    req.rid, warm_owner.rid, len(req.prefix_indices),
+                    req.extend_range.length,
+                )
+                break
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
@@ -4407,6 +4495,15 @@ class Scheduler(
             self.waiting_queue = [
                 req for req in self.waiting_queue if req not in rejected_set
             ]
+        if yield_warm_chunk and not adder.can_run_list:
+            # Restore the entire original owner-first admission pass, including
+            # any spare final-chunk budget for ordinary queued requests. All
+            # probe COW slots above are released; session-owned requests were
+            # not probed. The owner ID disables warm probing on this one retry.
+            self._qwen_exo_warm_prefill_owner_id = warm_owner.rid
+            return self._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass, running_batch, last_batch
+            )
         if (
             yield_background_chunk
             and not adder.can_run_list
@@ -4435,7 +4532,7 @@ class Scheduler(
         batch_chunked_req = (
             None
             if (
-                (yield_background_chunk or yield_parked_chunk)
+                (yield_background_chunk or yield_parked_chunk or yield_warm_chunk)
                 and self.chunked_req not in can_run_set
             )
             else self.chunked_req

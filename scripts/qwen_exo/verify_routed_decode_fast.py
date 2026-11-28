@@ -178,7 +178,8 @@ def main():
     parser.add_argument("--adapter", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--layers", nargs="+", type=int, default=[16, 31])
-    parser.add_argument("--sizes", nargs="+", type=int, choices=range(1, 9), default=list(range(1, 9)))
+    parser.add_argument("--sizes", nargs="+", type=int, choices=range(1, 41),
+                        default=list(range(1, 9)) + [12, 16, 20, 24, 28, 32, 36, 40])
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=30)
     parser.add_argument("--repeats", type=int, default=5)

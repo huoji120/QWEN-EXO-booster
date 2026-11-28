@@ -1,8 +1,10 @@
-"""Exact small-batch routed NVFP4/LoRA with paired gate/up and fused activation.
+"""Exact routed NVFP4/LoRA for up to 40 rows, with paired gate/up and fused activation.
 
 Keep the original BK256/four-warp FP32 reductions, BF16 base/LoRA boundaries,
 and M<=4 split-BN16 / M>=5 tiled-BN8 policy. The SiLU/multiply kernel retains
 both BF16 rounding points; down A/base and stable route reduction are unchanged.
+The row bound covers ten EAGLE requests at four target-verification rows each.
+Larger row counts change the independent route grid, not the reduction tile.
 All scratch is invocation-owned and graph safe; route validation stays on GPU.
 """
 from functools import lru_cache
@@ -20,7 +22,7 @@ def eligible(adapter, hidden, ids, weights):
         and (adapter.experts, adapter.hidden, adapter.intermediate,
              adapter.top_k, adapter.rank) == (512, 2560, 640, 10, 4)
         and adapter.projection_warps == 4
-        and hidden.ndim == 2 and 1 <= hidden.shape[0] <= 8
+        and hidden.ndim == 2 and 1 <= hidden.shape[0] <= 40
         and hidden.shape[1] == adapter.hidden
         and hidden.dtype == torch.bfloat16 and hidden.is_contiguous()
         and hidden.device.type == "cuda" and hidden.device == adapter.w13.device
@@ -161,7 +163,7 @@ def _activation_kernel():
 def forward(adapter, hidden, ids, weights):
     """Return BF16 [M,H]; ineligible calls raise, never recursively fall back."""
     if not eligible(adapter, hidden, ids, weights):
-        raise ValueError("decode helper requires finalized resident 7183 rank4 geometry and M=1..8")
+        raise ValueError("decode helper requires finalized resident 7183 rank4 geometry and M=1..40")
     m = hidden.shape[0]
     count, h, i, r = m * adapter.top_k, adapter.hidden, adapter.intermediate, adapter.rank
     split, bn = (True, 16) if m <= 4 else (False, 8)

@@ -149,6 +149,8 @@ Responses 在单次请求内复用同一份已渲染文本、相同编码选项�
 
 原生 Flash-Next EAGLE/MTP 在单卡、普通非混批 chunked-prefill 路径下，每个已调度的 prefill 后给已有 decoder 一个最多 8 回合的执行窗口，再继续 prefill。等轮次不等于等执行时间：长 prefill 分块可能比一次 decode 昂贵很多，原先每块只让一次 decode 仍可能让流式输出很慢。窗口按实际选中的非空 decode 回合计数，不把 overlap 中尚未完成的 prefill 等待计入 decode 时间；没有生成请求时持续 prefill，没有新 prefill 时持续 decode。每次 decode 仍执行结束过滤、内存检查及既有回收逻辑；该调度不启用 speculative mixed-chunk，不释放停放请求的 KV/GDN/PLE 状态，不改变采样、思考预算或缓存隔离。代价是冷长请求的首字可能稍晚，不增加 GPU 算力，也不保证固定毫秒级延迟。非推测后台优先级、target-only/MTP 通道切换及取消行为保持独立；PP、disaggregation、DP 同步、HiSparse、hybrid-SWA、DLLM 等未验证路径保持原行为。
 
+同一原生单卡 EAGLE 通道在 FCFS 下，还允许当前长 chunk 的边界插入一个已命中前缀、剩余输入按页取整不超过512 tokens 的前台请求。每次最多探查8个候选；启用优先级时只处理与原 owner 同优先级的前台队列。插入后原 owner 必须先被调度前进，才可再次插入。旧 owner 仍持有 KV/GDN/PLE 和请求槽，短 batch 不把它当成自身 chunk；准入预留其下一 chunk 与剩余输出，内存检查包含该 owner。未找到可接纳的短请求时重试一次原 owner-first 流程，保留尾块剩余空间的普通批处理。显式 session/session_id（含空 ID）、prefill-delayer、层级缓存和不支持的拓扑走原路径；不为短请求撤回其他请求，也不创建第二个未完成 chunk。`QWEN_EXO_WARM_PREFILL_ADMIT` 与 `QWEN_EXO_WARM_PREFILL_RESUME` 仅记录 ID 和长度；后者也可能来自未成功插入后的原流程重试，不能直接把 resume 条数当成成功插入次数。此次上线仅观察真实请求，没有独立测试或固定加速承诺。
+
 此前单回合交替的一次三轮 64K 冷 prefill 与 512-token 生成重叠实验中，最长流式停顿中位数从 5.56 秒降至 1.46 秒，生成总耗时从 14.92 秒降至 10.50 秒；冷请求耗时从 5.93 秒增至 6.36 秒。该历史数据不是当前 8 回合窗口的测量。两侧均使用相同输入哈希、MTP/Graph 配置和输出上限，冷请求缓存为 0，后续热请求均命中 61440 tokens；测试期间生产流量仍可进入，因此这是该批样本的调度权衡，不是全负载性能保证或 GPU 算子加速倍率。
 
 原生单卡 Flash-Next 的 target-only 打分与 MTP 生成在安全 forward 边界轮转：同优先级的另一通道不必等待长生成结束。切换前提交 overlap 结果并同步 forward stream，停放原 batch 与 KV/GDN/PLE/请求槽；准入仍计算停放请求、剩余输出和下一轮 decode 的内存需求，不以回收长生成状态换取打分执行。资源不足时继续原生成；不混合两种执行模式。此路径不适用于多卡、PP/DP/CP、disaggregation、LoRA、HiSparse、hybrid-SWA、DLLM、PD multiplexing 或 decode offload。
@@ -345,9 +347,11 @@ GDN 的 TP 拓扑校验读取 `layer.linear_attn.attn_tp_size`；外层 decoder 
 
 原生 v6 推理的兼容融合不合并或重新量化 LoRA 权重：共享 MLP 保留原 INT8 gate/up/down 投影，将 gate/up 的 LoRA 收尾与 SwiGLU 融合；GDN 适配层保留原 gated RMSNorm 和主投影，将两块 rank8 的 FP32 和、BF16 转换／缩放／残差加法融合。自定义 hook、非标准 activation dispatch 或不支持的布局走原始路径，不能跳过额外行为。通用 `disable_shared_experts_fusion` 仍用于控制把 shared expert 并入 packed MoE 的另一条路径，不能据此判断原生 shared-LoRA 融合是否执行。
 
-路由专家推理按规模选择保持原精度的路径：1–8行使用合并 gate/up A、主投影和 epilogue 的 decode 实现；64–1024行使用 GPU 直方图／前缀和／scatter 分组，每个专家小组共享解码后的权重，缺失行不计算。9–63行及更大调用保留有界64-token分块路径，避免小批量分组开销或无界工作区。所有路径保留原 NVFP4、LoRA 插入位置、BK256 FP32 归约顺序、BF16 边界及稳定专家归约，不依赖 CPU 读取路由、不合并或重新量化权重。`verify_routed_decode_fast.py` 与 `benchmark_native_routed_prefill.py` 分别检验真实权重、重复／padding／偏斜路由以及改变输入后的图回放；实际收益以完整请求测量为准。
+路由专家推理按规模选择执行路径：1–40行使用合并 gate/up A、主投影和 epilogue 的 decode 实现，覆盖四验证 token 的 EAGLE 最多十请求；64–1024行使用 GPU 直方图／前缀和／scatter 分组，每个专家小组共享解码后的权重，缺失行不计算。41–63行及更大调用保留有界64-token分块路径。扩展行数只改变独立 route 网格，保持原 NVFP4、LoRA 插入位置、BK256／四 warp FP32 归约、BF16 边界及稳定专家归约，不扩大 Attention/shared joint-A 的形状范围，也不自动扩大 CUDA Graph 批量上限。`verify_routed_decode_fast.py` 的可选形状范围同步支持1–40行；本次9–40行扩展按授权采用真实流量观察，未运行独立数值对照或基准，不能由请求正常完成推断逐元素一致性或固定加速比例。
 
 SM120 关闭 TF32 时，无梯度、连续二维输入另可合并 LoRA 的 A 投影，B 投影仍按原 rank8 块计算并保持 FP32 求和顺序：Attention/GDN 的 rank16 仅接纳1–8行与精确1024行；共享 MLP 的 rank32 接纳1–8行，精确1024行仅接纳 gate/up，down 保留原路径。其他形状、设备、TF32 或有梯度调用不使用该合并。路由 decode 的 SiLU 与乘法共用一个内核，但两次 BF16 舍入均保留。更宽专家分组、打包读取、循环展开及复杂 down 融合不因理论上减少工作就自动启用；须通过实际权重的零差异、图回放和完整请求性能验收。
+
+分组 prefill 的 route-group 容量使用 `floor((C + 3*min(E,C))/4)`，其中 C 为 route 槽数、E 为专家数；有效 route 数不大于 C，每个非空专家最多补3个槽，因此该上界包含重复专家和 padding，而不改变非空组的运算。1024行／top10／512专家时容量由3071降到2944；减少的是空工作块，不是等比例的推理时间。无梯度、连续 CUDA BF16 输入的组合 Attention/GDN 投影在一次调用内复用一次 FP32 转换；子模块自定义实现、全局或子模块 hook 存在时保持逐投影转换，既不跨请求缓存张量，也不改变 GEMM、归约或舍入边界。此次按真实请求观察上线，未进行新的独立数值或性能测试。
 
 磁盘 PLE 的 Qwen4 可显式试用 `QWEN_EXO_QWEN4_EXPERIMENTAL_BREAKABLE_PREFILL=1`、`QWEN_EXO_CUDA_GRAPH_BACKEND_PREFILL=breakable`、`QWEN_EXO_CUDA_GRAPH_BS_PREFILL="128 256 512 1024"`。这是分段 prefill graph，不是 full-prefill graph：当前仅接纳单请求、普通 target EXTEND、精确 token bucket；动态 PLE/QSA/attention 保留 eager break，draft prefill、多请求混合、非精确桶和不支持的诊断／多模态请求保持 eager。EAGLE target 的 Mamba tracking 三字段必须分配并刷新，PLE 缓存 checkpoint 不能只更新 working slot。
 

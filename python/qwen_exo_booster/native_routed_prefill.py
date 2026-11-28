@@ -232,8 +232,11 @@ def forward(adapter, hidden, ids, weights):
     _, _, reduce_routes, validate_routes = _kernels()
     count_routes, plan_offsets, scatter_routes, project_grouped, project_a = _grouped_kernels()
     count = hidden.shape[0] * adapter.top_k
-    # sum(ceil(count[e]/4)) <= ceil(total/4) + experts - 1.
-    tiles = (count + 3) // 4 + adapter.experts - 1
+    # For V valid routes, G=sum(ceil(count[e]/4)) satisfies
+    # 4*G <= V + 3*min(experts,V) <= count + 3*min(experts,count).
+    # This bounds every route distribution, including duplicates and padding,
+    # without reading GPU counts or changing any nonempty group's computation.
+    tiles = (count + 3 * min(adapter.experts, count)) // 4
     counts = torch.zeros(adapter.experts, dtype=torch.int32, device=hidden.device)
     offsets = torch.empty_like(counts)
     routes = torch.full((tiles * 4,), -1, dtype=torch.int32, device=hidden.device)

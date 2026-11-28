@@ -348,7 +348,7 @@ class RoutedLoRA:
                 or not ids.is_contiguous() or not weights.is_contiguous()):
             raise ValueError("invalid standard routed topk tensors")
         if self.projection_variant == "auto":
-            if 1 <= hidden.shape[0] <= 8:
+            if 1 <= hidden.shape[0] <= 40:
                 from qwen_exo_booster.native_routed_decode_fast import eligible, forward
                 if eligible(self, hidden, ids, weights):
                     return forward(self, hidden, ids, weights)
