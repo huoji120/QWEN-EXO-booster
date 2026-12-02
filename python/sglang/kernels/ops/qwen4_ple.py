@@ -602,14 +602,18 @@ def _qwen4_fp8_e4m3_rowscale_kernel(
     num_rows,
     hidden_size,
     BLOCK_SIZE: tl.constexpr,
+    ids_ptr=None,
+    row_offset=0,
+    INDEXED: tl.constexpr = False,
 ):
     """Decode E4M3FN bytes and apply one FP32 scale per row."""
 
     row = tl.program_id(0)
+    source_row = tl.load(ids_ptr + row).to(tl.int64) - row_offset if INDEXED else row
     cols = tl.arange(0, BLOCK_SIZE)
     mask = (row < num_rows) & (cols < hidden_size)
     bits = tl.load(
-        rows_ptr + row * hidden_size + cols, mask=mask, other=0
+        rows_ptr + source_row * hidden_size + cols, mask=mask, other=0
     ).to(tl.int32)
     exponent = (bits >> 3) & 0xF
     mantissa = bits & 0x7
@@ -625,7 +629,7 @@ def _qwen4_fp8_e4m3_rowscale_kernel(
     )
     value_bits = value_bits | ((bits & 0x80) << 24)
     value = value_bits.to(tl.float32, bitcast=True)
-    scale = tl.load(scales_ptr + row).to(tl.float32)
+    scale = tl.load(scales_ptr + source_row).to(tl.float32)
     # Triton emits the default IEEE FP32 round-to-nearest multiply (without
     # fast-math/FTZ), matching the CPU decoder's FP32 product.
     scaled = value * scale

@@ -76,6 +76,57 @@ class TestPrepareDraftVocabMap(CustomTestCase):
         self.assertIn(message, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def run_rebind(self, source, output):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--model-path", str(self.model),
+             "--rebind-map", str(source), "--output", str(output)],
+            cwd=self.root,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1"},
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+
+    def test_rebind_retains_shortlist_and_provenance_for_new_adapter_profile(self):
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prior_bytes = self.output.read_bytes()
+        prior = json.loads(prior_bytes)
+        self.config["evaluation_adapter"] = "new-checkpoint"
+        self.write_json(self.config_path, self.config)
+        output = self.root / "rebound.json"
+        result = self.run_rebind(self.output, output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rebound = json.loads(output.read_bytes())
+        self.assertEqual(rebound["token_ids"], prior["token_ids"])
+        self.assertEqual(rebound["model_config_sha256"],
+                         hashlib.sha256(self.config_path.read_bytes()).hexdigest())
+        self.assertEqual(rebound["provenance"]["source_sha256"],
+                         hashlib.sha256(prior_bytes).hexdigest())
+        self.assertEqual(rebound["provenance"]["rebound_from"], prior["provenance"])
+        self.assertEqual(self.output.read_bytes(), prior_bytes)
+
+    def test_rebind_rejects_changed_tokenizer_or_model_dimensions(self):
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for field in ("tokenizer", "vocab_size", "hidden_size"):
+            with self.subTest(field=field):
+                self.write_json(self.tokenizer_path, self.tokenizer)
+                config = json.loads(json.dumps(self.config))
+                if field == "tokenizer":
+                    self.write_json(self.tokenizer_path, {"added_tokens": []})
+                else:
+                    config["text_config"][field] += 1
+                self.write_json(self.config_path, config)
+                output = self.root / f"{field}.json"
+                self.assert_failed(self.run_rebind(self.output, output), "mismatch")
+                self.assertFalse(output.exists())
+
+    def test_rebind_cannot_overwrite_its_source(self):
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.output.read_bytes()
+        self.assert_failed(self.run_rebind(self.output, self.output), "must not replace")
+        self.assertEqual(self.output.read_bytes(), before)
+
     def test_default_tokenizer_normalizes_union_and_preserves_all_sources(self):
         sources = (self.config_path, self.tokenizer_path, self.source)
         before = {path: path.read_bytes() for path in sources}

@@ -345,12 +345,17 @@ def _freeze_reference(model, delta, gradient_checkpointing):
 
 
 def load_native_ple_training_model(profile, delta, device="cpu", dtype=torch.bfloat16,
-                                   gradient_checkpointing=True, metadata_only=False):
+                                   gradient_checkpointing=True, metadata_only=False,
+                                   pipeline_layer_range=None):
     """Strictly load the exact native text checkpoint, with bounded frozen experts.
 
     Vision and MTP are explicitly excluded. Ordinary checkpoint dtypes/shapes
     are validated before placement; all text keys must be consumed. No random
     missing-weight fallback and no generic HF quantizer bypass are used.
+    ``pipeline_layer_range`` validates the entire native inventory on meta but
+    materializes only the selected half-open layer range, first-stage embedding,
+    final-stage mixer/head and shared rotary buffers. It freezes every parameter;
+    the pipeline owner attaches adapters and owns checkpoint/table cleanup.
     """
     from qwen_exo_booster.native_ple_checkpoint import IndexedCheckpoint, FrozenCheckpointExperts
     native, config_type = _hf_native()
@@ -366,6 +371,24 @@ def load_native_ple_training_model(profile, delta, device="cpu", dtype=torch.bfl
     config = config_type(**raw["text_config"])
     config._attn_implementation = "sdpa" if torch.device(device).type == "cuda" else "eager"
     config.use_cache = False
+    if pipeline_layer_range is not None:
+        if (not isinstance(pipeline_layer_range, tuple) or len(pipeline_layer_range) != 2
+                or any(type(index) is not int for index in pipeline_layer_range)
+                or not 0 <= pipeline_layer_range[0] < pipeline_layer_range[1] <= config.num_hidden_layers
+                or metadata_only or gradient_checkpointing):
+            raise ValueError("Native pipeline range requires direct frozen stage loading")
+
+    def owned(target):
+        if pipeline_layer_range is None:
+            return True
+        first, stop = pipeline_layer_range
+        if target.startswith("model.layers."):
+            return first <= int(target.split(".")[2]) < stop
+        if target.startswith("model.embed_tokens."):
+            return first == 0
+        if target.startswith(("model.hyper_connection_mixer.", "lm_head.")):
+            return stop == config.num_hidden_layers
+        return target.startswith("model.rotary_emb.")
     fast_paths = {}
     if torch.device(device).type == "cuda" and not metadata_only:
         from qwen_exo_booster.native_ple_gdn_training import install_training_gdn
@@ -418,6 +441,9 @@ def load_native_ple_training_model(profile, delta, device="cpu", dtype=torch.bfl
                 raise ValueError(f"Unsupported ordinary native text tensor dtype: {source}")
             if value.is_floating_point() != (info["dtype"] != "I64"):
                 raise ValueError(f"Native text tensor dtype category mismatch: {source}")
+            if not owned(target) and ".ple.ple_embedding." not in target:
+                consumed.add(source)
+                continue
             if metadata_only and not (".ple.ple_embedding." in target and value.dtype == torch.int64):
                 consumed.add(source)
                 continue
@@ -436,6 +462,9 @@ def load_native_ple_training_model(profile, delta, device="cpu", dtype=torch.bfl
             if metadata_only:
                 consumed.add(source)
                 continue
+            if not owned(target):
+                consumed.add(source)
+                continue
             tensor = tensor.to(device=device, dtype=dtype if tensor.is_floating_point() else tensor.dtype)
             module_name, leaf = target.rsplit(".", 1)
             module = model.get_submodule(module_name)
@@ -448,6 +477,18 @@ def load_native_ple_training_model(profile, delta, device="cpu", dtype=torch.bfl
         unexpected = names - consumed - excluded
         if unexpected:
             raise ValueError(f"Unexpected/unconsumed native checkpoint tensors: {sorted(unexpected)[:8]}")
+        if pipeline_layer_range is not None:
+            first, stop = pipeline_layer_range
+            for index in range(config.num_hidden_layers):
+                if not first <= index < stop:
+                    model.model.layers[index] = nn.Identity()
+            if first != 0:
+                model.model.embed_tokens = None
+            if stop != config.num_hidden_layers:
+                model.model.hyper_connection_mixer = None
+                model.lm_head = None
+            if not first <= identity.layer_id < stop:
+                ngram.ngram_embedding.base.close()
         meta = [name for name, tensor in list(model.named_parameters()) + list(model.named_buffers())
                 if tensor.device.type == "meta" and name != placeholder]
         if meta and not metadata_only:
@@ -467,6 +508,11 @@ def load_native_ple_training_model(profile, delta, device="cpu", dtype=torch.bfl
             ngram.ngram_embedding.base.close()
             checkpoint.close()
             return report
+        if pipeline_layer_range is not None:
+            model.requires_grad_(False)
+            model.eval()
+            model._ple_window = (None, "off")
+            return model
         _freeze_reference(model, delta, gradient_checkpointing)
         return model
     except BaseException:

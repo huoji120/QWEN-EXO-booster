@@ -147,13 +147,16 @@ def fused_experts_none_to_marlin(
         )
 
     from sglang.srt.runtime_context import get_server_args
+    from sglang.jit_kernel.sm120_persistent_moe import (
+        persistent_moe,
+        persistent_moe_enabled,
+        supports_persistent_moe,
+    )
 
-    if getattr(get_server_args(), "qwen_exo_sm120_fast", False):
-        from sglang.jit_kernel.sm120_persistent_moe import (
-            persistent_moe,
-            supports_persistent_moe,
-        )
-
+    if persistent_moe_enabled(
+        hidden_states.device,
+        sm120_fast=getattr(get_server_args(), "qwen_exo_sm120_fast", False),
+    ):
         if supports_persistent_moe(
             hidden_states,
             topk_output.topk_ids,

@@ -6,6 +6,8 @@ import math
 
 import torch
 
+from qwen_exo_booster.sm121_candidates import sm121_kernel_candidates_enabled
+
 from sglang.jit_kernel.utils import cache_once, load_jit
 
 
@@ -17,6 +19,14 @@ def _module():
         cuda_wrappers=[("run", "native_gdn_lora_epilogue")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+@cache_once
+def is_sm121_gdn_lora_candidate(device: torch.device) -> bool:
+    """Opt in only the native residual epilogue, never norm/base projection."""
+    return (device.type == "cuda" and sm121_kernel_candidates_enabled()
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device) == (12, 1))
 
 
 def gdn_lora_epilogue(base, first, second, scale):
@@ -31,6 +41,9 @@ def gdn_lora_epilogue(base, first, second, scale):
             raise ValueError("GDN LoRA epilogue requires matching contiguous FP32 blocks")
     if not math.isfinite(scale):
         raise ValueError("GDN LoRA scale must be finite")
+    if (torch.cuda.get_device_capability(base.device) != (12, 0)
+            and not is_sm121_gdn_lora_candidate(base.device)):
+        raise ValueError("GDN LoRA epilogue requires SM120 or opt-in SM121")
     out = torch.empty_like(base)
     _module().run(out, base, first, second, scale)
     return out

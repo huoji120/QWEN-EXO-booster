@@ -71,7 +71,9 @@ fi
 : "${QWEN_EXO_HOST_KV_CACHE:=1}"
 : "${QWEN_EXO_CPU_EXPERT_PAGING:=0}"
 : "${QWEN_EXO_MOE_RUNNER_BACKEND:=}"
-: "${QWEN_EXO_CUDA_GRAPH_MAX_BS:=6}"
+# Cover the default ten-request capacity without unbounded graph expansion.
+: "${QWEN_EXO_CUDA_GRAPH_MAX_BS:=10}"
+: "${QWEN_EXO_CUDA_GRAPH_BS_DECODE:=}"
 : "${QWEN_EXO_CUDA_GRAPH_BACKEND_DECODE:=full}"
 : "${QWEN_EXO_CUDA_GRAPH_BACKEND_PREFILL:=disabled}"
 : "${QWEN_EXO_QWEN4_EXPERIMENTAL_BREAKABLE_PREFILL:=0}"
@@ -452,6 +454,25 @@ server_args=(
   --host 127.0.0.1
   --port "${QWEN_EXO_PORT}"
 )
+# Exact small-batch buckets avoid padding nine EAGLE requests to ten (36 versus
+# 40 target-verification rows). Wider deployments retain SGLang's sparse policy.
+if [[ -n "${QWEN_EXO_CUDA_GRAPH_BS_DECODE}" ]]; then
+  if [[ ! "${QWEN_EXO_CUDA_GRAPH_BS_DECODE}" =~ ^[1-9][0-9]*([[:blank:]]+[1-9][0-9]*)*$ ]]; then
+    echo "QWEN_EXO_CUDA_GRAPH_BS_DECODE must be a space-separated list of positive integers." >&2
+    exit 1
+  fi
+  read -r -a decode_graph_buckets <<< "${QWEN_EXO_CUDA_GRAPH_BS_DECODE}"
+  server_args+=( --cuda-graph-bs-decode "${decode_graph_buckets[@]}" )
+  unset decode_graph_buckets
+elif [[ "${QWEN_EXO_CUDA_GRAPH_MAX_BS}" =~ ^([1-9]|10)$ ]]; then
+  decode_graph_buckets=()
+  for ((batch_size=1; batch_size<=QWEN_EXO_CUDA_GRAPH_MAX_BS; batch_size++)); do
+    decode_graph_buckets+=( "${batch_size}" )
+  done
+  server_args+=( --cuda-graph-bs-decode "${decode_graph_buckets[@]}" )
+  unset decode_graph_buckets batch_size
+fi
+
 case "${QWEN_EXO_QWEN4_EXPERIMENTAL_BREAKABLE_PREFILL}" in
   0) ;;
   1)

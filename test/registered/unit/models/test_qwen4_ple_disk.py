@@ -49,11 +49,13 @@ class TestOptionalNativeAdapterLoad(unittest.TestCase):
             model.model = torch.nn.Module()
             model.model.start_layer = model.model.end_layer = 0
             model.visual = None
+            model.logits_processor = torch.nn.Module()
             model.pp_group = SimpleNamespace(world_size=1)
 
         with (
             patch.object(qwen4_exp.Qwen3VLForConditionalGeneration, "__init__", init_vl),
             patch.object(qwen4_exp, "enforce_sm120_profile_runtime"),
+            patch.object(qwen4_exp, "enforce_sm121_dense_profile_runtime"),
         ):
             model = qwen4_exp.Qwen4ExpForConditionalGeneration(config)
         self.assertIs(model.config, config.text_config)
@@ -179,6 +181,25 @@ class TestNativePLEDisk(unittest.TestCase):
             torch.testing.assert_close(actual_first, torch.cat([self.last.to(torch.bfloat16), self.first[:1].to(torch.bfloat16)]), rtol=0, atol=0)
             empty = table(torch.empty((2, 0), dtype=torch.int64))
             self.assertEqual(empty.shape, (2, 0, 4))
+
+    def test_cached_pending_gathers_survive_input_change_and_reverse_finish(self):
+        with patch.dict(os.environ, {"QWEN_EXO_PLE_RAW_CACHE_BYTES": "8"}), \
+                envs.SGLANG_QWEN4_PLE_NVME_BACKEND.override("mmap"):
+            table = NVMePLEEmbedding(self.root, num_embeddings=3, embedding_dim=4, expected_shards=2)
+        self.addCleanup(table.close)
+        ids = torch.tensor([2, 0])
+        first = table.start_gather(ids)
+        ids.copy_(torch.tensor([1, 2]))
+        second = table.start_gather(ids)
+        # A second request can replace both row-cache entries before the
+        # first pending output is consumed; payload ownership is independent.
+        actual_second = table.finish_gather(second, torch.device("cpu"))
+        actual_first = table.finish_gather(first, torch.device("cpu"))
+        source = torch.cat([self.first.to(torch.bfloat16), self.last.to(torch.bfloat16)])
+        torch.testing.assert_close(actual_first, source[[2, 0]], rtol=0, atol=0)
+        torch.testing.assert_close(actual_second, source[[1, 2]], rtol=0, atol=0)
+        self.assertEqual(table.reader._raw_cache_limit, 8)
+        self.assertLessEqual(table.reader._raw_cache_size, 8)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_pinned_staging_waits_for_copies_on_different_streams_and_close(self):
@@ -338,6 +359,155 @@ class TestPLEFileReader(unittest.TestCase):
                     finally:
                         reader.close()
 
+    def test_raw_cache_matches_independent_bytes_and_original_lookup(self):
+        for storage in ("bf16", "f16", "fp8_e4m3"):
+            for scale_mode in ("none", "row", "global", "mixed"):
+                manifest, raw, scales = self._fixture(storage, scale_mode)
+                reader = PLEFileReader(manifest, "mmap", raw_cache_bytes=64)
+                original = PLEFileReader(manifest, "mmap")
+                try:
+                    with patch.object(reader, "_read_mmap_record", wraps=reader._read_mmap_record) as reads:
+                        for ids in ([2, 0, 1, 2], [1, 2, 0], [0, 0], []):
+                            width = manifest.shards[0].row_bytes
+                            expected = b"".join(raw[row * width:(row + 1) * width] for row in ids)
+                            expected_scales = b"" if scales is None else struct.pack(
+                                f"<{len(ids)}f", *(scales[row] for row in ids)
+                            )
+                            result = reader.read_rows(ids)
+                            self.assertEqual(result, (expected, expected_scales))
+                            self.assertEqual(result, original.read_rows(ids))
+                        # Every later duplicate or changed-order hit eliminates
+                        # one mapped record/scale lookup, not a GPU transfer.
+                        self.assertEqual(reads.call_count, 3)
+                        for invalid in (-1, 3, 1 << 80, 0.5):
+                            with self.assertRaises(IndexError):
+                                reader.read_rows([0, invalid])
+                        self.assertEqual(reads.call_count, 3)
+                finally:
+                    reader.close()
+                    original.close()
+
+    def test_random_mmap_advice_preserves_order_scales_and_cache_ownership(self):
+        import mmap
+        if not hasattr(mmap.mmap, "madvise") or not hasattr(mmap, "MADV_RANDOM"):
+            self.skipTest("MADV_RANDOM is unavailable")
+        manifest, _, _ = self._fixture("fp8_e4m3", "row")
+        original = PLEFileReader(manifest, "mmap")
+        candidate = PLEFileReader(manifest, "mmap", raw_cache_bytes=64, mmap_advice="random")
+        try:
+            for rows in ([2, 0, 1, 2], [0, 2], [1] * 129, []):
+                self.assertEqual(candidate.read_rows(rows), original.read_rows(rows))
+            payload = candidate.read_rows([2])
+            candidate.close()
+            self.assertEqual(payload, original.read_rows([2]))
+        finally:
+            candidate.close()
+            original.close()
+        with self.assertRaises(ValueError):
+            PLEFileReader(manifest, "mmap", mmap_advice="invalid")
+        if hasattr(os, "pread"):
+            with self.assertRaises(ValueError):
+                PLEFileReader(manifest, "pread", mmap_advice="random")
+
+    def test_raw_cache_eviction_bypass_and_owned_payloads(self):
+        manifest, raw, scales = self._fixture("fp8_e4m3", "row")
+        reader = PLEFileReader(manifest, "mmap", raw_cache_bytes=14)
+        original = PLEFileReader(manifest, "mmap")
+        try:
+            first = reader.read_rows([0, 1])
+            saved_first = tuple(bytes(part) for part in first)
+            with patch.object(reader, "_read_mmap_record", wraps=reader._read_mmap_record) as reads:
+                # Touch row 0, then evict row 1. A later row 1 must be read.
+                reader.read_rows([0, 2])
+                self.assertEqual(list(reader._raw_cache), [0, 2])
+                reader.read_rows([1])
+                self.assertEqual(reads.call_count, 2)
+                self.assertLessEqual(reader._raw_cache_size, 14)
+                self.assertEqual(first, saved_first)
+                # Returned bytes cannot poison future cache hits.
+                first[0][:] = b"\x00" * len(first[0])
+                first[1][:] = b"\x00" * len(first[1])
+                self.assertEqual(reader.read_rows([1, 0]), original.read_rows([1, 0]))
+                before = (list(reader._raw_cache), reads.call_count)
+                ids = [2, 1, 0] * 43
+                self.assertEqual(reader.read_rows(ids), original.read_rows(ids))
+                self.assertEqual((list(reader._raw_cache), reads.call_count), before)
+        finally:
+            reader.close()
+            original.close()
+
+    def test_raw_cache_close_invalidates_replaced_snapshot(self):
+        manifest, raw, scales = self._fixture("fp8_e4m3", "row")
+        reader = PLEFileReader(manifest, "mmap", raw_cache_bytes=64)
+        first = reader.read_rows([0, 2])
+        saved = tuple(bytes(part) for part in first)
+        reader.close()
+        reader.close()
+        self.assertEqual(reader._raw_cache_size, 0)
+        self.assertFalse(reader._raw_cache)
+        shard = manifest.shards[0]
+        replacement = bytearray(shard.path.read_bytes())
+        replacement[shard.offset:shard.offset + 3] = b"\x80\xff\x00"
+        replacement[shard.scale_offset:shard.scale_offset + 4] = struct.pack("<f", -0.0)
+        shard.path.write_bytes(replacement)
+        original = PLEFileReader(manifest, "mmap")
+        try:
+            current = reader.read_rows([0, 2])
+            self.assertEqual(current, original.read_rows([0, 2]))
+            self.assertNotEqual(current, saved)
+            self.assertEqual(first, saved)
+        finally:
+            reader.close()
+            original.close()
+
+    def test_raw_cache_limits_and_all_fp8_encodings_are_byte_exact(self):
+        path = self.root / "encodings.bin"
+        # Include signed zero, infinity and NaN scale encodings without doing
+        # floating-point arithmetic in either the candidate or the oracle.
+        raw = bytes(range(256)) * 17
+        scale_bytes = struct.pack("<4I", 0x80000000, 0x7f800000, 0x7fc00001, 0x3f800000) * 1088
+        path.write_bytes(raw + scale_bytes)
+        count = len(raw)
+        manifest = PLEManifest("encodings", 1, count, count,
+                               (PLEShard(path, 0, count, 0, 1, count, 4),),
+                               storage="fp8_e4m3_rowscale", scale_is_per_row=True)
+        reader = PLEFileReader(manifest, "mmap", raw_cache_bytes=8 * 1024 * 1024)
+        try:
+            for start in range(0, count, 128):
+                ids = list(range(start, min(start + 128, count)))
+                self.assertEqual(reader.read_rows(ids),
+                                 (raw[start:start + len(ids)], scale_bytes[start * 4:(start + len(ids)) * 4]))
+            self.assertEqual(len(reader._raw_cache), 4096)
+            self.assertEqual(reader._raw_cache_size, 4096 * 5)
+        finally:
+            reader.close()
+        for budget in (-1, 8 * 1024 * 1024 + 1, 1.5):
+            with self.assertRaises(ValueError):
+                PLEFileReader(manifest, "mmap", raw_cache_bytes=budget)
+        if hasattr(os, "pread"):
+            with self.assertRaisesRegex(ValueError, "mmap"):
+                PLEFileReader(manifest, "pread", raw_cache_bytes=64)
+        for budget in (0, 4):
+            uncached = PLEFileReader(manifest, "mmap", raw_cache_bytes=budget)
+            try:
+                self.assertEqual(uncached.read_rows([1, 1]), (raw[1:2] * 2, scale_bytes[4:8] * 2))
+                self.assertFalse(uncached._raw_cache)
+            finally:
+                uncached.close()
+
+    def test_raw_cache_never_stores_truncated_record(self):
+        manifest, raw, scales = self._fixture("fp8_e4m3", "row")
+        shard = manifest.shards[0]
+        shard.path.write_bytes(shard.path.read_bytes()[:shard.scale_offset + 2])
+        reader = PLEFileReader(manifest, "mmap", raw_cache_bytes=64)
+        try:
+            with self.assertRaisesRegex(OSError, "incomplete PLE row scale"):
+                reader.read_rows([0])
+            self.assertFalse(reader._raw_cache)
+            self.assertEqual(reader._raw_cache_size, 0)
+        finally:
+            reader.close()
+
 
 
 class TestNativePLEMarkerFormats(unittest.TestCase):
@@ -407,6 +577,8 @@ class TestNativePLEMarkerFormats(unittest.TestCase):
         expected = torch.cat([rows[0].float() * scales[0].view(-1, 1),
                               rows[1].float() * scales[1].view(-1, 1)]).to(torch.bfloat16)
         self._lookup(root, expected)
+        with patch.dict(os.environ, {"QWEN_EXO_PLE_RAW_CACHE_BYTES": "64"}):
+            self._lookup(root, expected)
 
     def _fp8_cuda_fixture(self):
         rows = [
@@ -469,6 +641,47 @@ class TestNativePLEMarkerFormats(unittest.TestCase):
         table.close()
         torch.testing.assert_close(first.cpu(), source.index_select(0, first_ids.cpu()), rtol=0, atol=0)
         torch.testing.assert_close(second.cpu(), source.index_select(0, second_ids.cpu()), rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_changed_rows_preserve_prior_output_readers_across_streams(self):
+        table, source = self._fp8_cuda_fixture()
+        device = torch.device("cuda", torch.cuda.current_device())
+        compute = torch.cuda.Stream(device=device)
+        copies = [torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)]
+        counts = (1023, 1024, 1025, 2049, 1024, 1023)
+        compute.wait_stream(torch.cuda.current_stream(device))
+        observations = []
+        with torch.cuda.stream(compute):
+            output = torch.empty((max(counts), source.shape[1]),
+                                 dtype=torch.bfloat16, device=device)
+            # Warm real disk/decode kernels before introducing the delayed
+            # reader; JIT compilation must not hide the missing dependency.
+            for count in counts:
+                ids = torch.arange(count, device=device) % 3
+                table.finish_gather(table.start_gather(ids), device, out=output[:count])
+            compute.synchronize()
+            for iteration, count in enumerate(counts * 4):
+                cpu_ids = (torch.arange(count) + iteration) % 3
+                pending = table.start_gather(cpu_ids.to(device))
+                pending.future.result()  # Do not mask the race with disk latency.
+                view = output[:count]
+                sentinel = -16.0 - iteration
+                view.fill_(sentinel)
+                torch.cuda._sleep(50_000_000)
+                previous = view.clone()  # Queued old reader, not yet executed.
+                table.finish_gather(pending, device, out=view,
+                                    stream=copies[iteration % len(copies)])
+                compute.wait_stream(copies[iteration % len(copies)])
+                current = view.clone()
+                observations.append((previous, current, sentinel, cpu_ids))
+        compute.synchronize()
+        for previous, current, sentinel, cpu_ids in observations:
+            torch.testing.assert_close(previous.cpu(),
+                                       torch.full_like(previous, sentinel, device="cpu"),
+                                       rtol=0, atol=0)
+            torch.testing.assert_close(current.cpu().view(torch.int16),
+                                       source.index_select(0, cpu_ids).view(torch.int16),
+                                       rtol=0, atol=0)
 
 
     def test_bf16_uses_scalar_source_scale_and_two_byte_stride(self):

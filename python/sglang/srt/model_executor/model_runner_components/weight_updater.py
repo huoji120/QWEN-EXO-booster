@@ -45,6 +45,24 @@ class WeightUpdater:
     get_model_runner: Callable[[], ModelRunner]
     _model_update_group: dict = field(default_factory=dict)
 
+    def _weight_update_error(self) -> Optional[str]:
+        from qwen_exo_booster.sm121_dense_profile import sm121_dense_runtime_enabled
+
+        # Post-load INT8 storage cannot accept BF16 checkpoint copies: doing so
+        # casts values to INT8 while retaining the old per-group scales.
+        if sm121_dense_runtime_enabled():
+            return (
+                "Weight updates are disabled while the SM121 dense INT8 profile "
+                "is active; restart with the new checkpoint to rebuild weights and scales"
+            )
+        processor = getattr(self.get_model(), "logits_processor", None)
+        if getattr(processor, "_gb10_head_tp_binding", None) is not None:
+            return (
+                "Weight updates are disabled while the GB10 target head TP binding "
+                "is active; restart both head ranks with the new checkpoint"
+            )
+        return None
+
     def init_weights_update_group(
         self,
         master_address,
@@ -112,6 +130,8 @@ class WeightUpdater:
         recapture_cuda_graph: bool = False,
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
+        if error := self._weight_update_error():
+            return False, error
         logger.info(
             f"Update engine weights online from disk begin. "
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id, empty_cache=False):.2f} GB"
@@ -197,6 +217,8 @@ class WeightUpdater:
             dtype: the data type of the parameter to be updated.
             shape: the shape of the parameter to be updated.
         """
+        if error := self._weight_update_error():
+            return False, error
 
         assert group_name in self._model_update_group, (
             f"Group {group_name} not in {list(self._model_update_group.keys())}. "
@@ -278,6 +300,8 @@ class WeightUpdater:
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
         load_format: Optional[str] = None,
     ):
+        if error := self._weight_update_error():
+            return False, error
         monkey_patch_torch_reductions()
         if load_format == "flattened_bucket":
             # Handle flattened bucket format
@@ -338,6 +362,8 @@ class WeightUpdater:
 
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""
+        if error := self._weight_update_error():
+            return False, error
         try:
             from sglang.srt.checkpoint_engine.checkpoint_engine_worker import (
                 SGLangCheckpointEngineWorkerExtensionImpl,

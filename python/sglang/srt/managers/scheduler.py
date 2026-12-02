@@ -3842,6 +3842,19 @@ class Scheduler(
         if self.chunked_req is not None:
             candidates = chain((self.chunked_req,), candidates)
         priority_sign = -1 if self.server_args.schedule_low_priority_values_first else 1
+        fairness = getattr(self, "_qwen_exo_prefill_fairness", None)
+        protect_decode = (
+            active_mode is False
+            and fairness is not None
+            and fairness.should_yield_to_decode(
+                decoding=not running_batch.is_prefill_only
+                and any(
+                    not owner.finished()
+                    and getattr(owner, "to_finish", None) is None
+                    for owner in running_batch.reqs
+                )
+            )
+        )
         for req in candidates:
             if req.finished() or is_dflash_target_only_request(req) == active_mode:
                 continue
@@ -3860,6 +3873,22 @@ class Scheduler(
                 )
                 for owner in active.values()
             ):
+                # Equal-priority scoring chunks must share the same bounded
+                # decode quantum as ordinary prefills. Both overlap draining
+                # and the actual lane swap use this predicate, so a protected
+                # decode turn does not introduce an unnecessary stream fence.
+                # Cancellation above and strictly higher-priority work retain
+                # their existing ability to interrupt the active lane.
+                if protect_decode and not any(
+                    work_class_preemption(req, owner) is True
+                    or (
+                        work_class_preemption(req, owner) is None
+                        and self.enable_priority_scheduling
+                        and (req.priority - owner.priority) * priority_sign > 0
+                    )
+                    for owner in active.values()
+                ):
+                    continue
                 return True
         return False
 

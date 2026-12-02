@@ -1,9 +1,16 @@
-"""SM120 HC prefill fusion against the original compiled BF16 computation."""
+"""HC prefill numerics: SM120 and opt-in, unvalidated SM121 candidate.
+
+On GB10, set QWEN_EXO_SM121_KERNEL_CANDIDATES=1 before starting this suite.
+All cases execute real GPU arithmetic against the original compiled BF16 path;
+they are numerical acceptance gates, not evidence of a performance improvement.
+"""
 
 import unittest
 
 import torch
 import torch.nn.functional as F
+
+from qwen_exo_booster.sm121_candidates import sm121_kernel_candidates_enabled
 
 from sglang.srt.layers.hc_prefill_triton import (
     hc_prefill_mix,
@@ -27,9 +34,14 @@ class TestHCPrefillTriton(CustomTestCase):
     def setUpClass(cls):
         super().setUpClass()
         if not torch.cuda.is_available():
-            raise unittest.SkipTest("HC prefill fusion requires CUDA SM120")
-        if torch.cuda.get_device_capability() != (12, 0):
-            raise unittest.SkipTest("HC prefill fusion requires CUDA SM120")
+            raise unittest.SkipTest("HC prefill fusion requires CUDA")
+        capability = torch.cuda.get_device_capability()
+        if capability != (12, 0) and not (
+            capability == (12, 1) and sm121_kernel_candidates_enabled()
+        ):
+            raise unittest.SkipTest(
+                "HC prefill fusion requires SM120 or startup-opted-in SM121"
+            )
         cls.device = torch.device("cuda", torch.cuda.current_device())
         # Use the real compiled fallback, not a copy of its source or the fused
         # dispatch. Disabling parameter construction avoids unused GPU weights.
@@ -207,6 +219,36 @@ class TestHCPrefillTriton(CustomTestCase):
                         previous = candidate_out.clone()
                 # Finish all uses before graph-owned outputs and pools expire.
                 torch.cuda.synchronize(self.device)
+
+    def test_changed_weights_cuda_graph_replay(self):
+        rows = 1024
+        x, down, up = self._inputs(rows, seed=9301)
+        input_snapshot = x.clone()
+        baseline_graph, baseline_out = self._capture(
+            lambda: self._compiled_original(x, down, up)
+        )
+        candidate_graph, candidate_out = self._capture(
+            lambda: hc_prefill_mix(x, down, up)
+        )
+        previous = None
+        for replay_index in range(3):
+            with self.subTest(replay=replay_index):
+                _, changed_down, changed_up = self._inputs(
+                    rows, seed=9401 + replay_index
+                )
+                down.copy_(changed_down)
+                up.copy_(changed_up)
+                baseline_graph.replay()
+                candidate_graph.replay()
+                reference = self._fp32_reference(x, down, up)
+                self._assert_numerics(candidate_out, baseline_out, reference, rows)
+                self._assert_unchanged(
+                    (x, down, up), (input_snapshot, changed_down, changed_up)
+                )
+                if previous is not None:
+                    self.assertFalse(torch.equal(candidate_out, previous))
+                previous = candidate_out.clone()
+        torch.cuda.synchronize(self.device)
 
     def _assert_unsupported(self, inputs):
         self.assertFalse(hc_prefill_mix_supported(*inputs))

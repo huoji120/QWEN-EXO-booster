@@ -1083,19 +1083,26 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     "on_after_cuda_graph_warmup",
                     None,
                 )
+                from sglang.jit_kernel.sm120_persistent_moe import persistent_moe_enabled
+
                 moe_capture_ctx = contextlib.nullcontext()
                 if (
-                    getattr(self.model_runner.server_args, "qwen_exo_sm120_fast", False)
-                    and not self.model_runner.is_draft_worker
+                    not self.model_runner.is_draft_worker
                     and 0 < num_tokens <= 8
+                    and persistent_moe_enabled(
+                        self.buffers.input_ids.device,
+                        sm120_fast=getattr(
+                            self.model_runner.server_args, "qwen_exo_sm120_fast", False
+                        ),
+                    )
                 ):
                     from sglang.jit_kernel.sm120_persistent_moe import (
                         PersistentMoeScratch,
                         use_persistent_moe_capture_scratch,
                     )
 
-                    # Routed layers execute serially inside this graph. One arena
-                    # suffices for all layers, but different graphs retain their own.
+                    # Routed layers execute serially inside this graph. Shape keys
+                    # include stream identity; no arena crosses graphs or streams.
                     arena = PersistentMoeScratch.allocate(self.buffers.input_ids.device)
                     self._sm120_moe_graph_arenas[shape_key] = arena
                     moe_capture_ctx = use_persistent_moe_capture_scratch(arena)

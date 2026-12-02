@@ -70,6 +70,7 @@ def namespace(pool, live, decorator):
         "_get_ple_forward_mode", "_get_processed_token_count", "_PLEBatch",
         "_BreakablePLEBatch", "_prepare_ple_batch", "_commit_ple_batch", "_ple_track_targets",
         "_breakable_prepare_ple_batch", "_breakable_commit_ple_batch", "_breakable_qsa_indexer",
+        "_breakable_ple_prefetch", "_breakable_ple_forward",
     }, ns)
     return ns
 
@@ -255,6 +256,70 @@ class TestCandidateState(unittest.TestCase):
         ns["_breakable_qsa_indexer"](layer, hs, pos, bridge)
         self.assertEqual(bridge.data_ptr(), address)
         self.assertTrue(torch.equal(bridge, torch.full_like(bridge, 11)))
+
+    def test_topk_bridge_retains_capture_storage_across_buckets(self):
+        pool = Pool("cpu"); live = NS(forward_batch=NS(value=7))
+        ns = namespace(pool, live, lambda enabled: lambda fn: fn)
+        layer = NS(_qsa_prefill_topk_bridges=[],
+                   _compute_qsa_topk_indices_eager=lambda hs, pos, fb: torch.full(
+                       (len(hs), 3), fb.value, dtype=torch.int32))
+        indexer = ns["_breakable_qsa_indexer"]
+        indexer(layer, torch.zeros((1024, 4)), torch.arange(1024), None)
+        captured = layer._qsa_prefill_topk_bridges[0]
+        address = captured.data_ptr()
+        # A later capture may create another bridge; the recorded eager break
+        # must still write its own captured output, not the new list head.
+        indexer(layer, torch.zeros((2, 4)), torch.arange(2), None)
+        other = layer._qsa_prefill_topk_bridges[0]
+        for value in (11, 29):
+            live.forward_batch = NS(value=value)
+            indexer(layer, torch.zeros((1024, 4)), torch.arange(1024), captured)
+            self.assertEqual(captured.data_ptr(), address)
+            self.assertTrue(torch.equal(captured, torch.full_like(captured, value)))
+            self.assertTrue(torch.equal(other, torch.full_like(other, 7)))
+
+
+
+    def test_replay_restores_bucket_hc_and_forward_after_tail_failure(self):
+        from contextlib import nullcontext
+        source = ast.parse((ROOT / "sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py").read_text())
+        cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "PrefillCudaGraphRunner")
+        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_execute_body_capture")
+        ns = dict(ForwardBatch=NS, ShapeKey=lambda size: size,
+                  logger=NS(info=lambda *args: None))
+        exec(compile(ast.Module(body=[method], type_ignores=[]), "prefill_cuda_graph_runner.py", "exec"), ns)
+        original = lambda *args, **kwargs: self.fail("eager body unexpectedly ran")
+        layer = NS(forward=original, last_hc_hidden_states=None)
+        outputs = {2: torch.zeros((2, 4)), 1024: torch.ones((1024, 4))}
+        hc = {2: torch.full((2, 4), 2), 1024: torch.full((1024, 4), 1024)}
+        seen = []
+        def replay(key, fb, **kwargs):
+            seen.append((key, fb))
+            return outputs[key]
+        def tail(ids, positions, fb, **kwargs):
+            result = layer.forward(ids, positions, fb)
+            self.assertIs(layer.last_hc_hidden_states, hc[len(ids)])
+            if kwargs.get("fail"):
+                raise RuntimeError("tail failure")
+            return result
+        runner = NS(_is_full_backend=False, _input_embeds_arg_idx=None,
+                    _qwen4_breakable=True, _qwen4_replay_logged=False,
+                    _qwen4_hc_outputs=hc, layer_model=layer,
+                    buffer_registry=NS(has_slot=lambda name: False),
+                    backend=NS(replay=replay), model_runner=NS(model=NS(forward=tail)),
+                    _prefill_forward_context=lambda *args, **kwargs: nullcontext())
+        for count, fail in ((1024, False), (2, False), (1024, True), (2, False)):
+            runner._static_num_tokens = count
+            fb = NS(input_ids=torch.arange(count), positions=torch.arange(count), batch_size=1)
+            if fail:
+                with self.assertRaisesRegex(RuntimeError, "tail failure"):
+                    ns["_execute_body_capture"](runner, fb, fb, count, count, fail=True)
+            else:
+                result = ns["_execute_body_capture"](runner, fb, fb, count, count)
+                self.assertIs(result, outputs[count])
+            self.assertIs(layer.forward, original)
+            self.assertEqual(seen[-1][0], count)
+            self.assertIs(seen[-1][1], fb)
 
     def test_disk_guard_requires_optin_and_real_eager_stream(self):
         from contextlib import nullcontext

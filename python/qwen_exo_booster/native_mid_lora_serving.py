@@ -5,13 +5,14 @@ The schema-1 ``qwen_exo_native_mid_lora`` config field contains exactly:
 ``base_config_sha256``, ``base_index_sha256``, and ``base_identity`` (the original
 NativePLEIdentity dictionary). Paths are absolute. The candidate config is a
 separate file equal to the training base after removing this field and any
-validated SM120 execution marker; indexed shards retain original hardlinks.
+validated SM120 or SM121 execution marker; indexed shards retain original hardlinks.
 
 Call install after the MAIN Qwen4Exp weight loader has finished, before warmup,
 quantization postprocessing and graph capture. Shared projection hooks precede
 SiluAndMul and the shared output gate; routed installation retains raw NVFP4
 storage for the frozen W4A16 path. v2/v3 down-only, v4 full shared, v5 full
 shared+routed and v6 Attention/GDN schemas are accepted strictly, never partially.
+v6 covers layers 16 through 31, 35, 39, 43 or 47; earlier schemas stay at 16..31.
 The caller must reject subsequent weight updates and dynamic LoRA APIs. Restart for cutover.
 """
 from __future__ import annotations
@@ -20,9 +21,10 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -32,6 +34,9 @@ from torch.nn import functional as F
 
 from qwen_exo_booster.fingerprint import _external_ple_manifest, _file_sha256
 from qwen_exo_booster.native_ple_knowledge import NativePLEIdentity
+from qwen_exo_booster.sm121_candidates import (
+    sm121_kernel_candidates_enabled, sm121_joint_a_prefill_enabled,
+)
 
 from qwen_exo_booster.native_attention_lora_geometry import (
     attention_projection_targets, attention_projection_shapes,
@@ -53,9 +58,10 @@ _MANIFEST_KEYS = frozenset({"schema", "name", "adapter_path", "adapter_sha256",
 _CONFIG_KEYS = frozenset({"first_layer", "last_layer", "rank", "alpha",
     "gradient_checkpointing", "checkpoint_group_size", "offload_checkpoints"})
 _TARGETS = tuple(f"model.layers.{i}.mlp.shared_expert.down_proj" for i in range(16, 32))
-# v6 adds rank16 Attention/GDN tensors to the v5 319,488,000 FP32 elements.
-_MAX_ADAPTER_BYTES = 1536 * 1024 * 1024
-_MAX_HEADER_BYTES = 32 * 1024 * 1024
+# Full v6 layers 16..47 contain 98,800 tensors (~2.65 GB with their header).
+_MAX_ADAPTER_BYTES = 3 * 1024 * 1024 * 1024
+_MAX_HEADER_BYTES = 64 * 1024 * 1024
+_V6_LAST_LAYERS = (31, 35, 39, 43, 47)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -135,6 +141,9 @@ class NativeMidLoraManifest:
     _tensors: Mapping[str, torch.Tensor] = field(repr=False, compare=False)
     attention_rank: int = 0
     attention_alpha: float = 16.0
+    inference_multiplier: float = 1.0
+    first_layer: int = 16
+    last_layer: int = 31
 
     def report(self) -> dict[str, Any]:
         """Identity evidence only; installation does not claim a forward occurred."""
@@ -146,31 +155,77 @@ class NativeMidLoraManifest:
             "base_identity_fingerprint": self.base_identity_fingerprint,
             "profile_config_sha256": self.profile_config_sha256,
             "rank": self.rank, "alpha": self.alpha,
+            "first_layer": self.first_layer, "last_layer": self.last_layer,
             "adapter_schema": self.schema, "tensor_count": len(self._tensors),
             "shared_target_count": len(shared), "shared_tensor_count": 2 * len(shared),
             "routed_target_count": routed_count, "routed_tensor_count": 2 * routed_count,
-            "routed_layer_count": 16 if routed_count else 0,
+            "routed_layer_count": self.last_layer - self.first_layer + 1 if routed_count else 0,
             "routed_experts_per_layer": 512 if routed_count else 0,
             "routed_rank": self.routed_rank, "routed_alpha": self.routed_alpha,
             "shared_rank": self.rank, "shared_alpha": self.alpha,
             "attention_target_count": attention_count, "attention_tensor_count": 2 * attention_count,
             "attention_rank": self.attention_rank, "attention_alpha": self.attention_alpha,
+            "inference_multiplier": self.inference_multiplier,
+            "multiplier_application": "fp32_B_copy_before_projection",
             "attention_arithmetic": "two_rank8_blocks_bf16_before_scale" if attention_count else None,
             "routed_arithmetic": "fp32_rank4_bf16_before_scale" if routed_count else None,
             "arithmetic": "four_rank8_blocks" if self.rank == 32 else "rank8",
             "startup_only": True}
 
+def _inference_manifest(manifest: NativeMidLoraManifest) -> NativeMidLoraManifest:
+    """Scale private B copies once, before every ordinary/fused/graph packing path."""
+    raw = os.getenv("QWEN_EXO_NATIVE_LORA_MULTIPLIER", "1.0")
+    try:
+        multiplier = float(raw)
+    except ValueError as exc:
+        raise ValueError("native_mid_lora_inference_multiplier_invalid") from exc
+    if not math.isfinite(multiplier) or not 0 < multiplier <= 2:
+        raise ValueError("native_mid_lora_inference_multiplier_invalid")
+    if manifest.inference_multiplier != 1.0:
+        raise ValueError("native_mid_lora_inference_multiplier_already_applied")
+    if multiplier == 1.0:
+        return manifest
+    tensors = dict(manifest._tensors)
+    for name, tensor in manifest._tensors.items():
+        if name.endswith(".lora_B"):
+            scaled = tensor * multiplier
+            if not bool(torch.isfinite(scaled).all()):
+                raise ValueError("native_mid_lora_scaled_tensor_nonfinite")
+            tensors[name] = scaled
+    effective = replace(manifest, _tensors=MappingProxyType(tensors),
+                        inference_multiplier=multiplier)
+    _LOGGER.info("Native mid LoRA inference multiplier=%s adapter_sha256=%s "
+                 "application=fp32_B_copy_before_projection targets=%s",
+                 multiplier, manifest.adapter_sha256, len(manifest.targets))
+    return effective
+
+
+
+def _adapter_layer_range(schema, config):
+    if config is None and schema in (_SCHEMA, _SCHEMA_BLOCK8, _SCHEMA_SHARED, _SCHEMA_ROUTED):
+        return 16, 31
+    if not isinstance(config, dict):
+        raise ValueError("native_mid_lora_adapter_config_invalid")
+    first, last = config.get("first_layer"), config.get("last_layer")
+    if type(first) is not int or first != 16:
+        raise ValueError("native_mid_lora_unsupported_adapter_config: first_layer")
+    allowed_last = _V6_LAST_LAYERS if schema == _SCHEMA_ATTENTION else (31,)
+    if type(last) is not int or last not in allowed_last:
+        raise ValueError("native_mid_lora_unsupported_adapter_config: last_layer")
+    return first, last
+
 
 def _adapter_targets(schema, config=None, text=None):
+    first, last = _adapter_layer_range(schema, config)
     if schema in (_SCHEMA, _SCHEMA_BLOCK8):
         return _TARGETS
     shared = tuple(f"model.layers.{i}.mlp.shared_expert.{projection}"
-        for i in range(16, 32) for projection in _PROJECTIONS)
+        for i in range(first, last + 1) for projection in _PROJECTIONS)
     if schema == _SCHEMA_SHARED:
         return shared
     if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION):
         targets = shared + tuple(f"model.layers.{i}.mlp.experts.{expert}.{projection}"
-            for i in range(16, 32) for expert in range(512) for projection in _PROJECTIONS)
+            for i in range(first, last + 1) for expert in range(512) for projection in _PROJECTIONS)
         if schema == _SCHEMA_ATTENTION:
             if not isinstance(config, dict) or not isinstance(text, dict):
                 raise ValueError("native_mid_lora_attention_geometry_missing")
@@ -179,33 +234,8 @@ def _adapter_targets(schema, config=None, text=None):
     raise ValueError("native_mid_lora_adapter_metadata_mismatch")
 
 
-def _adapter(path, expected_hash, identity, text):
-    # One owned writable snapshot backs all tensor views. Hashing, header parsing
-    # and tensor reads see exactly the same bytes, without another 1.3GB copy or
-    # a live mmap that a later file write could change after validation.
-    with path.open("rb") as source:
-        size = source.seek(0, 2)
-        if not 8 <= size <= _MAX_ADAPTER_BYTES:
-            raise ValueError("native_mid_lora_adapter_file_size_invalid")
-        source.seek(0)
-        payload = bytearray(size)
-        view = memoryview(payload)
-        position = 0
-        while position < size:
-            count = source.readinto(view[position:])
-            if not count:
-                raise ValueError("native_mid_lora_adapter_changed_during_read")
-            position += count
-        if source.read(1):
-            raise ValueError("native_mid_lora_adapter_changed_during_read")
-    if _digest(payload) != expected_hash:
-        raise ValueError("native_mid_lora_adapter_sha256_mismatch")
-    header_size = struct.unpack_from("<Q", payload)[0]
-    if not 0 < header_size <= min(size - 8, _MAX_HEADER_BYTES) or header_size % 8:
-        raise ValueError("native_mid_lora_adapter_header_invalid")
-    header = _json(payload[8:8 + header_size])
-    if not isinstance(header, dict):
-        raise ValueError("native_mid_lora_adapter_header_invalid")
+def _adapter_header(header, identity, text, data_size):
+    """Validate the complete canonical inventory before exposing any tensor views."""
     strings = header.get("__metadata__")
     if (not isinstance(strings, dict) or set(strings) != {"native_mid_lora"}
             or not isinstance(strings["native_mid_lora"], str)):
@@ -229,9 +259,7 @@ def _adapter(path, expected_hash, identity, text):
         keys |= {"attention_rank", "attention_alpha"}
     if not isinstance(config, dict) or set(config) != keys:
         raise ValueError("native_mid_lora_adapter_config_invalid")
-    for key, expected in (("first_layer", 16), ("last_layer", 31)):
-        if type(config[key]) is not int or config[key] != expected:
-            raise ValueError(f"native_mid_lora_unsupported_adapter_config: {key}")
+    _adapter_layer_range(schema, config)
     rank = config["rank"]
     if type(rank) is not int or rank != (8 if schema == _SCHEMA else 32):
         raise ValueError("native_mid_lora_unsupported_rank_arithmetic")
@@ -278,7 +306,7 @@ def _adapter(path, expected_hash, identity, text):
         offsets = entry["data_offsets"]
         if (not isinstance(offsets, list) or len(offsets) != 2
                 or any(type(offset) is not int for offset in offsets)
-                or not 0 <= offsets[0] < offsets[1] <= size - 8 - header_size
+                or not 0 <= offsets[0] < offsets[1] <= data_size
                 or offsets[0] % 4 or offsets[1] - offsets[0] != 4 * math.prod(shape)):
             raise ValueError(f"native_mid_lora_adapter_tensor_offsets_invalid: {name}")
         ranges.append((offsets[0], offsets[1], name))
@@ -287,8 +315,39 @@ def _adapter(path, expected_hash, identity, text):
         if start != end:
             raise ValueError("native_mid_lora_adapter_tensor_offsets_not_contiguous")
         end = stop
-    if end != size - 8 - header_size:
+    if end != data_size:
         raise ValueError("native_mid_lora_adapter_tensor_trailing_data")
+    return metadata, shapes, ranges
+
+
+def _adapter(path, expected_hash, identity, text):
+    # One owned writable snapshot backs all tensor views. Hashing, header parsing
+    # and tensor reads see exactly the same bytes, without another full-size copy or
+    # a live mmap that a later file write could change after validation.
+    with path.open("rb") as source:
+        size = source.seek(0, 2)
+        if not 8 <= size <= _MAX_ADAPTER_BYTES:
+            raise ValueError("native_mid_lora_adapter_file_size_invalid")
+        source.seek(0)
+        payload = bytearray(size)
+        view = memoryview(payload)
+        position = 0
+        while position < size:
+            count = source.readinto(view[position:])
+            if not count:
+                raise ValueError("native_mid_lora_adapter_changed_during_read")
+            position += count
+        if source.read(1):
+            raise ValueError("native_mid_lora_adapter_changed_during_read")
+    if _digest(payload) != expected_hash:
+        raise ValueError("native_mid_lora_adapter_sha256_mismatch")
+    header_size = struct.unpack_from("<Q", payload)[0]
+    if not 0 < header_size <= min(size - 8, _MAX_HEADER_BYTES) or header_size % 8:
+        raise ValueError("native_mid_lora_adapter_header_invalid")
+    header = _json(payload[8:8 + header_size])
+    if not isinstance(header, dict):
+        raise ValueError("native_mid_lora_adapter_header_invalid")
+    metadata, shapes, ranges = _adapter_header(header, identity, text, size - 8 - header_size)
     tensors = {}
     for start, stop, name in ranges:
         tensor = torch.frombuffer(payload, dtype=torch.float32, count=(stop - start) // 4,
@@ -307,8 +366,18 @@ def _execution_base_config(config):
     it must never rewrite the adapter's recorded identity or original weights.
     """
     from qwen_exo_booster.sm120_profile import SM120_PROFILE_KEY, sm120_profile_enabled
+    from qwen_exo_booster.sm121_dense_profile import (
+        SM121_DENSE_PROFILE_KEY, sm121_dense_profile_enabled,
+    )
 
     candidate = {key: value for key, value in config.items() if key != _FIELD}
+    if sm121_dense_profile_enabled(candidate):
+        candidate.pop(SM121_DENSE_PROFILE_KEY, None)
+        if isinstance(candidate.get("text_config"), dict):
+            candidate["text_config"] = {
+                key: value for key, value in candidate["text_config"].items()
+                if key != SM121_DENSE_PROFILE_KEY
+            }
     if sm120_profile_enabled(candidate):
         candidate.pop(SM120_PROFILE_KEY, None)
         if isinstance(candidate.get("text_config"), dict):
@@ -402,22 +471,28 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
         tuple(metadata["targets"]), adapter_config["rank"], 16.0, metadata["schema"],
         adapter_config.get("routed_rank", 0), adapter_config.get("routed_alpha", 0.0),
         json.dumps(original, sort_keys=True, allow_nan=False), tensors,
-        adapter_config.get("attention_rank", 0), adapter_config.get("attention_alpha", 16.0))
+        adapter_config.get("attention_rank", 0), adapter_config.get("attention_alpha", 16.0),
+        first_layer=adapter_config["first_layer"], last_layer=adapter_config["last_layer"])
 
 
 def _block_delta(inputs, a, b, blocks):
     if a.shape[0] != 32:
         return F.linear(F.linear(inputs, a), b)
-    # Merge only the A GEMM on validated SM120 shapes. The four B products
-    # and their left-associated FP32 sum retain the training block8 order.
+    # Large-row SM121 joint-A is independently opt-in because FP32 rounding
+    # differs. Keep the original rank8 B products and left-associated sum.
     if (inputs.device.type == "cuda" and inputs.dtype == torch.float32
             and inputs.ndim == 2 and inputs.is_contiguous() and a.is_contiguous()
             and not torch.is_grad_enabled()
             and not torch.backends.cuda.matmul.allow_tf32
             and (a.shape[1], b.shape[0]) in ((640, 2560), (2560, 640))
-            and (1 <= inputs.shape[0] <= 8
-                 or (inputs.shape[0] == 1024 and a.shape[1] == 2560))
-            and torch.cuda.get_device_capability(inputs.device) == (12, 0)):
+            and 1 <= inputs.shape[0] <= 1024
+            and torch.cuda.is_available()
+            and (((capability := torch.cuda.get_device_capability(inputs.device)) == (12, 0)
+                  and (inputs.shape[0] <= 8
+                       or (inputs.shape[0] == 1024 and a.shape[1] == 2560)))
+                 or (capability == (12, 1) and sm121_kernel_candidates_enabled()
+                     and (inputs.shape[0] <= 8
+                          or (inputs.shape[0] >= 128 and sm121_joint_a_prefill_enabled()))))):
         projected = F.linear(inputs, a)
         delta = F.linear(projected[:, :8], blocks[0])
         for index in (1, 2, 3):
@@ -531,6 +606,7 @@ def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str,
             or type(model).__module__ != "sglang.srt.models.qwen4_exp"
             or getattr(model, "is_nextn", False) or getattr(model, "is_draft_worker", False)):
         raise ValueError("native_mid_lora_requires_main_qwen4_model_not_draft")
+    manifest = _inference_manifest(manifest)
     core = getattr(model, "model", None)
     layers = getattr(core, "layers", ())
     if (len(layers) != 48 or getattr(core, "start_layer", None) != 0
@@ -548,7 +624,7 @@ def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str,
         for key in ("moe_intermediate_size", "num_experts"):
             if getattr(model_config, key, None) != original[key]:
                 raise ValueError(f"native_mid_lora_runtime_geometry_mismatch: {key}")
-    for layer_id in range(16, 32):
+    for layer_id in range(manifest.first_layer, manifest.last_layer + 1):
         layer = layers[layer_id]
         mlp = getattr(layer, "mlp", None)
         prefix = f"model.layers.{layer_id}.mlp.shared_expert"

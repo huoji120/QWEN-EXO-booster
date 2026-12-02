@@ -14,6 +14,8 @@ from sglang.srt.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.layers.quantization.sm120_dense import (
+    GROUP_SIZE,
+    apply_sm120_int8_linear,
     dequantize_sm120_int8,
     is_sm120_int8_linear,
 )
@@ -143,16 +145,21 @@ def _tensor_version(tensor):
 
 
 class DraftVocabLogitsProcessor(LogitsProcessor):
-    """Compute selected BF16 rows while retaining full target token coordinates.
+    """Compute selected rows while retaining full target token coordinates.
 
-    Only the row snapshot and IDs are buffers. The shared target head is held by
-    weak references, never registered again as a child module or parameter.
+    BF16 is the default; int8_rows preserves the SM121 head's G128 q/scales.
+    Only independent row snapshots and IDs are registered as buffers. The
+    shared target head is held by weak references, never as a child/parameter.
     Mutating/replacing the source invalidates this snapshot instead of silently
     using stale rows. Inference tensors support identity/storage checks only.
     """
 
-    def __init__(self, config, lm_head, token_ids, *, logit_scale=None):
+    def __init__(self, config, lm_head, token_ids, *, logit_scale=None, int8_rows=False):
         super().__init__(config, logit_scale=logit_scale)
+        if type(int8_rows) is not bool:
+            raise ValueError("Draft vocabulary int8_rows must be boolean")
+        self.int8_rows = int8_rows
+        self.sm120_group_size = GROUP_SIZE
         if (
             self.do_tensor_parallel_all_gather
             or self.do_tensor_parallel_all_gather_dp_attn
@@ -166,6 +173,8 @@ class DraftVocabLogitsProcessor(LogitsProcessor):
         self.hidden_size = _positive_int(config.hidden_size, "hidden_size")
         _positive_int(self.vocab_size, "vocab_size")
         self._validate_head(lm_head)
+        if self.int8_rows and torch.cuda.get_device_capability(lm_head.weight.device) != (12, 1):
+            raise ValueError("Draft vocabulary INT8 rows require SM121")
         if (
             not isinstance(token_ids, torch.Tensor)
             or token_ids.dtype != torch.int64
@@ -190,7 +199,13 @@ class DraftVocabLogitsProcessor(LogitsProcessor):
         # state_dict whose rows refer to a different target checkpoint.
         ids = token_ids.to(device=weight.device, copy=True)
         self.register_buffer("token_ids", ids, persistent=False)
-        if scale is None:
+        selected_scale = None
+        if self.int8_rows:
+            # Snapshot the original quantized bytes and rounded BF16 scales;
+            # never requantize or retain a dequantized selected matrix.
+            selected = weight.detach().index_select(0, ids)
+            selected_scale = scale.detach().index_select(0, ids)
+        elif scale is None:
             selected = weight.detach().index_select(0, ids)
         else:
             # Keep only independent BF16 selected rows. Chunk conversion so a
@@ -202,6 +217,13 @@ class DraftVocabLogitsProcessor(LogitsProcessor):
                 selected[start:start + subset.numel()].copy_(dequantize_sm120_int8(
                     weight.detach().index_select(0, subset), scale.detach().index_select(0, subset)))
         self.register_buffer("selected_weight", selected, persistent=False)
+        self.register_buffer("sm120_weight_scale", selected_scale, persistent=False)
+
+    @property
+    def weight(self):
+        # Resolve the current registered buffer after Module.to/_apply rather
+        # than caching an alias or allocating a per-call layer wrapper.
+        return self.selected_weight
 
     def _validate_scale(self):
         scale = self.logit_scale
@@ -225,6 +247,13 @@ class DraftVocabLogitsProcessor(LogitsProcessor):
             or not weight.is_contiguous()
         ):
             raise ValueError("Draft vocabulary head requires full-width contiguous BF16 or validated SM120 INT8 weights")
+        if self.int8_rows and (
+            not fast_int8
+            or not weight.is_cuda
+            or lm_head.sm120_weight_scale.layout != torch.strided
+            or not lm_head.sm120_weight_scale.is_contiguous()
+        ):
+            raise ValueError("Draft vocabulary INT8 rows require a validated CUDA G128 INT8 head")
         if (
             (not fast_int8 and should_apply_lm_head_quant_method(lm_head, getattr(lm_head, "quant_method", None)))
             or hasattr(lm_head, "set_lora")
@@ -260,13 +289,25 @@ class DraftVocabLogitsProcessor(LogitsProcessor):
             or hidden_states.device != weight.device
             or hidden_states.ndim != 2
             or hidden_states.shape[-1] != self.hidden_size
-            or self.selected_weight.dtype != torch.bfloat16
+            or self.selected_weight.dtype != (torch.int8 if self.int8_rows else torch.bfloat16)
             or self.selected_weight.device != weight.device
             or self.token_ids.dtype != torch.int64
             or self.token_ids.device != weight.device
         ):
             raise ValueError("Draft vocabulary head requires colocated BF16 activations and row buffers")
-        selected_logits = torch.matmul(hidden_states, self.selected_weight.T)
+        if self.int8_rows:
+            if (
+                not is_sm120_int8_linear(self)
+                or self.selected_weight.shape != (self.token_ids.numel(), self.hidden_size)
+                or not self.selected_weight.is_contiguous()
+                or not self.sm120_weight_scale.is_contiguous()
+            ):
+                raise ValueError("Draft vocabulary INT8 row buffers changed format; rebuild the selected rows")
+            # The shared implementation returns BF16 and bounds unpack fallback
+            # by output-row chunks; the parent then converts/scales float logits.
+            selected_logits = apply_sm120_int8_linear(self, hidden_states)
+        else:
+            selected_logits = torch.matmul(hidden_states, self.selected_weight.T)
         logits = selected_logits.new_full((hidden_states.shape[0], self.vocab_size), -torch.inf)
         logits.index_copy_(1, self.token_ids, selected_logits)
         return logits

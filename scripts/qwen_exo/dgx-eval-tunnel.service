@@ -1,0 +1,15 @@
+[Unit]
+Description=DGX evaluation reverse SSH tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/zz/dgx-eval/tunnel.env
+ExecStart=/bin/bash %h/zz/dgx-eval/run_dgx_eval_tunnel.sh
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

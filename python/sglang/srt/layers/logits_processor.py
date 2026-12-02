@@ -737,6 +737,9 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         embedding_bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        head_tp = getattr(self, "_gb10_head_tp_binding", None)
+        if head_tp is not None:
+            return head_tp.project(hidden_states, lm_head, embedding_bias)
         quant_method = getattr(lm_head, "quant_method", None)
         if is_sm120_int8_linear(lm_head):
             # The draft can share a target head while carrying its own stale

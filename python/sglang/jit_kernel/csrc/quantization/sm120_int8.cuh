@@ -41,9 +41,9 @@ SGL_DEVICE void sm120_mma(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, 
                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// A CTA owns 16 output channels, a warp a disjoint K slice. The same
-// permutation of K is used for A and B fragments; token columns 0..7 are
-// zero-padded to cover M=1..8 without launching distinct graph kernels.
+// A CTA owns 16 output channels and up to 8 token rows; a warp owns a
+// disjoint K slice. Grid Y tiles token rows without changing MMA/reduction
+// order. The last tile is zero-padded exactly as the original M=1..8 path.
 template <int NB, int NW>
 __global__ __launch_bounds__(NW * 32) void sm120_w8_mma_kernel(
     const bf16_t* __restrict__ x, const int8_t* __restrict__ q,
@@ -53,6 +53,8 @@ __global__ __launch_bounds__(NW * 32) void sm120_w8_mma_kernel(
   __shared__ float reduction[NW][16][9];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int g = lane >> 2, t = lane & 3, first = blockIdx.x * 16;
+  const int token_base = int(blockIdx.y) * 8;
+  const int tile_m = min(8, m - token_base);
   const size_t ra = min(first + g, n - 1), rb = min(first + g + 8, n - 1);
   const int kw = warp * NB * 64 + t * 16;
   uint4 wa[NB], wb[NB];
@@ -70,8 +72,9 @@ __global__ __launch_bounds__(NW * 32) void sm120_w8_mma_kernel(
   uint4 xv[NB][2];
 #pragma unroll
   for (int b = 0; b < NB; ++b) {
-    if (g < m) {
-      const auto* xp = reinterpret_cast<const uint4*>(x + size_t(g) * K + kw + b * 64);
+    if (g < tile_m) {
+      const auto* xp = reinterpret_cast<const uint4*>(
+          x + size_t(token_base + g) * K + kw + b * 64);
       xv[b][0] = __ldcg(xp);
       xv[b][1] = __ldcg(xp + 1);
     } else {
@@ -98,12 +101,13 @@ __global__ __launch_bounds__(NW * 32) void sm120_w8_mma_kernel(
   reduction[warp][g + 8][2 * t + 1] = acc[3];
   __syncthreads();
   // NW=2 has only 64 threads, while M=8 needs 128 outputs.
-  for (int index = threadIdx.x; index < 16 * m; index += blockDim.x) {
+  for (int index = threadIdx.x; index < 16 * tile_m; index += blockDim.x) {
     const int row = index & 15, token = index >> 4;
     float value = 0.f;
 #pragma unroll
     for (int w = 0; w < NW; ++w) value += reduction[w][row][token];
-    if (first + row < n) y[size_t(token) * n + first + row] = __float2bfloat16_rn(value);
+    if (first + row < n)
+      y[size_t(token_base + token) * n + first + row] = __float2bfloat16_rn(value);
   }
   device::PDLTriggerSecondary<true>();
 }
@@ -118,12 +122,14 @@ void sm120_int8_gemm(tvm::ffi::TensorView y, tvm::ffi::TensorView x,
   TensorMatcher({N, K}).with_dtype<int8_t>().with_device<kDLCUDA>(dev).verify(q);
   TensorMatcher({N, K / 128}).with_dtype<bf16_t>().with_device<kDLCUDA>(dev).verify(scales);
   TensorMatcher({M, N}).with_dtype<bf16_t>().with_device<kDLCUDA>(dev).verify(y);
-  CHECK_HOST(M.unwrap() >= 1 && M.unwrap() <= 8 && N.unwrap() > 0) << "requires 1..8 rows and N>0";
+  CHECK_HOST(M.unwrap() >= 1 && M.unwrap() <= 32 && N.unwrap() > 0) << "requires 1..32 rows and N>0";
   CHECK_HOST(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
              reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0) << "requires 16-byte-aligned x and q";
   constexpr int NW = K == 640 ? 2 : 8;
   constexpr int NB = K / (NW * 64);
-  LaunchKernel(div_ceil(N.unwrap(), int64_t(16)), NW * 32, dev.unwrap()).enable_pdl(true)(
+  const dim3 grid(static_cast<uint32_t>(div_ceil(N.unwrap(), int64_t(16))),
+                  static_cast<uint32_t>(div_ceil(M.unwrap(), int64_t(8))));
+  LaunchKernel(grid, NW * 32, dev.unwrap()).enable_pdl(true)(
       sm120_w8_mma_kernel<NB, NW>, static_cast<const bf16_t*>(x.data_ptr()),
       static_cast<const int8_t*>(q.data_ptr()), static_cast<const bf16_t*>(scales.data_ptr()),
       static_cast<bf16_t*>(y.data_ptr()), int(N.unwrap()), int(M.unwrap()));

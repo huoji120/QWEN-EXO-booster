@@ -392,7 +392,8 @@ void persistent_moe(tvm::ffi::TensorView out, tvm::ffi::TensorView x,
     TensorMatcher({MAXSLOT, NG1, 2, 1024}).with_dtype<float>().with_device<kDLCUDA>(dev).verify(pbuf);
     TensorMatcher({CTRL}).with_dtype<int32_t>().with_device<kDLCUDA>(dev).verify(ctrl);
     CHECK_HOST(M.unwrap() >= 1 && M.unwrap() <= MAXT) << "persistent MoE requires 1..8 physical rows";
-    CHECK_HOST(runtime::get_sm_version(dev.unwrap().device_id) == 120) << "persistent MoE requires SM120";
+    const auto sm = runtime::get_sm_version(dev.unwrap().device_id);
+    CHECK_HOST(sm == 120 || sm == 121) << "persistent MoE requires SM120 or SM121";
     const auto resident = runtime::get_blocks_per_sm(a16_moe_persist_kernel, THREADS);
     CHECK_HOST(resident > 0) << "persistent MoE kernel has no resident CTAs";
     const auto blocks = std::min(resident * runtime::get_sm_count(dev.unwrap().device_id), uint32_t(MAXSLOT * 40));

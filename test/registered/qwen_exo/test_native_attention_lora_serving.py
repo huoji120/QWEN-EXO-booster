@@ -10,7 +10,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -36,21 +36,21 @@ def projection(kind, inputs, outputs, splits=None):
     return module
 
 
-def fixture(zero_b=False):
+def fixture(zero_b=False, *, last_layer=31, full_attention_offset=0):
     text = dict(hidden_size=6, num_hidden_layers=48, num_attention_heads=2,
                 num_key_value_heads=1, head_dim=2, attn_output_gate=True,
                 linear_num_key_heads=1, linear_num_value_heads=2,
                 linear_key_head_dim=2, linear_value_head_dim=2,
-                layer_types=["full_attention" if i % 4 == 0 else "linear_attention" for i in range(48)])
-    config = dict(first_layer=16, last_layer=31, attention_rank=16, attention_alpha=16.)
+                layer_types=["qwen_sparse_attention" if i % 4 == full_attention_offset else "linear_attention" for i in range(48)])
+    config = dict(first_layer=16, last_layer=last_layer, attention_rank=16, attention_alpha=16.)
     shapes = attention_projection_shapes(config, text)
     tensors = {}
     for target, (outputs, inputs) in shapes.items():
         tensors[target + ".lora_A"] = torch.randn(16, inputs) * .1
         tensors[target + ".lora_B"] = torch.zeros(outputs, 16) if zero_b else torch.randn(outputs, 16) * .1
     layers = [None] * 48
-    for i in range(16, 32):
-        full = i % 4 == 0
+    for i in range(16, last_layer + 1):
+        full = text["layer_types"][i] == "qwen_sparse_attention"
         cls = type("Qwen4ExpAttentionDecoderLayer" if full else "Qwen4ExpLinearDecoderLayer", (nn.Module,),
                    {"__module__": "sglang.srt.models.qwen4_exp"})
         layer = cls()
@@ -72,7 +72,8 @@ def fixture(zero_b=False):
             layer.linear_attn = gdn
         layers[i] = layer
     manifest = SimpleNamespace(attention_rank=16, attention_alpha=16., name="fixture",
-                               adapter_sha256="d" * 64, targets=tuple(shapes), _tensors=tensors)
+                               adapter_sha256="d" * 64, targets=tuple(shapes), _tensors=tensors,
+                               first_layer=16, last_layer=last_layer)
     return layers, text, manifest
 
 
@@ -95,14 +96,17 @@ def real_gdn_method(name, namespace):
 
 
 class AttentionServingTests(unittest.TestCase):
-    def test_every_projection_matches_independent_ordered_reference(self):
+    def _assert_projection_reference(self, last_layer, full_attention_offset):
         torch.manual_seed(41)
-        layers, text, manifest = fixture()
+        layers, text, manifest = fixture(last_layer=last_layer, full_attention_offset=full_attention_offset)
+        for layer in layers[16:last_layer + 1]:
+            if hasattr(layer, "linear_attn"):
+                del layer.attn_tp_size
         undo = serving.install_attention_lora(layers, text, manifest)
         hidden = torch.randn(3, 6).bfloat16()
-        for i in range(16, 32):
+        for i in range(manifest.first_layer, manifest.last_layer + 1):
             layer = layers[i]
-            if i % 4 == 0:
+            if text["layer_types"][i] == "qwen_sparse_attention":
                 base = F.linear(hidden, layer.qkv_proj.weight)
                 parts = base.split([8, 2, 2], -1)
                 wanted = torch.cat([reference(hidden, part, manifest._tensors,
@@ -125,9 +129,87 @@ class AttentionServingTests(unittest.TestCase):
             hidden_out = torch.randn(3, 4).bfloat16()
             wanted = reference(hidden_out, F.linear(hidden_out, module.weight), manifest._tensors, name)
             self.assertTrue(torch.equal(module(hidden_out)[0], wanted))
+        installed = [module for layer in layers[16:last_layer + 1] for module in layer.modules()
+                     if isinstance(module, serving.ProjectionResidual)]
+        self.assertEqual({module.target for module in installed}, set(manifest.targets))
+        self.assertEqual(len(installed), len(manifest.targets))
+        for module in installed:
+            self.assertEqual(module.identity, (manifest.name, manifest.adapter_sha256))
+            self.assertTrue(module.observed)
         undo()
-        self.assertFalse(hasattr(layers[17].linear_attn, serving._INPUT))
-        self.assertEqual(len(layers[16].qkv_proj._forward_hooks), 0)
+        for layer in layers[16:last_layer + 1]:
+            for module in layer.modules():
+                self.assertFalse(hasattr(module, serving._INPUT))
+                self.assertFalse(hasattr(module, serving._RESIDUAL))
+                self.assertEqual(len(module._forward_hooks), 0)
+
+    def test_every_projection_matches_independent_ordered_reference(self):
+        self._assert_projection_reference(31, 0)
+
+    def test_expanded_and_recovery_ranges_match_ordered_reference(self):
+        # Actual Qwen4 topology ends each four-layer group in QSA: GDN46/QSA47.
+        for last_layer in (31, 35, 39, 43, 47):
+            with self.subTest(last_layer=last_layer):
+                self._assert_projection_reference(last_layer, 3)
+
+    def test_expanded_range_rejects_missing_or_out_of_range_targets(self):
+        for mutation in ("missing_final", "metadata_shorter", "metadata_longer"):
+            with self.subTest(mutation=mutation):
+                last = 43 if mutation == "metadata_longer" else 47
+                layers, text, manifest = fixture(last_layer=last, full_attention_offset=3)
+                if mutation == "missing_final":
+                    manifest.targets = manifest.targets[:-1]
+                else:
+                    manifest.last_layer = 47 if mutation == "metadata_longer" else 43
+                with self.assertRaisesRegex(ValueError, "target_inventory_mismatch"):
+                    serving.install_attention_lora(layers, text, manifest)
+                for layer in layers[16:last + 1]:
+                    self.assertFalse(any(hasattr(module, serving._RESIDUAL)
+                                         or hasattr(module, serving._INPUT)
+                                         for module in layer.modules()))
+
+    def test_only_authorized_manifest_ranges_are_accepted(self):
+        layers, text, manifest = fixture(last_layer=47, full_attention_offset=3)
+        for first, last in ((15, 47), (16, 32), (16, 46), (16, 48), (16, 47.0), (16.0, 47)):
+            with self.subTest(first=first, last=last):
+                manifest.first_layer, manifest.last_layer = first, last
+                with self.assertRaisesRegex(ValueError, "unsupported_layer_range"):
+                    serving.install_attention_lora(layers, text, manifest)
+        manifest.first_layer, manifest.last_layer = 16, 47
+        with self.assertRaisesRegex(ValueError, "runtime_layer_range_mismatch"):
+            serving.install_attention_lora(layers[:47], text, manifest)
+
+    def test_late_topology_mismatch_leaves_all_layers_unmodified(self):
+        for mutate in (
+                lambda layers: setattr(layers[46].linear_attn, "attn_tp_size", 2),
+                lambda layers: setattr(layers[46].linear_attn, "attn_tp_rank", 1),
+                lambda layers: setattr(layers[46].linear_attn, "num_v_heads", 3),
+                lambda layers: setattr(layers[47].qkv_proj, "tp_size", 2)):
+            layers, text, manifest = fixture(last_layer=47, full_attention_offset=3)
+            mutate(layers)
+            with self.assertRaises(ValueError):
+                serving.install_attention_lora(layers, text, manifest)
+            for layer in layers[16:48]:
+                for module in layer.modules():
+                    self.assertFalse(hasattr(module, serving._INPUT))
+                    self.assertFalse(hasattr(module, serving._RESIDUAL))
+                    self.assertEqual(len(module._forward_hooks), 0)
+
+    def test_expanded_zero_b_and_final_qsa_attachment_rollback(self):
+        layers, text, manifest = fixture(zero_b=True, last_layer=47, full_attention_offset=3)
+        hidden = torch.randn(2, 6).bfloat16()
+        base = layers[47].qkv_proj(hidden)[0]
+        undo = serving.install_attention_lora(layers, text, manifest)
+        self.assertTrue(torch.equal(layers[47].qkv_proj(hidden)[0], base))
+        undo()
+        with patch.object(layers[47].o_proj, "register_forward_hook", side_effect=RuntimeError("late failure")):
+            with self.assertRaisesRegex(RuntimeError, "late failure"):
+                serving.install_attention_lora(layers, text, manifest)
+        for layer in layers[16:48]:
+            for module in layer.modules():
+                self.assertFalse(hasattr(module, serving._INPUT))
+                self.assertFalse(hasattr(module, serving._RESIDUAL))
+                self.assertEqual(len(module._forward_hooks), 0)
 
     def test_zero_b_exact_identity_and_late_attachment_rollback(self):
         layers, text, manifest = fixture(zero_b=True)
@@ -157,9 +239,10 @@ class AttentionServingTests(unittest.TestCase):
                 serving.install_attention_lora(layers, text, manifest)
             self.assertFalse(hasattr(layers[16].qkv_proj, serving._RESIDUAL))
 
-    def test_real_gdn_fused_and_unfused_paths_apply_both_a_and_b_once(self):
-        layers, text, manifest = fixture()
-        gdn = layers[17].linear_attn
+    def _assert_real_gdn_paths(self, layer_id, last_layer, full_attention_offset):
+        layers, text, manifest = fixture(last_layer=last_layer, full_attention_offset=full_attention_offset)
+        gdn = layers[layer_id].linear_attn
+        del layers[layer_id].attn_tp_size
         serving.install_attention_lora(layers, text, manifest)
         namespace = dict(torch=torch, _is_cpu=False, _is_npu=False,
                          check_cuda_graph_backend=lambda *args: False,
@@ -195,7 +278,7 @@ class AttentionServingTests(unittest.TestCase):
         b, a = ba.chunk(2, -1)
         normalized = (value * (a + 2 * b).reshape(-1, 1) * torch.sigmoid(z)).reshape(-1, 4)
         wanted = reference(normalized, F.linear(normalized, gdn.out_proj.weight), manifest._tensors,
-                           "model.layers.17.linear_attn.out_proj")
+                           f"model.layers.{layer_id}.linear_attn.out_proj")
         self.assertTrue(torch.equal(outputs[0], wanted))
 
         # Simulate eligible dispatch with the original normalized BF16 input;
@@ -211,6 +294,50 @@ class AttentionServingTests(unittest.TestCase):
             actual = forward(gdn, hidden, None)
         self.assertEqual(callback.call_count, 1)
         self.assertTrue(torch.equal(actual, wanted))
+
+        # SM121 candidates reach the same native-only dispatch with the fast
+        # profile disabled; a rejected hardware/flag gate uses the normal hook.
+        gdn._sm120_fused_output = False
+        for eligible in (False, True):
+            namespace["is_sm121_gdn_lora_candidate"] = lambda device: eligible
+            dispatch = Mock(side_effect=fused_output)
+            namespace["try_fused_gdn_output"] = dispatch
+            with patch.object(residual, "forward", wraps=residual.forward) as callback:
+                actual = forward(gdn, hidden, None)
+            self.assertEqual(dispatch.call_count, int(eligible))
+            self.assertEqual(callback.call_count, 1)
+            self.assertTrue(torch.equal(actual, wanted))
+
+    def test_real_gdn_fused_and_unfused_paths_apply_both_a_and_b_once(self):
+        self._assert_real_gdn_paths(17, 31, 0)
+
+    def test_late_gdn46_fused_and_unfused_paths_apply_both_a_and_b_once(self):
+        self._assert_real_gdn_paths(46, 47, 3)
+
+
+    def test_sm121_native_candidate_requires_flag_and_hardware(self):
+        path = Path(__file__).resolve().parents[3] / "python/sglang/jit_kernel/native_gdn_lora.py"
+        node = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "is_sm121_gdn_lora_candidate")
+        node.decorator_list = []
+        namespace = dict(torch=torch, sm121_kernel_candidates_enabled=lambda: True)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
+                     str(path), "exec"), namespace)
+        candidate = namespace["is_sm121_gdn_lora_candidate"]
+        with patch.object(torch.cuda, "is_available", return_value=True) as available, \
+                patch.object(torch.cuda, "get_device_capability", return_value=(12, 1)) as capability:
+            self.assertFalse(candidate(torch.device("cpu")))
+            capability.assert_not_called()
+            self.assertTrue(candidate(torch.device("cuda:0")))
+            for hardware in ((12, 0), (9, 0), (12, 2)):
+                capability.return_value = hardware
+                self.assertFalse(candidate(torch.device("cuda:0")))
+            capability.return_value = (12, 1)
+            available.return_value = False
+            self.assertFalse(candidate(torch.device("cuda:0")))
+            available.return_value = True
+            namespace["sm121_kernel_candidates_enabled"] = lambda: False
+            self.assertFalse(candidate(torch.device("cuda:0")))
 
     def test_gdn_fusion_preserves_all_non_native_hooks(self):
         layers, text, manifest = fixture()

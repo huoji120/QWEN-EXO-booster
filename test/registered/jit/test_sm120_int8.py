@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM120 MMA/unpack oracle and CUDA-graph replay checks; never loads a model."""
+"""SM120/SM121 MMA/unpack oracle and graph replay checks; never loads a model."""
 import unittest
 from types import SimpleNamespace
 
@@ -66,7 +66,7 @@ def dense_reference_diagnostics(actual, x, weight):
     return fp32.bfloat16(), default_bf16, diagnostics
 
 
-@unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0), "requires SM120")
+@unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() in ((12, 0), (12, 1)), "requires SM120/SM121")
 class TestSm120Int8(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -98,13 +98,27 @@ class TestSm120Int8(CustomTestCase):
                 bias = torch.randn(33, device="cuda", dtype=torch.bfloat16, generator=self.generator)
                 torch.testing.assert_close(apply_sm120_int8_linear(layer, x, bias), F.linear(x, expected_weight, bias), rtol=0, atol=0)
 
+    def test_sm121_row_tiles_preserve_independent_chunk_results(self):
+        if torch.cuda.get_device_capability() != (12, 1):
+            self.skipTest("SM121 row tiling")
+        for k in (640, 2560, 6144):
+            for n in (1, 15, 33, 257):
+                q = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8, generator=self.generator)
+                scales = torch.full((n, k // 128), 0.001, device="cuda", dtype=torch.bfloat16)
+                for m in (9, 12, 16, 17, 32):
+                    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=self.generator)
+                    expected = torch.cat([sm120_int8_gemm(x[first:first + 8], q, scales)
+                                          for first in range(0, m, 8)])
+                    torch.testing.assert_close(sm120_int8_gemm(x, q, scales), expected, rtol=0, atol=0)
+
     def test_cuda_graph_replays_updated_input(self):
         for k in (640, 2560, 6144):
             prepare_sm120_int8(k)
             q = torch.randint(-127, 128, (65, k), device="cuda", dtype=torch.int8, generator=self.generator)
             s = torch.full((65, k // 128), 0.001, device="cuda", dtype=torch.bfloat16)
             layer = SimpleNamespace(weight=q, sm120_weight_scale=s, sm120_group_size=128)
-            for m in (1, 4, 8, 10):
+            sizes = (1, 4, 8, 10, 17, 32) if torch.cuda.get_device_capability() == (12, 1) else (1, 4, 8)
+            for m in sizes:
                 x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=self.generator)
                 apply_sm120_int8_linear(layer, x)
                 torch.cuda.synchronize()
@@ -114,13 +128,8 @@ class TestSm120Int8(CustomTestCase):
                 for _ in range(3):
                     x.normal_(generator=self.generator)
                     graph.replay()
-                    expected, default_bf16, diagnostics = dense_reference_diagnostics(output, x, independent_weight(q, s))
-                    if m <= 8:
-                        torch.testing.assert_close(output, expected, rtol=0.016, atol=0.016, msg=str(diagnostics))
-                    else:
-                        # >8 rows intentionally use the ordinary BF16 cuBLAS
-                        # fallback, including its configured reduction policy.
-                        torch.testing.assert_close(output, default_bf16, rtol=0, atol=0, msg=str(diagnostics))
+                    expected, _, diagnostics = dense_reference_diagnostics(output, x, independent_weight(q, s))
+                    torch.testing.assert_close(output, expected, rtol=0.016, atol=0.016, msg=str(diagnostics))
 
 
 if __name__ == "__main__":

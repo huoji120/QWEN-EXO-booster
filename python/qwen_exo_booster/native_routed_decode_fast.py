@@ -6,12 +6,18 @@ both BF16 rounding points; down A/base and stable route reduction are unchanged.
 The row bound covers ten EAGLE requests at four target-verification rows each.
 Larger row counts change the independent route grid, not the reduction tile.
 All scratch is invocation-owned and graph safe; route validation stays on GPU.
+The opt-in split finish/activation fusion avoids the gate/up BF16 temporary;
+the separate kernels remain the isolated numerical oracle.
 """
 from functools import lru_cache
 
 import torch
 
 from .native_routed_lora_serving import _kernels, _projection_kernels
+from .sm121_candidates import (
+    native_routed_finish_fusion_enabled,
+    native_routed_input_reuse_enabled,
+)
 
 
 def eligible(adapter, hidden, ids, weights):
@@ -160,6 +166,51 @@ def _activation_kernel():
     return activate_pair
 
 
+@lru_cache(maxsize=1)
+def _finish_split_activation_kernel():
+    import triton
+    import triton.language as tl
+    from triton.language.extra.cuda import libdevice
+
+    @triton.jit
+    def finish(acc, B, Z, expert, route, n, part,
+               N: tl.constexpr, R: tl.constexpr, COUNT: tl.constexpr,
+               SCALE: tl.constexpr):
+        # Same [BN, R] four-warp reduction and casts as finish_pair.
+        rr = tl.arange(0, R)
+        b = tl.load(B + (expert * N + n[:, None]) * R + rr[None, :],
+                    n[:, None] < N, 0)
+        z = tl.load(Z + (part * COUNT + route) * R + rr)
+        delta = tl.sum(b * z[None, :], 1).to(tl.bfloat16).to(tl.float32)
+        delta = (delta * SCALE).to(tl.bfloat16).to(tl.float32)
+        result = acc.to(tl.bfloat16).to(tl.float32) + delta
+        return result.to(tl.bfloat16).to(tl.float32)
+
+    @triton.jit
+    def finish_activate(PARTIAL, IDS, GB, UB, Z, X,
+                        N: tl.constexpr, K: tl.constexpr, R: tl.constexpr,
+                        COUNT: tl.constexpr, SCALE: tl.constexpr,
+                        BN: tl.constexpr):
+        route = tl.program_id(1)
+        n = tl.program_id(0) * BN + tl.arange(0, BN)
+        expert = tl.maximum(tl.load(IDS + route), 0)
+        gate_acc = tl.full((BN,), 0, tl.float32)
+        up_acc = tl.full((BN,), 0, tl.float32)
+        # Independent, ascending BK256 sums, not a new combined reduction.
+        for start in range(tl.cdiv(K, 256)):
+            gate_acc += tl.load(PARTIAL + ((route * tl.cdiv(K, 256) + start) * N) + n,
+                                n < N, 0)
+            up_acc += tl.load(PARTIAL + (((COUNT + route) * tl.cdiv(K, 256) + start) * N) + n,
+                              n < N, 0)
+        gate = finish(gate_acc, GB, Z, expert, route, n, 0, N, R, COUNT, SCALE)
+        up = finish(up_acc, UB, Z, expert, route, n, 1, N, R, COUNT, SCALE)
+        silu = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+        rounded = silu.to(tl.bfloat16).to(tl.float32)
+        tl.store(X + route * N + n, (rounded * up).to(tl.bfloat16), n < N)
+
+    return finish_activate
+
+
 def forward(adapter, hidden, ids, weights):
     """Return BF16 [M,H]; ineligible calls raise, never recursively fall back."""
     if not eligible(adapter, hidden, ids, weights):
@@ -167,9 +218,11 @@ def forward(adapter, hidden, ids, weights):
     m = hidden.shape[0]
     count, h, i, r = m * adapter.top_k, adapter.hidden, adapter.intermediate, adapter.rank
     split, bn = (True, 16) if m <= 4 else (False, 8)
+    fuse_finish = split and native_routed_finish_fusion_enabled()
+    reuse_inputs = native_routed_input_reuse_enabled()
     options = dict(num_warps=4, enable_fp_fusion=False, debug=True)
     z_pair = torch.empty((2, count, r), dtype=torch.float32, device=hidden.device)
-    pair = torch.empty((2, count, i), dtype=torch.bfloat16, device=hidden.device)
+    pair = None if fuse_finish else torch.empty((2, count, i), dtype=torch.bfloat16, device=hidden.device)
     z_down = z_pair[0]  # Reused only after the paired epilogue consumes Z.
     down = torch.empty((count, h), dtype=torch.bfloat16, device=hidden.device)
     out = torch.empty_like(hidden)
@@ -179,9 +232,16 @@ def forward(adapter, hidden, ids, weights):
         size = count * max(2 * i * ((h + 255) // 256), h * ((i + 255) // 256))
         partial = torch.empty(size, dtype=torch.float32, device=hidden.device)
     project_a_pair, project_base_pair, finish_pair = _gate_up_kernels()
-    project_a_pair[(count, 2)](
-        hidden, ids, weights, adapter.adapters["gate_a"], adapter.adapters["up_a"], z_pair,
-        h, r, adapter.top_k, adapter.experts, count, 256, **options)
+    if reuse_inputs:
+        from .native_routed_input_reuse import _reuse_kernels
+        _reuse_kernels()[0][(count,)](
+            hidden, ids, weights, adapter.adapters["gate_a"], adapter.adapters["up_a"],
+            z_pair, pair, h, r, adapter.top_k, adapter.experts, count, i, False, 1,
+            **options)
+    else:
+        project_a_pair[(count, 2)](
+            hidden, ids, weights, adapter.adapters["gate_a"], adapter.adapters["up_a"], z_pair,
+            h, r, adapter.top_k, adapter.experts, count, 256, **options)
     grid = (2 * ((i + bn - 1) // bn), count, (h + 255) // 256) if split else (
         2 * ((i + bn - 1) // bn), count)
     project_base_pair[grid](
@@ -189,13 +249,18 @@ def forward(adapter, hidden, ids, weights):
         adapter.adapters["gate_b"], adapter.adapters["up_b"], z_pair, pair, partial,
         i, h, r, adapter.top_k, count, adapter.gate_half, adapter.gs_width,
         adapter.gate_scale, adapter.scale, bn, split, **options)
-    if split:
-        finish_pair[(2 * ((i + bn - 1) // bn), count)](
-            partial, ids, adapter.adapters["gate_b"], adapter.adapters["up_b"], z_pair, pair,
-            i, h, r, count, adapter.scale, bn, **options)
     activated = torch.empty((count, i), dtype=torch.bfloat16, device=hidden.device)
-    _activation_kernel()[((count * i + 255) // 256,)](
-        pair, activated, count * i, 256, **options)
+    if fuse_finish:
+        _finish_split_activation_kernel()[((i + bn - 1) // bn, count)](
+            partial, ids, adapter.adapters["gate_b"], adapter.adapters["up_b"], z_pair, activated,
+            i, h, r, count, adapter.scale, bn, **options)
+    else:
+        if split:
+            finish_pair[(2 * ((i + bn - 1) // bn), count)](
+                partial, ids, adapter.adapters["gate_b"], adapter.adapters["up_b"], z_pair, pair,
+                i, h, r, count, adapter.scale, bn, **options)
+        _activation_kernel()[((count * i + 255) // 256,)](
+            pair, activated, count * i, 256, **options)
     project_a, _, reduce_routes, _ = _kernels()
     project_a[(count,)](
         activated, ids, adapter.adapters["down_a"], z_down, i, r,
@@ -211,8 +276,12 @@ def forward(adapter, hidden, ids, weights):
         finish_split[((h + bn - 1) // bn, count)](
             partial, ids, adapter.adapters["down_b"], z_down, down,
             h, i, r, adapter.scale, bn, **options)
-    reduce_routes[((h + 255) // 256, m)](
-        down, ids, weights, out, h, adapter.top_k,
-        1 << (adapter.top_k - 1).bit_length(), 256,
-        num_warps=4, enable_fp_fusion=False)
+    if reuse_inputs:
+        from .native_routed_input_reuse import reduce_routes_reusing_order
+        reduce_routes_reusing_order(adapter, down, ids, weights, out)
+    else:
+        reduce_routes[((h + 255) // 256, m)](
+            down, ids, weights, out, h, adapter.top_k,
+            1 << (adapter.top_k - 1).bit_length(), 256,
+            num_warps=4, enable_fp_fusion=False)
     return out

@@ -1,0 +1,16 @@
+[Unit]
+Description=Checkpoint-bound DGX QWEN-EXO evaluation server
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash %h/zz/dgx-eval/run_dgx_eval_server.sh
+ExecStop=-/usr/bin/docker stop --time 60 qwen-dgx-eval
+TimeoutStartSec=0
+TimeoutStopSec=90
+Restart=no
+StandardOutput=append:%h/zz/dgx-eval/logs/server.log
+StandardError=append:%h/zz/dgx-eval/logs/server.log
+
+[Install]
+WantedBy=default.target

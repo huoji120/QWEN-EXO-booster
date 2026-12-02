@@ -1,7 +1,9 @@
-"""Fixed-shape SM120 HC prefill projection and four-branch mixing.
+"""Fixed-shape SM120 HC prefill mixing with an opt-in SM121 candidate.
 
 Matches the compiled HC path's BF16 projection/activation boundaries, FP32
 SiLU and sigmoid/products, and left-associated FP32 branch reduction.
+SM121 admission is experimental; no numerical or performance acceptance is
+implied by enabling QWEN_EXO_SM121_KERNEL_CANDIDATES=1 at process startup.
 """
 
 from __future__ import annotations
@@ -14,16 +16,21 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from qwen_exo_booster.sm121_candidates import sm121_kernel_candidates_enabled
+
 
 @lru_cache(maxsize=None)
-def _is_sm120(device: torch.device) -> bool:
-    return torch.cuda.get_device_capability(device) == (12, 0)
+def _supports_hc_prefill_device(device: torch.device) -> bool:
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (12, 0) or (
+        capability == (12, 1) and sm121_kernel_candidates_enabled()
+    )
 
 
 def hc_prefill_mix_supported(
     x: torch.Tensor, down_weight: torch.Tensor, up_weight: torch.Tensor
 ) -> bool:
-    """Check the fixed CUDA/BF16 layout using only tensor/device metadata."""
+    """Check fixed CUDA/BF16 metadata and the startup-only candidate opt-in."""
     return (
         x.is_cuda
         and x.ndim == 2
@@ -39,7 +46,7 @@ def hc_prefill_mix_supported(
         and x.is_contiguous()
         and down_weight.is_contiguous()
         and up_weight.is_contiguous()
-        and _is_sm120(x.device)
+        and _supports_hc_prefill_device(x.device)
     )
 
 
@@ -112,7 +119,7 @@ def hc_prefill_mix(
     """Return BF16 [M, 2560] HC mixing for supported inference inputs.
 
     Requires contiguous BF16 x[M, 10240], down_weight[320, 10240], and
-    up_weight[10240, 320] on one SM120 CUDA device, with M == 1024.
+    up_weight[10240, 320] on one SM120 or opted-in SM121 CUDA device, M == 1024.
     Temporaries are per-call and use the current stream/capture allocator;
     no shared scratch or caller-provided output buffer is retained.
     """
@@ -120,7 +127,7 @@ def hc_prefill_mix(
         raise ValueError(
             "hc_prefill_mix requires contiguous BF16 x[M, 10240], "
             "down_weight[320, 10240], and up_weight[10240, 320] on one "
-            "SM120 CUDA device, with M == 1024"
+            "SM120 or opted-in SM121 CUDA device, with M == 1024"
         )
 
     m = x.shape[0]

@@ -2,6 +2,7 @@
 
 import copy
 import logging
+import os
 from contextlib import ExitStack
 from typing import Optional
 
@@ -73,7 +74,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     def configure_draft_head_vocab(
         self, path: str, *, model_path: str, tokenizer_path: str
     ) -> None:
-        """Install a draft-owned BF16 shortlist after the target head is shared.
+        """Install draft-owned selected rows after the target head is shared.
 
         The target module and full-vocabulary Graph/sampler contract stay intact.
         This startup-only operation must precede draft graph capture.
@@ -82,6 +83,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             DraftVocabLogitsProcessor,
             load_draft_vocab_map,
         )
+        from qwen_exo_booster.sm121_dense_profile import sm121_dense_runtime_enabled
 
         args = get_server_args()
         parallel = get_parallel()
@@ -102,6 +104,14 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             )
         if not self.lm_head.weight.is_cuda:
             raise ValueError("Qwen4 selected-row draft head requires CUDA")
+        int8_rows = os.environ.get("QWEN_EXO_SM121_DRAFT_INT8", "0") == "1"
+        if int8_rows and (
+            not sm121_dense_runtime_enabled()
+            or torch.cuda.get_device_capability(self.lm_head.weight.device) != (12, 1)
+        ):
+            raise ValueError(
+                "Qwen4 INT8 draft rows require the independent SM121 main dense/head INT8 profile on SM121"
+            )
         token_ids = load_draft_vocab_map(
             path, model_path=model_path, tokenizer_path=tokenizer_path
         )
@@ -110,12 +120,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             self.lm_head,
             token_ids,
             logit_scale=self.logits_processor.logit_scale,
+            int8_rows=int8_rows,
         )
         self.logits_processor = processor
         logger.info(
             "QWEN4_DRAFT_VOCAB_READY selected_rows=%d target_vocab=%d "
-            "dtype=bf16 target_head_unchanged=true",
+            "dtype=%s scale_dtype=%s target_head_unchanged=true",
             token_ids.numel(), self.config.vocab_size,
+            str(processor.selected_weight.dtype).removeprefix("torch."),
+            (str(processor.sm120_weight_scale.dtype).removeprefix("torch.")
+             if processor.sm120_weight_scale is not None else "none"),
         )
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:

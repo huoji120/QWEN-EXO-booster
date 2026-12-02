@@ -45,6 +45,7 @@ from qwen_exo_booster.activation_editor import (
     apply_activation_editor,
 )
 from sglang.kernels.ops.attention.score_mod import qwen_exo_block_bias_score_mod
+from sglang.jit_kernel.native_gdn_lora import is_sm121_gdn_lora_candidate
 from sglang.jit_kernel.sm120_gdn_output import try_fused_gdn_output
 from sglang.jit_kernel.triton.gdn_fused_proj import (
     fused_qkvzba_split_reshape_cat_contiguous,
@@ -718,8 +719,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
             core_attn_out = core_attn_out_pad
         # Native adapters preserve norm/base GEMMs and fuse only their residual
-        # epilogue. Unsupported contracts keep the ordinary module hook below.
-        if self._sm120_fused_output:
+        # epilogue. SM121 opts into this path without enabling the SM120 marker
+        # or unadapted norm/output kernel. Unsupported hooks fall back below.
+        if self._sm120_fused_output or (
+            getattr(self.out_proj, "_qwen_exo_native_attention_residual", None) is not None
+            and is_sm121_gdn_lora_candidate(core_attn_out.device)
+        ):
             output = try_fused_gdn_output(
                 core_attn_out,
                 z,

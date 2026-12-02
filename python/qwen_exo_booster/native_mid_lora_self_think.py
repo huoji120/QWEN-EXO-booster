@@ -141,7 +141,7 @@ def prepare_example(tokenizer, messages: Sequence[dict[str, Any]], target_index:
                     min_think_tokens: int = 1, provenance: dict[str, Any] | None = None,
                     preserve_history_reasoning: bool = False) -> PreparedExample:
     """Take one complete original prefix; never truncate or select later evidence."""
-    if type(total_tokens) is not int or not 2 <= total_tokens <= 131072 or min_think_tokens < 1 or max_think_tokens < min_think_tokens:
+    if type(total_tokens) is not int or not 2 <= total_tokens <= 262144 or min_think_tokens < 1 or max_think_tokens < min_think_tokens:
         raise ValueError("token_budget_invalid")
     if total_tokens > 32768 and preserve_history_reasoning is not True:
         raise ValueError("long_context_requires_preserved_history")
@@ -289,7 +289,7 @@ def example_from_record(record: dict[str, Any]) -> PreparedExample:
             raise ValueError("prepared_generation_prefix_mismatch")
     if (len(example.ordinary_input_ids) != len(example.ordinary_labels)
             or len(example.answer_suffix_ids) != len(example.answer_suffix_labels)
-            or type(example.total_tokens) is not int or not 2 <= example.total_tokens <= 131072
+            or type(example.total_tokens) is not int or not 2 <= example.total_tokens <= 262144
             or len(example.ordinary_input_ids) > example.total_tokens
             or len(example.question_input_ids) + example.allowed_think_tokens + len(example.answer_suffix_ids) > example.total_tokens):
         raise ValueError("prepared_example_budget_or_mask_invalid")

@@ -1,6 +1,7 @@
 """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
 
 import math
+import os
 from contextlib import nullcontext
 from typing import Any, Iterable, Optional, Set, Tuple
 
@@ -48,6 +49,7 @@ from qwen_exo_booster.sm120_profile import (
     enforce_sm120_profile_runtime,
     sm120_profile_enabled,
 )
+from qwen_exo_booster.sm121_dense_profile import enforce_sm121_dense_profile_runtime
 from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
@@ -621,9 +623,14 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             and not self.use_attn_tp_ngram
         )
         nvme_snapshot = envs.SGLANG_QWEN4_PLE_NVME_PATH.get()
+        placement = os.environ.get("QWEN_EXO_PLE_PLACEMENT", "mmap")
+        if placement not in {"mmap", "gpu", "sharded"}:
+            raise ValueError("QWEN_EXO_PLE_PLACEMENT must be mmap, gpu, or sharded")
+        if placement != "mmap" and not nvme_snapshot:
+            raise ValueError("resident/sharded PLE requires SGLANG_QWEN4_PLE_NVME_PATH")
         if nvme_snapshot:
             if get_parallel().tp_size != 1:
-                raise ValueError("native disk PLE requires TP=1")
+                raise ValueError("external PLE placement requires TP=1")
             self.ngram_embedding = NVMePLEEmbedding(
                 nvme_snapshot,
                 num_embeddings=padded_vocab_size,
@@ -2090,7 +2097,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     ) -> None:
         # Validate the model-bound numerical contract before VL/HC modules allocate.
         enforce_sm120_profile_runtime(config)
+        enforce_sm121_dense_profile_runtime(config)
         super().__init__(config, quant_config, prefix, language_model_cls)
+        from qwen_exo_booster.gb10_head_binding import configure_target_head_tp
+
+        configure_target_head_tp(self.logits_processor, config)
         # The VL parent keeps only text_config; adapter declarations belong to
         # the original outer profile, not the language-model configuration.
         self._qwen4_original_config = config

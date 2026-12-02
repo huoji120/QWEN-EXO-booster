@@ -1,6 +1,7 @@
 """CPU contract tests; actual checkpoints and GPU acceptance run separately."""
 import hashlib
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -33,15 +34,18 @@ class AdapterValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             serving._execution_base_config(candidate)
 
-    def fixture(self, root, schema, mutate=None, reduced_routed=False):
+    def fixture(self, root, schema, mutate=None, reduced_routed=False, last_layer=31,
+                header_only=False):
         text = dict(hidden_size=2, shared_expert_intermediate_size=3,
                     num_hidden_layers=48, num_experts=512, moe_intermediate_size=640,
                     layer_types=["linear_attention" if i % 4 else "full_attention" for i in range(48)],
                     num_attention_heads=2, num_key_value_heads=1, head_dim=2,
                     attn_output_gate=True, linear_num_key_heads=1, linear_num_value_heads=2,
                     linear_key_head_dim=2, linear_value_head_dim=2)
+        if header_only:
+            text.update(hidden_size=2560, shared_expert_intermediate_size=640, hc_count=4)
         rank = 8 if schema == serving._SCHEMA else 32
-        config = dict(first_layer=16, last_layer=31, rank=rank, alpha=16.,
+        config = dict(first_layer=16, last_layer=last_layer, rank=rank, alpha=16.,
                       gradient_checkpointing=True, checkpoint_group_size=1, offload_checkpoints=False)
         if schema in (serving._SCHEMA_SHARED, serving._SCHEMA_ROUTED, serving._SCHEMA_ATTENTION):
             config["target_modules"] = list(serving._PROJECTIONS)
@@ -53,14 +57,16 @@ class AdapterValidationTests(unittest.TestCase):
         if reduced_routed:
             # Exercise byte/parser contracts without allocating a 1.3GB fixture.
             targets = tuple(name for name in targets if
-                            (".layers.16." in name or (schema == serving._SCHEMA_ATTENTION and ".layers.17." in name))
+                            (f".layers.{last_layer}." in name or
+                             (schema == serving._SCHEMA_ATTENTION and f".layers.{last_layer - 3}." in name))
                             and (".shared_expert." in name or ".experts.0." in name or ".mlp." not in name))
         attention_shapes = serving.attention_projection_shapes(config, text) if schema == serving._SCHEMA_ATTENTION else {}
         shapes = {}
         for name in targets:
             routed = ".experts." in name
-            width, r = (640, 4) if routed else (3, rank)
-            inputs, outputs = (width, 2) if name.endswith("down_proj") else (2, width)
+            width, r = (640, 4) if routed else (text["shared_expert_intermediate_size"], rank)
+            hidden = text["hidden_size"]
+            inputs, outputs = (width, hidden) if name.endswith("down_proj") else (hidden, width)
             if name in attention_shapes:
                 outputs, inputs = attention_shapes[name]
                 r = 16
@@ -69,14 +75,18 @@ class AdapterValidationTests(unittest.TestCase):
         metadata = dict(schema=schema, identity={"fixture": "identity"}, config=config,
                         targets=list(targets), shapes=shapes, adapter_dtype="torch.float32",
                         weight_reference=serving._REFERENCE)
-        header, data = {}, bytearray()
+        header, data, data_size = {}, bytearray(), 0
         for name, shape in shapes.items():
-            start = len(data)
-            data.extend(bytes(4 * shape[0] * shape[1]))
-            header[name] = dict(dtype="F32", shape=shape, data_offsets=[start, len(data)])
+            start = data_size
+            data_size += 4 * shape[0] * shape[1]
+            if not header_only:
+                data.extend(bytes(data_size - start))
+            header[name] = dict(dtype="F32", shape=shape, data_offsets=[start, data_size])
         if mutate:
             mutate(metadata, header, data)
         header["__metadata__"] = {"native_mid_lora": json.dumps(metadata)}
+        if header_only:
+            return header, data_size, metadata["identity"], text, targets
         encoded = json.dumps(header, separators=(",", ":")).encode()
         encoded += b" " * (-len(encoded) % 8)
         payload = struct.pack("<Q", len(encoded)) + encoded + data
@@ -84,9 +94,9 @@ class AdapterValidationTests(unittest.TestCase):
         path.write_bytes(payload)
         return path, hashlib.sha256(payload).hexdigest(), metadata["identity"], text, targets
 
-    def load_fixture(self, schema, mutate=None, reduced_routed=False):
+    def load_fixture(self, schema, mutate=None, reduced_routed=False, last_layer=31):
         with tempfile.TemporaryDirectory() as directory:
-            args = self.fixture(Path(directory), schema, mutate, reduced_routed)
+            args = self.fixture(Path(directory), schema, mutate, reduced_routed, last_layer)
             if reduced_routed:
                 with patch.object(serving, "_adapter_targets", return_value=args[-1]):
                     return serving._adapter(*args[:4])
@@ -116,14 +126,14 @@ class AdapterValidationTests(unittest.TestCase):
         tensors, metadata = self.load_fixture(serving._SCHEMA_ATTENTION, reduced_routed=True)
         self.assertEqual(len(tensors), 42)
         self.assertEqual(metadata["config"]["attention_rank"], 16)
-        self.assertIn("model.layers.17.linear_attn.in_proj_a.lora_B", tensors)
-        self.assertIn("model.layers.17.linear_attn.in_proj_b.lora_B", tensors)
+        self.assertIn("model.layers.31.linear_attn.in_proj_a.lora_B", tensors)
+        self.assertIn("model.layers.31.linear_attn.in_proj_b.lora_B", tensors)
         for mutation in (lambda m, h, d: m["config"].update(attention_rank=8),
                          lambda m, h, d: m["config"].update(attention_rank=True),
                          lambda m, h, d: m["config"].update(attention_alpha=True),
                          lambda m, h, d: m["config"].pop("attention_alpha"),
                          lambda m, h, d: m["targets"].pop(),
-                         lambda m, h, d: m["targets"].remove("model.layers.17.linear_attn.in_proj_a"),
+                         lambda m, h, d: m["targets"].remove("model.layers.31.linear_attn.in_proj_a"),
                          lambda m, h, d: m.update(schema=serving._SCHEMA_ROUTED)):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 self.load_fixture(serving._SCHEMA_ATTENTION, mutation, reduced_routed=True)
@@ -167,6 +177,127 @@ class AdapterValidationTests(unittest.TestCase):
             metadata["identity"]["padding"] = "x" * (1024 * 1024)
         tensors, _ = self.load_fixture(serving._SCHEMA_BLOCK8, enlarge)
         self.assertEqual(len(tensors), 32)
+
+    def test_expanded_v6_complete_header_inventory_and_bounds(self):
+        for last in (31, 35, 39, 43, 47):
+            with self.subTest(last_layer=last):
+                header, size, identity, text, targets = self.fixture(
+                    Path("."), serving._SCHEMA_ATTENTION, last_layer=last, header_only=True)
+                metadata, shapes, ranges = serving._adapter_header(header, identity, text, size)
+                count = last - 15
+                self.assertEqual(len(targets), count * 1539 + count // 4 * 19)
+                self.assertEqual(len(shapes), 2 * len(targets))
+                self.assertEqual(len(ranges), len(shapes))
+                self.assertEqual(metadata["config"]["last_layer"], last)
+                self.assertIn(f"model.layers.{last}.mlp.experts.511.down_proj.lora_B", shapes)
+                encoded_size = len(json.dumps(header, separators=(",", ":")).encode())
+                self.assertLess(encoded_size + 7, serving._MAX_HEADER_BYTES)
+                self.assertLess(size + encoded_size + 15, serving._MAX_ADAPTER_BYTES)
+                if last == 47:
+                    self.assertEqual(len(shapes), 98800)
+                    self.assertGreater(size, 1536 * 1024 * 1024)
+
+    def test_expanded_header_rejects_missing_late_expert_and_bad_offset(self):
+        late = "model.layers.47.mlp.experts.511.down_proj"
+        def remove_target(metadata, header, _data):
+            metadata["targets"].remove(late)
+            for suffix in ("A", "B"):
+                key = late + ".lora_" + suffix
+                metadata["shapes"].pop(key)
+                header.pop(key)
+        mutations = (
+            remove_target,
+            lambda m, h, d: h.pop(late + ".lora_B"),
+            lambda m, h, d: h[late + ".lora_B"].update(data_offsets=[0, 4]),
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                header, size, identity, text, _ = self.fixture(Path("."), serving._SCHEMA_ATTENTION,
+                    mutate=mutation, last_layer=47, header_only=True)
+                with self.assertRaises(ValueError):
+                    serving._adapter_header(header, identity, text, size)
+
+    def test_expanded_range_is_closed_and_legacy_remains_fixed(self):
+        for schema in (serving._SCHEMA, serving._SCHEMA_BLOCK8, serving._SCHEMA_SHARED,
+                       serving._SCHEMA_ROUTED, serving._SCHEMA_ATTENTION):
+            ends = (30, 32, 46, 48, True, 47.0) if schema == serving._SCHEMA_ATTENTION else (35, 47)
+            for last in ends:
+                with self.subTest(schema=schema, last_layer=last), self.assertRaisesRegex(
+                        ValueError, "unsupported_adapter_config: last_layer"):
+                    serving._adapter_targets(schema, {"first_layer": 16, "last_layer": last}, {})
+        for first in (0, 15, 17, True, 16.0):
+            with self.subTest(first_layer=first), self.assertRaisesRegex(
+                    ValueError, "unsupported_adapter_config: first_layer"):
+                serving._adapter_targets(serving._SCHEMA_ATTENTION,
+                    {"first_layer": first, "last_layer": 47}, {})
+
+    def test_expanded_late_tensor_finiteness_and_header_bound(self):
+        late = "model.layers.47.mlp.experts.0.down_proj.lora_B"
+        for value in (float("nan"), float("inf"), -float("inf")):
+            def corrupt(_metadata, header, data):
+                offset = header[late]["data_offsets"][0]
+                struct.pack_into("<f", data, offset, value)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "tensor_invalid"):
+                self.load_fixture(serving._SCHEMA_ATTENTION, corrupt, reduced_routed=True, last_layer=47)
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory), serving._SCHEMA_ATTENTION,
+                                reduced_routed=True, last_layer=47)
+            with patch.object(serving, "_MAX_HEADER_BYTES", 8), self.assertRaisesRegex(
+                    ValueError, "header_invalid"):
+                serving._adapter(*args[:4])
+            with patch.object(Path, "open") as opened:
+                opened.return_value.__enter__.return_value.seek.return_value = serving._MAX_ADAPTER_BYTES + 1
+                with self.assertRaisesRegex(ValueError, "file_size_invalid"):
+                    serving._adapter(*args[:4])
+                opened.return_value.__enter__.return_value.readinto.assert_not_called()
+
+    def test_load_manifest_propagates_validated_expanded_range(self):
+        header, size, _, text, targets = self.fixture(Path("."), serving._SCHEMA_ATTENTION,
+                                                     last_layer=47, header_only=True)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            base, candidate = root / "base", root / "candidate"
+            base.mkdir()
+            candidate.mkdir()
+            original = dict(architectures=["Qwen4ExpForConditionalGeneration"],
+                            model_type="qwen4_exp", text_config=text)
+            base_bytes = json.dumps(original).encode()
+            (base / "config.json").write_bytes(base_bytes)
+            (base / "weights.safetensors").write_bytes(b"fixture-original-shard")
+            os.link(base / "weights.safetensors", candidate / "weights.safetensors")
+            index_bytes = json.dumps({"weight_map": {
+                "model.language_model." + target[len("model."):] + ".weight": "weights.safetensors"
+                for target in targets}}).encode()
+            for profile in (base, candidate):
+                (profile / "model.safetensors.index.json").write_bytes(index_bytes)
+            config_hash, index_hash = serving._digest(base_bytes), serving._digest(index_bytes)
+            identity = dict(model_config_sha256=config_hash, index_sha256=index_hash)
+            metadata = json.loads(header["__metadata__"]["native_mid_lora"])
+            metadata["identity"] = identity
+            header["__metadata__"]["native_mid_lora"] = json.dumps(metadata)
+            validated, _, _ = serving._adapter_header(header, identity, text, size)
+            adapter = root / "adapter.safetensors"
+            adapter.write_bytes(b"fixture-adapter")
+            config = dict(original)
+            config[serving._FIELD] = dict(schema=1, name="expanded-fresh-profile",
+                adapter_path=str(adapter), adapter_sha256=serving._digest(adapter.read_bytes()),
+                base_profile=str(base), base_config_sha256=config_hash,
+                base_index_sha256=index_hash, base_identity=identity)
+            (candidate / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            def profile_identity(profile):
+                result = dict(identity, model_config_sha256=serving._digest((profile / "config.json").read_bytes()))
+                return SimpleNamespace(to_dict=lambda: dict(result), fingerprint=lambda: "fixture-fingerprint")
+            # Isolate profile provenance/range propagation from bulk payload allocation;
+            # the complete real-size canonical header above is validated without mocks.
+            with patch.object(serving, "_external_ple_manifest"), \
+                    patch.object(serving.NativePLEIdentity, "from_profile", side_effect=profile_identity), \
+                    patch.object(serving, "_adapter", return_value=({}, validated)) as parsed:
+                manifest = serving.load_manifest(candidate)
+            parsed.assert_called_once_with(adapter, config[serving._FIELD]["adapter_sha256"], identity, text)
+            self.assertEqual((manifest.first_layer, manifest.last_layer), (16, 47))
+            self.assertEqual(manifest.targets, targets)
+            self.assertEqual(manifest.report()["routed_layer_count"], 32)
+            self.assertEqual(manifest.profile, candidate)
 
 
 class SharedHookTests(unittest.TestCase):
@@ -214,7 +345,7 @@ class SharedHookTests(unittest.TestCase):
 
 
 class InstallationTests(unittest.TestCase):
-    def model_and_manifest(self):
+    def model_and_manifest(self, last_layer=31):
         def projection(merged):
             cls = type("MergedColumnParallelLinear" if merged else "RowParallelLinear", (torch.nn.Module,),
                        {"__module__": "sglang.srt.layers.linear"})
@@ -227,6 +358,13 @@ class InstallationTests(unittest.TestCase):
             return obj
         config = dict(hidden_size=2560, shared_expert_intermediate_size=640, num_hidden_layers=48,
                       hc_count=4, num_experts=512, moe_intermediate_size=640)
+        schema = serving._SCHEMA_ROUTED if last_layer == 31 else serving._SCHEMA_ATTENTION
+        adapter_config = dict(first_layer=16, last_layer=last_layer, attention_rank=16)
+        if schema == serving._SCHEMA_ATTENTION:
+            config.update(layer_types=["linear_attention" if i % 4 else "full_attention" for i in range(48)],
+                          num_attention_heads=2, num_key_value_heads=1, head_dim=2,
+                          attn_output_gate=True, linear_num_key_heads=1, linear_num_value_heads=2,
+                          linear_key_head_dim=2, linear_value_head_dim=2)
         layers = []
         tensors = {}
         for i in range(48):
@@ -234,7 +372,7 @@ class InstallationTests(unittest.TestCase):
             experts = torch.nn.Module()
             experts.quant_method = SimpleNamespace(apply=lambda: None)
             layers.append(SimpleNamespace(mlp=SimpleNamespace(shared_expert=shared, experts=experts, tp_size=1)))
-            if 16 <= i <= 31:
+            if 16 <= i <= last_layer:
                 for name in serving._PROJECTIONS:
                     inputs, outputs = (640, 2560) if name == "down_proj" else (2560, 640)
                     for kind, shape in (("A", (32, inputs)), ("B", (outputs, 32))):
@@ -242,13 +380,19 @@ class InstallationTests(unittest.TestCase):
                     for expert in range(512):
                         tensors[f"model.layers.{i}.mlp.experts.{expert}.{name}.lora_A"] = torch.zeros(1).expand(4, inputs)
                         tensors[f"model.layers.{i}.mlp.experts.{expert}.{name}.lora_B"] = torch.zeros(1).expand(outputs, 4)
+        if schema == serving._SCHEMA_ATTENTION:
+            for target, (outputs, inputs) in serving.attention_projection_shapes(adapter_config, config).items():
+                tensors[target + ".lora_A"] = torch.zeros(1).expand(16, inputs)
+                tensors[target + ".lora_B"] = torch.zeros(1).expand(outputs, 16)
         cls = type("Qwen4ExpForConditionalGeneration", (torch.nn.Module,), {"__module__": "sglang.srt.models.qwen4_exp"})
         model = cls()
         model.model = SimpleNamespace(layers=layers, start_layer=0, end_layer=48)
         model.config = SimpleNamespace(**config)
         manifest = serving.NativeMidLoraManifest("fixture", Path("adapter"), "c" * 64, Path("profile"),
-            "d" * 64, Path("base"), "e" * 64, "f" * 64, "identity", serving._adapter_targets(serving._SCHEMA_ROUTED),
-            32, 16., serving._SCHEMA_ROUTED, 4, 8., json.dumps({"text_config": config}), tensors)
+            "d" * 64, Path("base"), "e" * 64, "f" * 64, "identity",
+            serving._adapter_targets(schema, adapter_config, config),
+            32, 16., schema, 4, 8., json.dumps({"text_config": config}), tensors,
+            attention_rank=16 if schema == serving._SCHEMA_ATTENTION else 0, last_layer=last_layer)
         return model, manifest
 
     def test_routed_install_rolls_back_on_late_shared_hook_failure(self):
@@ -315,6 +459,123 @@ class InstallationTests(unittest.TestCase):
         with patch.object(serving, "load_manifest", return_value=manifest):
             with self.assertRaisesRegex(ValueError, "not_draft"):
                 serving.install(model, ".", 1, 1)
+
+    def test_expanded_install_packs_late_shared_and_routes_every_expert(self):
+        model, manifest = self.model_and_manifest(last_layer=47)
+        late_prefix = "model.layers.47.mlp.shared_expert."
+        for name in serving._PROJECTIONS:
+            b = manifest._tensors[late_prefix + name + ".lora_B"]
+            b.copy_(torch.arange(b.numel(), dtype=torch.float32).reshape_as(b))
+        calls, attention = [], []
+        def routed(layer, tensors, **kwargs):
+            layer_id = kwargs["layer_id"]
+            calls.append(layer_id)
+            self.assertEqual(set(tensors), set(range(512)))
+            for expert in (0, 511):
+                for projection in serving._PROJECTIONS:
+                    key = projection.removesuffix("_proj") + "_b"
+                    self.assertIs(tensors[expert][key], manifest._tensors[
+                        f"model.layers.{layer_id}.mlp.experts.{expert}.{projection}.lora_B"])
+            return lambda: None
+        def install_attention(layers, text, supplied):
+            attention.append(supplied)
+            self.assertIs(layers, model.model.layers)
+            self.assertIn("model.layers.47.linear_attn.out_proj.lora_B", supplied._tensors)
+            return lambda: None
+        with patch.dict("os.environ", {"QWEN_EXO_NATIVE_LORA_MULTIPLIER": "1"}), \
+                patch.object(serving, "load_manifest", return_value=manifest), patch.dict(sys.modules, {
+                    "qwen_exo_booster.native_routed_lora_serving": SimpleNamespace(install_routed_lora=routed),
+                    "qwen_exo_booster.native_attention_lora_serving": SimpleNamespace(install_attention_lora=install_attention)}):
+            report = serving.install(model, ".", 1, 1)
+        self.assertEqual(calls, list(range(16, 48)))
+        self.assertEqual(attention, [manifest])
+        self.assertEqual((report["first_layer"], report["last_layer"], report["routed_layer_count"]), (16, 47, 32))
+        self.assertEqual(report["tensor_count"], 98800)
+        self.assertEqual(report["shared_tensor_count"], 192)
+        self.assertEqual(report["routed_tensor_count"], 98304)
+        self.assertEqual(report["attention_tensor_count"], 304)
+        shared = model.model.layers[47].mlp.shared_expert
+        for projection, suffix, target in ((shared.down_proj, "", "down_proj"),
+                (shared.gate_up_proj, "_gate", "gate_proj"), (shared.gate_up_proj, "_up", "up_proj")):
+            self.assertEqual(len(projection._forward_hooks), 1)
+            original = manifest._tensors[late_prefix + target + ".lora_B"]
+            actual = getattr(projection, serving._BUFFER_B + suffix)
+            self.assertTrue(torch.equal(actual, original))
+            self.assertNotEqual(actual.data_ptr(), original.data_ptr())
+            blocks = getattr(projection, serving._BUFFER_B_BLOCKS + suffix)
+            self.assertTrue(blocks.is_contiguous())
+            for block in range(4):
+                self.assertTrue(torch.equal(blocks[block], original[:, block * 8:(block + 1) * 8]))
+        self.assertFalse(model.model.layers[15].mlp.shared_expert.down_proj._forward_hooks)
+
+    def test_expanded_late_geometry_failure_attaches_nothing(self):
+        model, manifest = self.model_and_manifest(last_layer=47)
+        model.model.layers[47].mlp.shared_expert.down_proj.tp_size = 2
+        with patch.object(serving, "load_manifest", return_value=manifest):
+            with self.assertRaisesRegex(ValueError, "projection_geometry_invalid"):
+                serving.install(model, ".", 1, 1)
+        for layer in model.model.layers:
+            self.assertFalse(layer.mlp.shared_expert.down_proj._forward_hooks)
+            self.assertFalse(layer.mlp.shared_expert.gate_up_proj._forward_hooks)
+        self.assertFalse(hasattr(model, serving._MARKER))
+
+
+class InferenceMultiplierTests(unittest.TestCase):
+    def fixture(self):
+        targets = {
+            "model.layers.16.mlp.shared_expert.down_proj": 32,
+            "model.layers.16.mlp.experts.0.gate_proj": 4,
+            "model.layers.19.self_attn.q_proj": 16,
+            "model.layers.16.linear_attn.in_proj_qkv": 16,
+        }
+        tensors = {}
+        for target, rank in targets.items():
+            tensors[target + ".lora_A"] = torch.arange(rank * 8, dtype=torch.float32).reshape(rank, 8) / 64
+            tensors[target + ".lora_B"] = torch.arange(5 * rank, dtype=torch.float32).reshape(5, rank) / 32
+        return serving.NativeMidLoraManifest(
+            "fixture", Path("adapter"), "c" * 64, Path("profile"), "d" * 64,
+            Path("base"), "e" * 64, "f" * 64, "identity", tuple(targets),
+            32, 16., serving._SCHEMA_ATTENTION, 4, 8., "{}",
+            serving.MappingProxyType(tensors), 16, 16.)
+
+    def test_uniform_strength_changes_all_families_without_mutating_source(self):
+        original = self.fixture()
+        before = {name: tensor.clone() for name, tensor in original._tensors.items()}
+        with patch.dict("os.environ", {"QWEN_EXO_NATIVE_LORA_MULTIPLIER": "1.25"}):
+            effective = serving._inference_manifest(original)
+        inputs = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 32
+        for target in original.targets:
+            a, b = original._tensors[target + ".lora_A"], original._tensors[target + ".lora_B"]
+            aa, bb = effective._tensors[target + ".lora_A"], effective._tensors[target + ".lora_B"]
+            self.assertIs(aa, a)
+            self.assertNotEqual(bb.data_ptr(), b.data_ptr())
+            torch.testing.assert_close(F.linear(F.linear(inputs, aa), bb),
+                                       F.linear(F.linear(inputs, a), b) * 1.25)
+        for name, tensor in original._tensors.items():
+            self.assertTrue(torch.equal(tensor, before[name]))
+        self.assertEqual(effective.adapter_sha256, original.adapter_sha256)
+        self.assertEqual(effective.report()["inference_multiplier"], 1.25)
+        with patch.dict("os.environ", {"QWEN_EXO_NATIVE_LORA_MULTIPLIER": "1.25"}):
+            with self.assertRaisesRegex(ValueError, "already_applied"):
+                serving._inference_manifest(effective)
+
+    def test_identity_multiplier_preserves_original_buffers(self):
+        original = self.fixture()
+        with patch.dict("os.environ", {"QWEN_EXO_NATIVE_LORA_MULTIPLIER": "1"}):
+            self.assertIs(serving._inference_manifest(original), original)
+
+    def test_invalid_strength_and_overflow_fail_without_source_mutation(self):
+        original = self.fixture()
+        for value in ("", "bad", "nan", "inf", "-inf", "0", "-1", "2.01"):
+            with self.subTest(value=value), patch.dict("os.environ", {"QWEN_EXO_NATIVE_LORA_MULTIPLIER": value}):
+                with self.assertRaisesRegex(ValueError, "multiplier_invalid"):
+                    serving._inference_manifest(original)
+        tensor = original._tensors[original.targets[0] + ".lora_B"]
+        tensor.fill_(torch.finfo(torch.float32).max)
+        with patch.dict("os.environ", {"QWEN_EXO_NATIVE_LORA_MULTIPLIER": "2"}):
+            with self.assertRaisesRegex(ValueError, "scaled_tensor_nonfinite"):
+                serving._inference_manifest(original)
+        self.assertTrue(torch.isfinite(tensor).all())
 
 
 if __name__ == "__main__":

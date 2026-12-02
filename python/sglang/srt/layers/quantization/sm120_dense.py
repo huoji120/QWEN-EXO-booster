@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch.nn import Parameter
 
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
+from qwen_exo_booster.sm121_dense_profile import sm121_dense_runtime_enabled
 
 GROUP_SIZE = 128
 _UNPACK_ROWS = 4096
@@ -51,7 +52,7 @@ def sm120_dense_method(prefix: str):
     """Select only a layer already established to be originally unquantized."""
     if not is_sm120_dense_prefix(prefix):
         return None
-    if sm120_fast_enabled():
+    if sm120_fast_enabled() or sm121_dense_runtime_enabled():
         return Sm120Int8LinearMethod()
     return None
 
@@ -130,9 +131,10 @@ def apply_sm120_int8_linear(layer, x, bias=None):
         return x.new_empty((*shape, n))
     if x.is_cuda:
         from sglang.jit_kernel.sm120_int8 import sm120_int8_gemm, sm120_int8_unpack
+        capability = torch.cuda.get_device_capability(x.device)
 
         if (
-            1 <= m <= 8
+            1 <= m <= (32 if capability == (12, 1) else 8)
             and bias is None
             and k in (640, 2560, 6144)
             and x2.is_contiguous()
@@ -140,10 +142,18 @@ def apply_sm120_int8_linear(layer, x, bias=None):
             and layer.weight.is_contiguous()
             and layer.weight.data_ptr() % 16 == 0
             and layer.sm120_weight_scale.is_contiguous()
-            and torch.cuda.get_device_capability(x.device) == (12, 0)
+            and capability in ((12, 0), (12, 1))
         ):
             out = sm120_int8_gemm(x2, layer.weight, layer.sm120_weight_scale)
             return out.view(*shape, n)
+        # SM121 fused prefill avoids an unpacked BF16 matrix. Small output
+        # widths and large heads retain cuBLAS: fusion was not faster there.
+        if (bias is None and capability == (12, 1) and 128 <= m <= 1024
+                and 1280 <= n <= 32768 and (m <= 512 or n >= 2560)):
+            from sglang.jit_kernel.sm121_int8_prefill import eligible, sm121_int8_prefill
+
+            if eligible(x2, layer.weight, layer.sm120_weight_scale):
+                return sm121_int8_prefill(x2, layer.weight, layer.sm120_weight_scale).view(*shape, n)
     else:
         sm120_int8_unpack = dequantize_sm120_int8
     # Chunk by output rows: large prefills use cuBLAS, but no full-size BF16

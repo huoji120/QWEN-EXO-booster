@@ -1,4 +1,4 @@
-"""Behavioral contracts for v6 native Attention/GDN adapters; CPU only."""
+"""Behavioral contracts for v6 adapters; CPU plus optional CUDA precision gates."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -24,9 +24,10 @@ def expanded_config(**changes):
                                  routed_rank=4, attention_rank=16), **changes)
 
 
-def test_attention_geometry_and_append_only_order():
+@pytest.mark.parametrize("attention_kind", ["full_attention", "qwen_sparse_attention", "indexed_attention"])
+def test_attention_geometry_and_append_only_order(attention_kind):
     config = expanded_config(first_layer=0, last_layer=1)
-    text = dict(layer_types=["linear_attention", "qwen_sparse_attention"], hidden_size=16,
+    text = dict(layer_types=["linear_attention", attention_kind], hidden_size=16,
                 head_dim=8, num_attention_heads=2, num_key_value_heads=1,
                 linear_num_key_heads=1, linear_key_head_dim=8,
                 linear_num_value_heads=2, linear_value_head_dim=8)
@@ -144,3 +145,80 @@ def test_long_context_loader_accepts_matching_v5_and_v6_metadata(tmp_path, atten
               metadata={"native_mid_lora": json.dumps(metadata)})
     with pytest.raises(ValueError, match="schema"):
         _long_context_adapter_config(path)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("rows", [0, 1, 127, 128, 129, 256, 257])
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_frozen_fp32_workspace_preserves_chunk_arithmetic(device, rows, has_bias, contiguous):
+    from qwen_exo_booster.native_mid_lora_precision import frozen_linear_fp32
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA workspace acceptance requires a GPU")
+    generator = torch.Generator(device=device).manual_seed(141)
+    if contiguous:
+        inputs = torch.randn(rows, 11, dtype=torch.bfloat16, device=device, generator=generator)
+        derivative = torch.randn(rows, 7, dtype=torch.bfloat16, device=device, generator=generator)
+    else:
+        inputs = torch.randn(11, rows, dtype=torch.bfloat16, device=device, generator=generator).t()
+        derivative = torch.randn(7, rows, dtype=torch.bfloat16, device=device, generator=generator).t()
+    inputs.requires_grad_()
+    weight = torch.randn(7, 11, dtype=torch.bfloat16, device=device, generator=generator)
+    bias = torch.randn(7, dtype=torch.bfloat16, device=device, generator=generator) if has_bias else None
+    expected = torch.empty(rows, 7, dtype=torch.bfloat16, device=device)
+    expected_gradient = torch.empty_like(inputs)
+    with torch.no_grad(), torch.autocast(device, enabled=False):
+        w = weight.float()
+        b = None if bias is None else bias.float()
+        for start in range(0, rows, 128):
+            stop = min(start + 128, rows)
+            expected[start:stop] = F.linear(inputs[start:stop].float(), w, b).to(inputs.dtype)
+            expected_gradient[start:stop] = derivative[start:stop].float().matmul(w).to(inputs.dtype)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        actual = frozen_linear_fp32(inputs, weight, bias)
+        actual_gradient, = torch.autograd.grad(actual, inputs, derivative)
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual_gradient, expected_gradient)
+
+
+
+
+def test_frozen_fp32_higher_order_backward_keeps_autograd_safe_fallback():
+    from qwen_exo_booster.native_mid_lora_precision import frozen_linear_fp32
+
+    generator = torch.Generator().manual_seed(143)
+    inputs = torch.randn(257, 11, dtype=torch.bfloat16, generator=generator, requires_grad=True)
+    weight = torch.randn(7, 11, dtype=torch.bfloat16, generator=generator)
+    derivative = torch.randn(257, 7, dtype=torch.bfloat16, generator=generator, requires_grad=True)
+    reference_derivative = derivative.detach().clone().requires_grad_()
+    actual = frozen_linear_fp32(inputs, weight)
+    actual_gradient, = torch.autograd.grad(actual, inputs, derivative, create_graph=True)
+    expected_gradient = torch.empty_like(inputs)
+    for start in range(0, 257, 128):
+        stop = min(start + 128, 257)
+        expected_gradient[start:stop] = reference_derivative[start:stop].float().matmul(weight.float()).to(inputs.dtype)
+    actual_second, = torch.autograd.grad(actual_gradient.float().sum(), derivative)
+    expected_second, = torch.autograd.grad(expected_gradient.float().sum(), reference_derivative)
+    assert torch.equal(actual_gradient, expected_gradient)
+    assert torch.equal(actual_second, expected_second)
+
+
+def test_frozen_fp32_direct_trainable_forward_does_not_reuse_saved_inputs():
+    from qwen_exo_booster.native_mid_lora_precision import _forward
+
+    generator = torch.Generator().manual_seed(144)
+    inputs = torch.randn(257, 11, dtype=torch.bfloat16, generator=generator, requires_grad=True)
+    weight = torch.randn(7, 11, dtype=torch.bfloat16, generator=generator, requires_grad=True)
+    bias = torch.randn(7, dtype=torch.bfloat16, generator=generator, requires_grad=True)
+    actual = _forward(inputs, weight, bias)
+    expected = torch.empty(257, 7, dtype=inputs.dtype)
+    w, b = weight.float(), bias.float()
+    for start in range(0, 257, 128):
+        stop = min(start + 128, 257)
+        expected[start:stop] = F.linear(inputs[start:stop].float(), w, b).to(inputs.dtype)
+    actual_gradients = torch.autograd.grad(actual.float().sum(), (inputs, weight, bias))
+    expected_gradients = torch.autograd.grad(expected.float().sum(), (inputs, weight, bias))
+    assert torch.equal(actual, expected)
+    assert all(torch.equal(actual_grad, expected_grad)
+               for actual_grad, expected_grad in zip(actual_gradients, expected_gradients))

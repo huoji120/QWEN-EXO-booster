@@ -18,6 +18,8 @@ from functools import lru_cache
 import torch
 import torch.nn.functional as F
 
+from .sm121_candidates import native_routed_input_reuse_enabled
+
 
 @lru_cache(maxsize=1)
 def _grouped_kernels():
@@ -227,6 +229,7 @@ def eligible(adapter, hidden, ids, weights):
 def forward(adapter, hidden, ids, weights):
     """Run full grouped gate/up/SiLU/down/ordered-reduce with all LoRA terms."""
     validate(adapter, hidden, ids, weights)
+    reuse_inputs = native_routed_input_reuse_enabled()
     from .native_routed_lora_serving import _kernels
 
     _, _, reduce_routes, validate_routes = _kernels()
@@ -240,37 +243,66 @@ def forward(adapter, hidden, ids, weights):
     counts = torch.zeros(adapter.experts, dtype=torch.int32, device=hidden.device)
     offsets = torch.empty_like(counts)
     routes = torch.full((tiles * 4,), -1, dtype=torch.int32, device=hidden.device)
-    validate_routes[((count + 255) // 256,)](
-        ids, weights, count, adapter.experts, num_warps=4, debug=True)
-    count_routes[((count + 255) // 256,)](
-        ids, counts, count, adapter.experts, num_warps=4)
+    if reuse_inputs:
+        from .native_routed_input_reuse import _reuse_kernels
+        _reuse_kernels()[3][((count + 255) // 256,)](
+            ids, weights, counts, count, adapter.experts, num_warps=4, debug=True)
+    else:
+        validate_routes[((count + 255) // 256,)](
+            ids, weights, count, adapter.experts, num_warps=4, debug=True)
+        count_routes[((count + 255) // 256,)](
+            ids, counts, count, adapter.experts, num_warps=4)
     plan_offsets[(1,)](counts, offsets, adapter.experts,
                        1 << (adapter.experts - 1).bit_length(), num_warps=4)
     scatter_routes[((count + 255) // 256,)](
         ids, counts, offsets, routes, count, adapter.experts, num_warps=4)
-    z = torch.empty((count, adapter.rank), dtype=torch.float32, device=hidden.device)
-    gate = torch.empty((count, adapter.intermediate), dtype=hidden.dtype, device=hidden.device)
-    up = torch.empty_like(gate)
+    if reuse_inputs:
+        from .native_routed_input_reuse import _reuse_kernels
+        z_pair = torch.empty((2, count, adapter.rank), dtype=torch.float32, device=hidden.device)
+        pair = torch.empty((2, count, adapter.intermediate), dtype=hidden.dtype, device=hidden.device)
+        gate, up = pair[0], pair[1]
+        z = z_pair[0]  # Down reuses this only after both gate/up epilogues.
+        _reuse_kernels()[0][(count,)](
+            hidden, ids, weights, adapter.adapters["gate_a"], adapter.adapters["up_a"],
+            z_pair, pair, adapter.hidden, adapter.rank, adapter.top_k, adapter.experts,
+            count, adapter.intermediate, True,
+            1 << (adapter.intermediate - 1).bit_length(),
+            num_warps=4, enable_fp_fusion=False, debug=True)
+    else:
+        z = torch.empty((count, adapter.rank), dtype=torch.float32, device=hidden.device)
+        gate = torch.empty((count, adapter.intermediate), dtype=hidden.dtype, device=hidden.device)
+        up = torch.empty_like(gate)
     down = torch.empty((count, adapter.hidden), dtype=hidden.dtype, device=hidden.device)
     out = torch.empty_like(hidden)
     for part, target, half, gs_offset in (
             ("gate", gate, adapter.gate_half, adapter.gate_scale),
             ("up", up, 1 - adapter.gate_half,
              1 - adapter.gate_scale if adapter.gs_width == 2 else 0)):
-        project_a[(count,)](
-            hidden, ids, adapter.adapters[part + "_a"], z, target,
-            adapter.hidden, adapter.rank, adapter.top_k, adapter.experts, True,
-            adapter.intermediate, 1 << (adapter.intermediate - 1).bit_length(),
-            num_warps=4, enable_fp_fusion=False, debug=True)
+        if reuse_inputs:
+            projection_z = z_pair[0 if part == "gate" else 1]
+        else:
+            projection_z = z
+            project_a[(count,)](
+                hidden, ids, adapter.adapters[part + "_a"], z, target,
+                adapter.hidden, adapter.rank, adapter.top_k, adapter.experts, True,
+                adapter.intermediate, 1 << (adapter.intermediate - 1).bit_length(),
+                num_warps=4, enable_fp_fusion=False, debug=True)
         project_grouped[((adapter.intermediate + 7) // 8, tiles)](
             adapter.w13, adapter.bs13, adapter.gs13, hidden, ids, routes,
-            adapter.adapters[part + "_b"], z, target,
+            adapter.adapters[part + "_b"], projection_z, target,
             adapter.intermediate, adapter.hidden, adapter.rank, adapter.top_k, True,
             2 * adapter.intermediate, half * adapter.intermediate,
             adapter.gs_width, gs_offset, adapter.scale,
             num_warps=4, enable_fp_fusion=False, debug=True)
     # Two separate BF16 boundaries match torch's original silu and multiply.
-    activated = F.silu(gate) * up
+    if reuse_inputs:
+        from .native_routed_decode_fast import _activation_kernel
+        activated = torch.empty_like(gate)
+        _activation_kernel()[((count * adapter.intermediate + 255) // 256,)](
+            pair, activated, count * adapter.intermediate, 256,
+            num_warps=4, enable_fp_fusion=False, debug=True)
+    else:
+        activated = F.silu(gate) * up
     project_a[(count,)](
         activated, ids, adapter.adapters["down_a"], z, down,
         adapter.intermediate, adapter.rank, adapter.top_k, adapter.experts, False,
@@ -282,8 +314,12 @@ def forward(adapter, hidden, ids, weights):
         adapter.hidden, adapter.intermediate, adapter.rank, adapter.top_k, False,
         adapter.hidden, 0, 1, 0, adapter.scale,
         num_warps=4, enable_fp_fusion=False, debug=True)
-    reduce_routes[((adapter.hidden + 255) // 256, hidden.shape[0])](
-        down, ids, weights, out, adapter.hidden, adapter.top_k,
-        1 << (adapter.top_k - 1).bit_length(), 256,
-        num_warps=4, enable_fp_fusion=False)
+    if reuse_inputs:
+        from .native_routed_input_reuse import reduce_routes_reusing_order
+        reduce_routes_reusing_order(adapter, down, ids, weights, out)
+    else:
+        reduce_routes[((adapter.hidden + 255) // 256, hidden.shape[0])](
+            down, ids, weights, out, adapter.hidden, adapter.top_k,
+            1 << (adapter.top_k - 1).bit_length(), 256,
+            num_warps=4, enable_fp_fusion=False)
     return out

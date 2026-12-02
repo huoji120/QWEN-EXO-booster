@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Lightweight SM120 G128 INT8 dense JIT entrypoints (no import-time GPU work)."""
+"""SM12x G128 INT8 dense JIT entrypoints (no import-time GPU work)."""
 from __future__ import annotations
 
 import torch
@@ -39,14 +39,19 @@ def _check_weight(q, scales):
 
 
 def sm120_int8_gemm(x, q, scales):
+    """Run one launch: SM120 admits 1..8 rows, SM121 admits 1..32 rows."""
     _check_weight(q, scales)
     if (
         x.device != q.device or x.dtype != torch.bfloat16 or x.ndim != 2
-        or x.shape[1] != q.shape[1] or not 1 <= x.shape[0] <= 8
+        or x.shape[1] != q.shape[1] or not 1 <= x.shape[0] <= 32
         or q.shape[1] not in (640, 2560, 6144) or not x.is_contiguous()
-        or torch.cuda.get_device_capability(x.device) != (12, 0)
     ):
-        raise ValueError("SM120 INT8 MMA requires SM120, BF16 M=1..8, K=640/2560/6144")
+        raise ValueError("INT8 MMA requires contiguous BF16 M=1..32, K=640/2560/6144")
+    capability = torch.cuda.get_device_capability(x.device)
+    if capability not in ((12, 0), (12, 1)) or (
+        capability == (12, 0) and x.shape[0] > 8
+    ):
+        raise ValueError("INT8 MMA requires SM120 M=1..8 or SM121 M=1..32")
     out = torch.empty((x.shape[0], q.shape[0]), device=x.device, dtype=x.dtype)
     _module(q.shape[1]).gemm(out, x, q, scales)
     return out

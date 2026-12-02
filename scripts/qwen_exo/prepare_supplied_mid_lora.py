@@ -11,6 +11,7 @@ def sha(path):
 def dump(f,x):f.write(json.dumps(x,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n')
 def main(args):
  source=Path(args.source);out=Path(args.output);out.mkdir(mode=0o700,exist_ok=False);original_sha=sha(source);tokenizer,binding=load_profile_tokenizer(args.profile);cap=json.loads((Path(args.profile)/'config.json').read_text())['text_config']['max_position_embeddings'];counts=collections.Counter();failures=[];seen=set();source_keys=[]
+ if not 2 <= args.context_tokens <= min(262144,cap):raise ValueError('context_tokens_outside_model_capacity')
  with (out/'prepared.jsonl').open('x') as prepared,(out/'source-think-index.jsonl').open('x') as thoughts:
   for line_no,line in enumerate(source.open(encoding='utf-8-sig'),1):
    row=json.loads(line);counts['rollouts']+=1;messages=copy.deepcopy(row['messages']);source_keys.append(_hash(row['task_id']))
@@ -27,9 +28,9 @@ def main(args):
     provenance={'source_sha256':original_sha,'source_line':line_no,'task_group':_hash(row['task_id']),'split':'train','split_seed':'provided_same_task_train_only','profile_binding':binding,'source_reasoning_sha256':hashlib.sha256(reason.encode()).hexdigest(),'source_reasoning_present':bool(reason)}
     provenance['supplied_supervision'] = 'think_and_answer' if args.supervise_reasoning else 'answer_only'
     try:
-     try:example=prepare_example(tokenizer,messages,target,max_think_tokens=budget,min_think_tokens=budget,provenance=provenance)
+     try:example=prepare_example(tokenizer,messages,target,total_tokens=args.context_tokens,max_think_tokens=budget,min_think_tokens=budget,provenance=provenance,preserve_history_reasoning=args.context_tokens>32768)
      except ValueError as e:
-      if str(e) not in ('complete_prefix_insufficient_think_budget','ordinary_complete_prefix_overflow'):raise
+      if args.context_tokens!=32768 or str(e) not in ('complete_prefix_insufficient_think_budget','ordinary_complete_prefix_overflow'):raise
       example=prepare_recovered_example(tokenizer,messages,target,generation_context_tokens=cap,max_think_tokens=budget,min_think_tokens=budget,provenance=provenance)
      sample=example.provenance['sample_hash']
      if sample in seen:counts['duplicate_targets']+=1;continue
@@ -48,11 +49,11 @@ def main(args):
    start=len(example.question_input_ids);end=start+len(t['token_ids']);assert all(v==-100 for v in assembled['labels'][:start])
    if args.supervise_reasoning and t['reasoning_present']:assert assembled['labels'][start:end]==t['token_ids']
    else:assert all(v==-100 for v in assembled['labels'][start:end])
-   assert len(assembled['input_ids'])<=32768;lengths.append(len(assembled['input_ids']));dump(cached,rec);dump(ready,assembled)
+   assert len(assembled['input_ids'])<=args.context_tokens;lengths.append(len(assembled['input_ids']));dump(cached,rec);dump(ready,assembled)
   assert next(thoughts,None) is None
  examples=load_prepared_examples(out/'prepared.jsonl');validate_prepared_profile(examples,args.profile);load_precomputed_thinks(out/'think-cache.jsonl',examples,prepared_data_sha256=source_hash)
  assert sha(source)==original_sha
  report={'source_sha256':original_sha,'counts':dict(counts),'unique_tasks':len(set(source_keys)),'heldout':0,'heldout_reason':'same_task_rollouts_not_independent_holdout','reasoning_policy':'provided_source_reasoning_'+('think_and_answer' if args.supervise_reasoning else 'answer_only'),'no_generation':True,'max_tokens':max(lengths),'min_tokens':min(lengths),'exclusions':failures,'artifacts':{n:sha(out/n) for n in ['prepared.jsonl','think-cache.jsonl','train-ready.jsonl']},'training_started':False}
  (out/'receipt.json').write_text(json.dumps(report,indent=2));print(json.dumps({k:v for k,v in report.items() if k!='exclusions'}),flush=True)
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('--source',required=True);p.add_argument('--output',required=True);p.add_argument('--profile',required=True);p.add_argument('--supervise-reasoning',action='store_true');main(p.parse_args())
+ p=argparse.ArgumentParser();p.add_argument('--source',required=True);p.add_argument('--output',required=True);p.add_argument('--profile',required=True);p.add_argument('--supervise-reasoning',action='store_true');p.add_argument('--context-tokens',type=int,default=32768,help='Complete causal training sequence cap, up to262144; above32K never falls back to a shorter training window');main(p.parse_args())

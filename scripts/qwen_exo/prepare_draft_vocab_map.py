@@ -4,6 +4,8 @@
 --token-ids-json is a plain JSON list of integer target-vocabulary IDs. Input
 order and duplicates are normalized; all tokenizer special IDs and model
 BOS/EOS IDs are retained. No downloads, tensor loading, or model edits occur.
+--rebind-map reuses a prior shortlist only when tokenizer bytes and dimensions
+match; it preserves its provenance while binding to the new profile config.
 The optional source URL/revision are provenance labels, never fetched.
 """
 
@@ -73,7 +75,11 @@ def prepare(args: argparse.Namespace) -> dict:
     if tokenizer_root is None:
         tokenizer_root = args.model_path if args.model_path.is_dir() else args.model_path.parent
     tokenizer_path = _local_file(tokenizer_root, "tokenizer.json")
-    sources = (config_path, tokenizer_path, args.token_ids_json)
+    source_map = getattr(args, "rebind_map", None)
+    source_path = source_map or args.token_ids_json
+    if source_path is None or (source_map is not None and args.token_ids_json is not None):
+        raise ValueError("Choose exactly one token ID source or prior map")
+    sources = (config_path, tokenizer_path, source_path)
     for source in sources:
         if args.output.resolve() == source.resolve() or (
             args.output.exists() and source.exists() and args.output.samefile(source)
@@ -84,7 +90,7 @@ def prepare(args: argparse.Namespace) -> dict:
 
     config, config_sha = _read_json(config_path)
     tokenizer, tokenizer_sha = _read_json(tokenizer_path)
-    source_ids, source_sha = _read_json(args.token_ids_json, max_bytes=MAX_MAP_BYTES)
+    source_ids, source_sha = _read_json(source_path, max_bytes=MAX_MAP_BYTES)
     if not isinstance(config, dict) or not isinstance(tokenizer, dict):
         raise ValueError("Model config and tokenizer must be JSON objects")
     text_config = config.get("text_config", config)
@@ -97,6 +103,16 @@ def prepare(args: argparse.Namespace) -> dict:
             raise ValueError(f"Model {key} must be a positive integer")
         dimensions[key] = value
     vocab_size = dimensions["vocab_size"]
+    previous_provenance = None
+    if source_map is not None:
+        if (not isinstance(source_ids, dict) or source_ids.get("schema") != SCHEMA
+                or source_ids.get("tokenizer_sha256") != tokenizer_sha
+                or any(type(source_ids.get(key)) is not int or source_ids[key] != value
+                       for key, value in dimensions.items())
+                or not isinstance(source_ids.get("provenance"), dict)):
+            raise ValueError("Prior draft map tokenizer, dimensions or provenance mismatch")
+        previous_provenance = source_ids["provenance"]
+        source_ids = source_ids.get("token_ids")
     if not isinstance(source_ids, list):
         raise ValueError("--token-ids-json must contain a plain JSON list of integer IDs")
     selected = {_token_id(value, vocab_size) for value in source_ids}
@@ -104,6 +120,8 @@ def prepare(args: argparse.Namespace) -> dict:
     if not 0 < len(selected) < vocab_size:
         raise ValueError("Selected vocabulary must be nonempty and smaller than the full vocabulary")
     provenance = {"source_sha256": source_sha}
+    if previous_provenance is not None:
+        provenance["rebound_from"] = previous_provenance
     for key in ("source_url", "source_revision"):
         value = getattr(args, key)
         if value is not None:
@@ -145,7 +163,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", type=Path, required=True, help="Local model directory or config.json")
     parser.add_argument("--tokenizer-path", type=Path, help="Local tokenizer directory or tokenizer.json; defaults to model directory")
-    parser.add_argument("--token-ids-json", type=Path, required=True, help="Local plain JSON list of integer target-vocabulary IDs")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--token-ids-json", type=Path, help="Local plain JSON list of integer target-vocabulary IDs")
+    inputs.add_argument("--rebind-map", type=Path, help="Prior identity-bound map with the same tokenizer and dimensions")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source-url", help="Optional provenance URL (not downloaded)")
     parser.add_argument("--source-revision", help="Optional provenance revision")

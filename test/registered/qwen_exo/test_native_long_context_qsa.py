@@ -420,3 +420,145 @@ def test_non_sdpa_backend_and_custom_position_bias_fail_closed():
     with bounded_qsa(reference):
         with pytest.raises(ValueError, match="position bias"):
             attention(hidden, positions, (_MARKER, 1, 9), position_bias=torch.zeros(1))
+
+
+def test_external_kv_repeat_preserves_full_causal_gradient():
+    from qwen_exo_booster.native_long_context_qsa import _repeat_kv
+    generator = torch.Generator().manual_seed(731)
+    q = torch.randn(1, 4, 17, 8, dtype=torch.float64, generator=generator)
+    k = torch.randn(1, 2, 17, 8, dtype=torch.float64, generator=generator)
+    v = torch.randn(1, 2, 17, 8, dtype=torch.float64, generator=generator)
+    iq = torch.randn(1, 17, 2, 4, dtype=torch.float64, generator=generator)
+    bk = torch.randn(1, 4, 4, dtype=torch.float64, generator=generator)
+    direction = torch.randn(q.shape, dtype=torch.float64, generator=generator)
+    results = []
+    for external in (False, True):
+        inputs = [x.clone().requires_grad_(True) for x in (q, k, v)]
+        keys, values = inputs[1:]
+        if external:
+            keys, values = _repeat_kv(keys, 2), _repeat_kv(values, 2)
+        output = _ChunkedSDPAAttention.apply(inputs[0], keys, values, iq, bk, 4, 2, 5, 8 ** -.5, {})
+        grads = torch.autograd.grad((output * direction).sum(), inputs)
+        results.append((output, grads))
+    torch.testing.assert_close(results[0][0], results[1][0], rtol=1e-12, atol=1e-12)
+    for original, per_head in zip(results[0][1], results[1][1]):
+        torch.testing.assert_close(original, per_head, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("count", [0, 1, 3, 7, 12])
+def test_integer_topk_preserves_stable_score_membership(count):
+    from qwen_exo_booster.native_long_context_qsa import _stable_score_topk
+    scores = torch.tensor([[0., -0., 1., 1., float("inf"), float("nan"),
+                            float("nan"), -float("inf"), 1e-30, 1e30, 0., 1.]])
+    expected = scores.argsort(dim=-1, descending=True, stable=True)[..., :count]
+    actual = _stable_score_topk(scores, count)
+    assert torch.equal(actual.sort().values, expected.sort().values)
+
+
+@pytest.mark.parametrize("ties", [False, True])
+@pytest.mark.parametrize("ratio,topk,length", [(1, 0, 17), (4, 2, 29), (3, 7, 19), (4, 0, 3)])
+def test_optimized_selected_tokens_are_identical(ties, ratio, topk, length):
+    generator = torch.Generator().manual_seed(722)
+    iq = torch.randn(2, length, 3, 8, generator=generator)
+    bk = torch.randn(2, length // ratio, 8, generator=generator)
+    if ties:
+        iq.zero_()
+    for start in range(0, length, 5):
+        args = (iq, bk, start, min(start + 5, length), ratio, topk)
+        baseline = _selected_indices(*args, {})
+        candidate = _selected_indices(*args, {"selection_topk": True})
+        assert all(torch.equal(a, b) for a, b in zip(baseline, candidate))
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+@pytest.mark.parametrize("cache_bytes", [0, 1, 4096])
+def test_selection_cache_exact_forward_gradients_and_checkpoint_replay(checkpointed, cache_bytes):
+    from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+    from qwen_exo_booster.native_long_context_qsa import QSASelectionCache, qsa_selection_context
+    generator = torch.Generator().manual_seed(230)
+    length, chunk, ratio, topk = 29, 5, 4, 3
+    leaves = [torch.randn(1, h, length, 4, generator=generator, dtype=torch.float64,
+                          requires_grad=True) for h in (2, 1, 1)]
+    iq = torch.randn(1, length, 2, 4, generator=generator)
+    bk = torch.randn(1, length // ratio, 4, generator=generator)
+    upstream = torch.randn(leaves[0].shape, generator=generator, dtype=torch.float64)
+    baseline = _ChunkedSDPAAttention.apply(*leaves, iq, bk, ratio, topk, chunk, .5, {})
+    wanted = torch.autograd.grad((baseline * upstream).sum(), leaves)
+    report = {"selection_topk": True, "selection_cache_bytes": cache_bytes}
+    cache = QSASelectionCache(cache_bytes)
+    def run(*args):
+        return _ChunkedSDPAAttention.apply(*args, iq, bk, ratio, topk, chunk, .5, report)
+    if checkpointed:
+        def contexts():
+            return qsa_selection_context(cache), qsa_selection_context(cache, replay=True)
+        with set_checkpoint_early_stop(False):
+            result = checkpoint(run, *leaves, use_reentrant=False, context_fn=contexts)
+    else:
+        result = run(*leaves)
+    actual = torch.autograd.grad((result * upstream).sum(), leaves)
+    assert torch.equal(result, baseline)
+    assert all(torch.equal(a, b) for a, b in zip(actual, wanted))
+    calls = math.ceil(length / chunk)
+    if cache_bytes >= length * topk * 2:
+        assert report["selection_score_calls"] == calls
+        assert report["selection_cache_hits"] == calls * (2 if checkpointed else 1)
+        assert report["selection_cache_peak_bytes"] == length * topk * 2
+    else:
+        assert report["selection_score_calls"] == calls * (3 if checkpointed else 2)
+        assert report.get("selection_cache_peak_bytes", 0) == 0
+    json.dumps(report)
+
+
+def test_selection_cache_invocation_and_context_isolation():
+    from qwen_exo_booster.native_long_context_qsa import (
+        QSASelectionCache, qsa_selection_context, _SELECTION_CONTEXT,
+    )
+    cache = QSASelectionCache(4096)
+    iq, bk = torch.randn(1, 17, 2, 4), torch.randn(1, 4, 4)
+    with pytest.raises(ValueError, match="completed forward"):
+        cache.begin(iq, bk, 4, 2, 4, True)
+    cache.begin(iq, bk, 4, 2, 4, False)
+    with pytest.raises(ValueError, match="cross forward"):
+        cache.begin(iq, bk, 4, 2, 4, False)
+    with pytest.raises(RuntimeError, match="sentinel"):
+        with qsa_selection_context(cache):
+            assert _SELECTION_CONTEXT.get() == (cache, False)
+            with pytest.raises(ValueError, match="overlap"):
+                with qsa_selection_context(cache):
+                    pass
+            raise RuntimeError("sentinel")
+    assert _SELECTION_CONTEXT.get() is None
+    fresh = QSASelectionCache(4096)
+    assert fresh._chunks == {} and fresh.bytes == 0
+
+
+@pytest.mark.parametrize("blocks,expected_dtype", [(65536, torch.uint16), (65537, torch.int32)])
+def test_selection_cache_compression_boundary(blocks, expected_dtype):
+    from qwen_exo_booster.native_long_context_qsa import QSASelectionCache
+    cache = QSASelectionCache(1024)
+    iq = torch.empty(1, 3, 1, 1)
+    bk = torch.empty(1, blocks, 1)
+    cache.begin(iq, bk, 1, 2, 1, False)
+    assert cache.dtype == expected_dtype
+    # Boundary block IDs survive packing without sign extension/truncation.
+    ids = torch.tensor([0, blocks - 1], dtype=torch.long)
+    assert torch.equal(ids.to(cache.dtype).to(torch.long), ids)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_cuda_window)])
+def test_exact_topk_long_scores_and_nonfinite_ties(device):
+    from qwen_exo_booster.native_long_context_qsa import _stable_score_topk
+    generator = torch.Generator(device=device).manual_seed(887)
+    # Positive finite FP32 bit patterns include subnormals, adjacent values and
+    # widely separated magnitudes; numerical score perturbations would lose ties.
+    bits = torch.randint(0, 0x7f800000, (4, 32768), generator=generator,
+                         device=device, dtype=torch.int32)
+    scores = bits.view(torch.float32)
+    scores[0].zero_()
+    scores[1, ::3] = 1.
+    scores[2, :1024] = float("nan")
+    scores[2, 1024:2048] = float("inf")
+    scores[3, :32000] = -float("inf")
+    expected = scores.argsort(dim=-1, descending=True, stable=True)[..., :512]
+    actual = _stable_score_topk(scores, 512)
+    assert torch.equal(actual.sort().values, expected.sort().values)

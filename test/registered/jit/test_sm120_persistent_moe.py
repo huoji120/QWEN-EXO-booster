@@ -1,4 +1,5 @@
 import dataclasses
+from contextlib import nullcontext
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from sglang.jit_kernel.sm120_persistent_moe import (
     PersistentMoeScratch,
     _scratch,
     persistent_moe,
+    persistent_moe_enabled,
     supports_persistent_moe,
     use_persistent_moe_capture_scratch,
 )
@@ -24,9 +26,27 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=180, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
+class TestPersistentMoeDeviceGate(unittest.TestCase):
+    def test_profile_and_independent_sm121_opt_in(self):
+        for capability in ((12, 0), (12, 1), (12, 2), (9, 0)):
+            for profile in (False, True):
+                for opt_in in (False, True):
+                    with self.subTest(capability=capability, profile=profile, opt_in=opt_in):
+                        with patch("torch.cuda.get_device_capability", return_value=capability), patch(
+                            "sglang.jit_kernel.sm120_persistent_moe.sm121_persistent_moe_enabled",
+                            return_value=opt_in,
+                        ):
+                            self.assertEqual(
+                                persistent_moe_enabled("cuda", sm120_fast=profile),
+                                (capability == (12, 0) and profile)
+                                or (capability == (12, 1) and opt_in),
+                            )
+                            self.assertFalse(persistent_moe_enabled("cpu", sm120_fast=profile))
+
+
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
-    "persistent NVFP4 MoE is an SM120 component",
+    torch.cuda.is_available() and persistent_moe_enabled("cuda", sm120_fast=True),
+    "requires SM120 or SM121 with QWEN_EXO_SM121_PERSISTENT_MOE=1",
 )
 class TestSm120PersistentMoe(CustomTestCase):
     @classmethod
@@ -122,25 +142,41 @@ class TestSm120PersistentMoe(CustomTestCase):
         self.assertEqual(actual.count_nonzero().item(), 0)
 
     def test_concurrent_graph_scratch_isolation(self):
-        inputs = [make_inputs(4, "duplicates"), make_inputs(8, "padding")]
-        graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
-        streams = [torch.cuda.Stream(), torch.cuda.Stream()]
-        expected = [native_moe(*args, self.quant) for args in inputs]
-        # Compile and populate eager cache before capturing either graph.
-        for args in inputs:
-            persistent_moe(*args, self.quant)
-        torch.cuda.synchronize()
-        outputs = []
-        for graph, stream, args in zip(graphs, streams, inputs):
-            with torch.cuda.graph(graph, stream=stream):
-                outputs.append(persistent_moe(*args, self.quant))
-        for _ in range(5):
-            for graph, stream in zip(graphs, streams):
-                with torch.cuda.stream(stream):
-                    graph.replay()
-        torch.cuda.synchronize()
-        for actual, oracle in zip(outputs, expected):
-            torch.testing.assert_close(actual, oracle, atol=2e-3, rtol=3e-2)
+        for scoped in (False, True):
+            with self.subTest(scoped=scoped):
+                inputs = [make_inputs(4, "duplicates"), make_inputs(8, "padding")]
+                graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+                streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+                arenas = [PersistentMoeScratch.allocate(args[0].device) for args in inputs]
+                for field in dataclasses.fields(PersistentMoeScratch):
+                    self.assertNotEqual(
+                        getattr(arenas[0], field.name).data_ptr(),
+                        getattr(arenas[1], field.name).data_ptr(),
+                    )
+                # Compile and populate eager cache before capturing either graph.
+                for args in inputs:
+                    persistent_moe(*args, self.quant)
+                torch.cuda.synchronize()
+                outputs = []
+                for graph, stream, args, arena in zip(graphs, streams, inputs, arenas):
+                    scope = use_persistent_moe_capture_scratch(arena) if scoped else nullcontext()
+                    with scope, torch.cuda.graph(graph, stream=stream):
+                        outputs.append(persistent_moe(*args, self.quant))
+                for iteration in range(5):
+                    # Reuse graph storage with changing routing, including wholly
+                    # padded inputs, so stale counters/output cannot pass unnoticed.
+                    for args in inputs:
+                        pattern = "all_padding" if iteration % 2 else "duplicates"
+                        for dst, src in zip(args, make_inputs(args[0].shape[0], pattern)):
+                            dst.copy_(src)
+                    expected = [native_moe(*args, self.quant) for args in inputs]
+                    torch.cuda.synchronize()
+                    for graph, stream in zip(graphs, streams):
+                        with torch.cuda.stream(stream):
+                            graph.replay()
+                    torch.cuda.synchronize()
+                    for actual, oracle in zip(outputs, expected):
+                        torch.testing.assert_close(actual, oracle, atol=2e-3, rtol=3e-2)
 
     def test_capture_arena_scope_restoration_and_device(self):
         device = torch.device("cuda", torch.cuda.current_device())
@@ -181,8 +217,12 @@ class TestSm120PersistentMoe(CustomTestCase):
     def test_runner_profile_and_large_row_fallback(self):
         from sglang.srt.layers.moe.moe_runner.marlin import fused_experts_none_to_marlin
 
-        for enabled, rows in ((True, 4), (True, 9), (False, 4)):
-            with self.subTest(enabled=enabled, rows=rows):
+        capability = torch.cuda.get_device_capability()
+        for profile, opt_in, rows in (
+            (True, False, 4), (False, True, 4), (True, True, 4),
+            (True, True, 9), (False, False, 4),
+        ):
+            with self.subTest(profile=profile, opt_in=opt_in, rows=rows):
                 x, ids, weights = make_inputs(rows, "duplicates")
                 dispatch = SimpleNamespace(
                     hidden_states=x,
@@ -193,11 +233,21 @@ class TestSm120PersistentMoe(CustomTestCase):
                 )
                 with patch(
                     "sglang.srt.runtime_context.get_server_args",
-                    return_value=SimpleNamespace(qwen_exo_sm120_fast=enabled),
-                ):
+                    return_value=SimpleNamespace(qwen_exo_sm120_fast=profile),
+                ), patch(
+                    "sglang.jit_kernel.sm120_persistent_moe.sm121_persistent_moe_enabled",
+                    return_value=opt_in,
+                ), patch(
+                    "sglang.jit_kernel.sm120_persistent_moe.persistent_moe",
+                    wraps=persistent_moe,
+                ) as candidate:
                     actual = fused_experts_none_to_marlin(
                         dispatch, self.quant, self.config,
                     ).hidden_states
+                    self.assertEqual(candidate.call_count, int(rows <= 8 and (
+                        (capability == (12, 0) and profile)
+                        or (capability == (12, 1) and opt_in)
+                    )))
                 torch.testing.assert_close(
                     actual, native_moe(x, ids, weights, self.quant),
                     atol=2e-3, rtol=3e-2,
@@ -210,6 +260,7 @@ class TestSm120PersistentMoe(CustomTestCase):
             {"gemm1_alpha": 1.7}, {"gemm1_clamp_limit": 7},
             {"swiglu_limit": 7}, {"routed_scaling_factor": 0.5},
             {"apply_router_weight_on_input": True},
+            {"num_fused_shared_experts": 1},
         ):
             self.assertFalse(supports_persistent_moe(
                 x, ids, weights, self.quant,

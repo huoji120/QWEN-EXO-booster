@@ -16,6 +16,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from threading import RLock
 
 import torch
 from torch import nn
@@ -129,13 +130,29 @@ class IndexedCheckpoint:
     shared by all layers. Decoded matrices are never cached. Scale contracts are
     validated once per immutable projection, optionally ahead of training via
     ``validate_linear``. Closing or changing the CUDA device clears the LRU.
+
+    ``training_expert_stream`` is default-off and requires CUDA BF16 activations
+    plus the FP32 accumulation policy. It rounds NVFP4 through BF16 directly into
+    ephemeral FP32 GEMM storage. Active experts use two bounded packed chunks
+    (each at most ``training_expert_stream_bytes``), in addition to the existing
+    LRU. Materialized linears and original forward/dX GEMM shapes are unchanged.
+    A competing frozen-precision admission retains its original BF16 path.
     """
 
-    def __init__(self, root: str | Path, *, packed_cache_bytes: int = 256 * 1024**2):
+    def __init__(self, root: str | Path, *, packed_cache_bytes: int = 256 * 1024**2,
+                 training_expert_stream: bool = False,
+                 training_expert_stream_bytes: int = 32 * 1024**2):
         if sys.byteorder != "little":
             raise ValueError("Safetensors reference requires a little-endian host")
         if type(packed_cache_bytes) is not int or packed_cache_bytes < 0:
             raise ValueError("Packed device cache bytes must be a nonnegative integer")
+        if type(training_expert_stream) is not bool:
+            raise ValueError("Training expert stream must be boolean")
+        if type(training_expert_stream_bytes) is not int or training_expert_stream_bytes <= 0:
+            raise ValueError("Training expert stream chunk bytes must be a positive integer")
+        self.training_expert_stream = training_expert_stream
+        self.training_expert_stream_bytes = training_expert_stream_bytes
+        self._read_lock = RLock()
         self.packed_cache_bytes = packed_cache_bytes
         self._packed_cache = OrderedDict()
         self._packed_bytes = 0
@@ -235,6 +252,10 @@ class IndexedCheckpoint:
                 "shard": str(path.relative_to(self.root))}
 
     def read(self, name, rows: slice | None = None):
+        with self._read_lock:
+            return self._read(name, rows)
+
+    def _read(self, name, rows=None):
         path, entry, base, signature = self._entry(name)
         if _signature(path.stat()) != signature:
             raise ValueError(f"Checkpoint shard changed after validation: {path.name}")
@@ -331,6 +352,10 @@ class IndexedCheckpoint:
 
     def validate_linear(self, prefix):
         """Validate immutable scale contracts once, without decoding normal NVFP4."""
+        with self._read_lock:
+            return self._validate_linear(prefix)
+
+    def _validate_linear(self, prefix):
         self._entry(prefix + ".weight")
         if prefix in self._validated_linears:
             contract = self._validated_linears[prefix]
@@ -412,6 +437,11 @@ class IndexedCheckpoint:
     def _cuda_tensors(self, prefix, device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Frozen checkpoint decoding does not support CUDA graph capture")
+        if self.training_expert_stream:
+            from .native_training_expert_stream import prefetched_tensors
+            tensors = prefetched_tensors(self, prefix, device)
+            if tensors is not None:
+                return tensors
         if device != self._packed_device:
             self.clear_device_cache()
             self._packed_device = device
@@ -462,6 +492,20 @@ class IndexedCheckpoint:
             # Never retain a decoded floating matrix in the packed-only LRU.
             return tensors[0].to(dtype=dtype).detach()
 
+    def decode_accumulation_linear(self, prefix, device, dtype, *, expert_stream=False):
+        """Avoid an ephemeral BF16 weight only after its exact rounding is applied."""
+        device = torch.device(device)
+        if expert_stream and device.type == "cuda" and dtype == torch.bfloat16:
+            if device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+            self.validate_linear(prefix)
+            shape, kind, _, _ = self._validated_linears[prefix]
+            if kind == torch.uint8:
+                from .native_training_expert_stream import decode_bf16_fp32
+                with torch.cuda.device(device), torch.no_grad():
+                    return decode_bf16_fp32(*self._cuda_tensors(prefix, device), shape)
+        return self.decode_linear(prefix, device, dtype)
+
     def close(self):
         self.clear_device_cache()
         self._validated_linears.clear()
@@ -482,7 +526,10 @@ class IndexedCheckpoint:
 class _FrozenLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inputs, checkpoint, prefix):
-        weight = checkpoint.decode_linear(prefix, inputs.device, inputs.dtype)
+        from .native_training_expert_stream import enabled
+        ctx.expert_stream = enabled(checkpoint, inputs.device, inputs.dtype)
+        weight = checkpoint.decode_accumulation_linear(
+            prefix, inputs.device, inputs.dtype, expert_stream=ctx.expert_stream)
         ctx.checkpoint, ctx.prefix = checkpoint, prefix
         ctx.input_dtype, ctx.input_device = inputs.dtype, inputs.device
         ctx.fp32_accumulation = bool(getattr(checkpoint, "fp32_accumulation", False))
@@ -495,7 +542,8 @@ class _FrozenLinear(torch.autograd.Function):
     def backward(ctx, grad_output):
         if not ctx.needs_input_grad[0]:
             return None, None, None
-        weight = ctx.checkpoint.decode_linear(ctx.prefix, ctx.input_device, ctx.input_dtype)
+        weight = ctx.checkpoint.decode_accumulation_linear(
+            ctx.prefix, ctx.input_device, ctx.input_dtype, expert_stream=ctx.expert_stream)
         if ctx.fp32_accumulation:
             return grad_output.float().matmul(weight.float()).to(ctx.input_dtype), None, None
         return grad_output.matmul(weight), None, None
@@ -505,7 +553,10 @@ def frozen_linear(inputs, checkpoint: IndexedCheckpoint, prefix: str):
     """Linear with exact dequantized-reference activation gradients, no weight grads."""
     if inputs.requires_grad and torch.is_grad_enabled():
         return _FrozenLinear.apply(inputs, checkpoint, prefix)
-    weight = checkpoint.decode_linear(prefix, inputs.device, inputs.dtype)
+    from .native_training_expert_stream import enabled
+    weight = checkpoint.decode_accumulation_linear(
+        prefix, inputs.device, inputs.dtype,
+        expert_stream=enabled(checkpoint, inputs.device, inputs.dtype))
     if getattr(checkpoint, "fp32_accumulation", False):
         from qwen_exo_booster.native_mid_lora_precision import frozen_linear_fp32
         return frozen_linear_fp32(inputs, weight)
@@ -660,19 +711,22 @@ class FrozenCheckpointExperts(nn.Module):
         order = torch.argsort(routes, stable=True)
         counts = torch.bincount(routes, minlength=self.num_experts).tolist()
         offset = 0
-        for expert, count in enumerate(counts):
-            if not count:
-                continue
-            selected = order[offset : offset + count]
-            offset += count
-            tokens = selected // top_k_index.shape[1]
-            slots = selected % top_k_index.shape[1]
-            inputs = hidden_states.index_select(0, tokens)
-            if self.lora_experts and torch.is_grad_enabled():
-                self.active_lora_experts.add(expert)
-            gate = self._projection(inputs, expert, "gate_proj")
-            up = self._projection(inputs, expert, "up_proj")
-            values = self._projection(F.silu(gate) * up, expert, "down_proj")
-            values = values * top_k_weights[tokens, slots].to(values.dtype).unsqueeze(-1)
-            output.index_add_(0, tokens, values)
+        from .native_training_expert_stream import active_experts
+        active = [expert for expert, count in enumerate(counts) if count]
+        with active_experts(self.checkpoint, self.prefix, active,
+                            hidden_states.device, hidden_states.dtype) as experts:
+            for expert in experts:
+                count = counts[expert]
+                selected = order[offset : offset + count]
+                offset += count
+                tokens = selected // top_k_index.shape[1]
+                slots = selected % top_k_index.shape[1]
+                inputs = hidden_states.index_select(0, tokens)
+                if self.lora_experts and torch.is_grad_enabled():
+                    self.active_lora_experts.add(expert)
+                gate = self._projection(inputs, expert, "gate_proj")
+                up = self._projection(inputs, expert, "up_proj")
+                values = self._projection(F.silu(gate) * up, expert, "down_proj")
+                values = values * top_k_weights[tokens, slots].to(values.dtype).unsqueeze(-1)
+                output.index_add_(0, tokens, values)
         return output

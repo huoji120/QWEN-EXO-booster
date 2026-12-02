@@ -62,10 +62,18 @@ def _resolve_trtllm_sparse_decode():
     """
     from sglang.srt.utils import get_device_capability, is_sm100_supported
 
-    if not (is_sm100_supported() or get_device_capability() == (12, 0)):
+    capability = get_device_capability()
+    if not (is_sm100_supported() or capability in ((12, 0), (12, 1))):
         return None
     try:
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
+        if capability == (12, 1):
+            # GB10 requires the installed FlashInfer SM121/CUDA>=12.9 route.
+            # Its auto backend selects XQA, not an SM100 trtllm-gen cubin.
+            from flashinfer.utils import is_sm121a_supported
+
+            if not is_sm121a_supported(torch.device("cuda")):
+                return None
     except ImportError:
         return None
     return trtllm_batch_decode_with_kv_cache

@@ -126,6 +126,13 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         raise SystemExit(f"QWEN-EXO SM120 profile error: {exc}") from exc
 
+    from qwen_exo_booster.sm121_dense_profile import configure_sm121_dense_profile_arguments
+
+    try:
+        effective_args = configure_sm121_dense_profile_arguments(effective_args)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"QWEN-EXO SM121 dense profile error: {exc}") from exc
+
     if "--enable-qwen-exo" in effective_args:
         from qwen_exo_booster.runtime_lora import RuntimeLoRA
 

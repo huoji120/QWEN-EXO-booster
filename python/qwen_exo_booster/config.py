@@ -151,8 +151,8 @@ class QwenExoConfig:
             raise ValueError("qwen_exo_max_output_tokens must be positive")
         if self.max_reasoning_tokens < 1:
             raise ValueError("qwen_exo_max_reasoning_tokens must be positive")
-        if self.reasoning_mode not in ("fixed", "dynamic"):
-            raise ValueError("qwen_exo_reasoning_mode must be fixed or dynamic")
+        if self.reasoning_mode not in ("fixed", "dynamic", "unlimited"):
+            raise ValueError("qwen_exo_reasoning_mode must be fixed, dynamic or unlimited")
         if type(self.force_auto_reasoning) is not bool:
             raise ValueError("qwen_exo_force_auto_reasoning must be a boolean")
         if type(self.reasoning_session_once) is not bool:

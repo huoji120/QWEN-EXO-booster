@@ -510,6 +510,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         if runtime is None:
             return request
         config = getattr(runtime, "config", None)
+        if getattr(config, "reasoning_mode", "fixed") == "unlimited":
+            return request
         force_auto = getattr(config, "force_auto_reasoning", False)
         effort = self._requested_reasoning_effort(request)
         if not force_auto and (
@@ -4171,6 +4173,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             reasoning_end_token_id = (
                 qwen_exo_runtime.reasoning_end_token_id
                 if qwen_exo_runtime is not None
+                and getattr(getattr(qwen_exo_runtime, "config", None),
+                            "reasoning_mode", "fixed") != "unlimited"
                 and thinking_enabled is not False
                 and prompt_token_ids is not None
                 else None

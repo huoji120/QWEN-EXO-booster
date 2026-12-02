@@ -18,6 +18,7 @@ from torch import nn
 
 from qwen_exo_booster import native_mid_lora_serving as serving
 from qwen_exo_booster.native_shared_lora import try_native_shared_lora
+from qwen_exo_booster.sm121_dense_profile import sm121_dense_runtime_enabled
 from sglang.jit_kernel.activation import silu_and_mul
 from sglang.jit_kernel.native_shared_lora import shared_lora_silu
 from sglang.srt.layers.activation import SiluAndMul
@@ -127,8 +128,11 @@ def elapsed(fn, iterations):
 
 @torch.no_grad()
 def run(args):
-    if torch.cuda.get_device_capability() != (12, 0):
-        raise RuntimeError("SM120 GPU required")
+    capability = torch.cuda.get_device_capability()
+    if capability != (12, 0) and not (
+        capability == (12, 1) and sm121_dense_runtime_enabled()
+    ):
+        raise RuntimeError("SM120 or explicitly configured SM121 dense profile required")
     torch.manual_seed(args.seed)
     # Do not change TF32 or any serving precision settings to obtain a pass.
     weights, adapters = load_inputs(args)

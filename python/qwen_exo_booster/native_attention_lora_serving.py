@@ -2,8 +2,9 @@
 
 GDN input adapters run after every fused/unfused GEMM, before split/activation.
 GDN output fusion retains the ordinary norm/base projection and ordered FP32
-rank8 B products. Validated SM120 row counts share one A projection; other
-shapes retain separate A products. No training-model or SGLang import is required.
+rank8 B products. Validated SM120 row counts and opt-in SM121 candidates share
+one A projection; other shapes retain separate A products. No training-model
+or SGLang import is required.
 """
 from __future__ import annotations
 
@@ -15,6 +16,9 @@ from torch.nn import functional as F
 from torch.nn.modules import module as module_hooks
 
 from qwen_exo_booster.native_attention_lora_geometry import attention_projection_shapes
+from qwen_exo_booster.sm121_candidates import (
+    sm121_kernel_candidates_enabled, sm121_joint_a_prefill_enabled,
+)
 
 _INPUT = "_qwen_exo_native_attention_input"
 _RESIDUAL = "_qwen_exo_native_attention_residual"
@@ -37,10 +41,19 @@ class ProjectionResidual(nn.Module):
         self.register_buffer("b_blocks", b.reshape(b.shape[0], 2, 8).permute(1, 0, 2).contiguous(), persistent=False)
         self.scale, self.target, self.identity = scale, target, identity
         self.observed = False
-        self._joint_a_device = (
-            a.device if a.device.type == "cuda" and a.is_contiguous()
-            and torch.cuda.get_device_capability(a.device) == (12, 0) else None
-        )
+        self._joint_a_device = None
+        self._joint_a_prefill = False
+        self._joint_a_prefill_min_rows = 1024
+        if a.device.type == "cuda" and a.is_contiguous() and torch.cuda.is_available():
+            capability = torch.cuda.get_device_capability(a.device)
+            if capability == (12, 0) or (
+                    capability == (12, 1) and sm121_kernel_candidates_enabled()):
+                self._joint_a_device = a.device
+                self._joint_a_prefill = (
+                    capability == (12, 0) or sm121_joint_a_prefill_enabled()
+                )
+                if capability == (12, 1) and self._joint_a_prefill:
+                    self._joint_a_prefill_min_rows = 128
 
     def allows_fused_gdn_output(self, norm, projection):
         """Only bypass the exact installed native hook, never user/global hooks."""
@@ -73,12 +86,14 @@ class ProjectionResidual(nn.Module):
             if (x.dtype != torch.float32 or x.device != inputs.device
                     or x.shape != inputs.shape):
                 raise RuntimeError("native_attention_lora_shared_input_contract_changed")
-            # Only these SM120 row counts preserve the two original FP32
-            # rank-eight products. Other GEMM shapes can change reduction order.
+            # SM121 large-row GEMMs require separate non-bitwise acceptance;
+            # B products, addition order and BF16 boundaries remain unchanged.
             if (inputs.device == self._joint_a_device and inputs.ndim == 2
                     and inputs.is_contiguous() and not torch.is_grad_enabled()
                     and not torch.backends.cuda.matmul.allow_tf32
-                    and (1 <= inputs.shape[0] <= 8 or inputs.shape[0] == 1024)):
+                    and (1 <= inputs.shape[0] <= 8
+                         or (self._joint_a_prefill
+                             and self._joint_a_prefill_min_rows <= inputs.shape[0] <= 1024))):
                 projected = F.linear(x, self.a)
                 return (F.linear(projected[:, :8], self.b_blocks[0]),
                         F.linear(projected[:, 8:], self.b_blocks[1]))
@@ -197,12 +212,18 @@ def _projection(module, inputs, outputs, kind, name, seen, splits=None):
 
 
 def install_attention_lora(layers, text, manifest):
-    """Validate complete inventory and topology, attach transactionally, return undo.
+    """Validate the manifest's complete layer range, attach transactionally, return undo.
 
     No per-projection hooks on GDN inputs: SM120 INT8, BF16 fused, CPU fused and
     ordinary paths all converge at the explicit Qwen3_5GatedDeltaNet boundary.
     """
-    config = dict(first_layer=16, last_layer=31, attention_rank=manifest.attention_rank,
+    first, last = manifest.first_layer, manifest.last_layer
+    if (type(first) is not int or type(last) is not int
+            or first != 16 or last not in (31, 35, 39, 43, 47)):
+        raise ValueError("native_attention_lora_unsupported_layer_range")
+    if len(layers) <= last:
+        raise ValueError("native_attention_lora_runtime_layer_range_mismatch")
+    config = dict(first_layer=first, last_layer=last, attention_rank=manifest.attention_rank,
                   attention_alpha=manifest.attention_alpha)
     if manifest.attention_rank != 16 or manifest.attention_alpha != 16.0:
         raise ValueError("native_attention_lora_unsupported_rank_or_alpha")
@@ -221,7 +242,7 @@ def install_attention_lora(layers, text, manifest):
         return ProjectionResidual(a.to(device=device, copy=True), b.to(device=device, copy=True),
                                   manifest.attention_alpha / manifest.attention_rank, target, identity)
 
-    for layer_id in range(16, 32):
+    for layer_id in range(first, last + 1):
         layer = layers[layer_id]
         prefix = f"model.layers.{layer_id}"
         if getattr(layer, "is_nextn", False) or getattr(getattr(layer, "linear_attn", layer), "attn_tp_size", None) != 1:

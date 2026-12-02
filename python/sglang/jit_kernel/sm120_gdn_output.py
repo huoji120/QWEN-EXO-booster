@@ -11,6 +11,7 @@ import math
 
 import torch
 
+from sglang.jit_kernel.native_gdn_lora import is_sm121_gdn_lora_candidate
 from sglang.jit_kernel.utils import cache_once, load_jit, make_cpp_args
 
 
@@ -99,8 +100,9 @@ def try_fused_gdn_output(
     """Decline unsupported paths so the caller uses its normal norm/projection.
 
     Native adapters use the original norm and base projection at every positive
-    row count, fusing only the LoRA epilogue. Unadapted layers retain the small-M
-    norm/output kernel. INT8 storage is recognized by the Dense marker API.
+    row count, fusing only the LoRA epilogue. Opt-in SM121 requires that native
+    residual; INT8 additionally requires the independent dense/head profile.
+    Only SM120 retains the small-M full norm/output kernel.
     """
     if (not enabled or tp_size != 1 or not core.is_cuda
             or core.dtype != torch.bfloat16 or core.ndim != 2
@@ -108,12 +110,19 @@ def try_fused_gdn_output(
             or core.shape[0] % 48 or gate.shape != core.shape
             or not norm.norm_before_gate or norm.group_size not in (None, 128)
             or norm.activation not in ("sigmoid", "silu", "swish")
-            or norm.bias is not None or projection.bias is not None
-            or not _is_sm120(core.device)):
+            or norm.bias is not None or projection.bias is not None):
         return None
+    sm120 = _is_sm120(core.device)
+    residual = getattr(projection, "_qwen_exo_native_attention_residual", None)
     from sglang.srt.layers.quantization.sm120_dense import is_sm120_int8_linear
+    from qwen_exo_booster.sm121_dense_profile import sm121_dense_runtime_enabled
 
     int8 = is_sm120_int8_linear(projection)
+    if not sm120 and (
+        not is_sm121_gdn_lora_candidate(core.device) or residual is None
+        or not (projection_is_unquantized or (int8 and sm121_dense_runtime_enabled()))
+    ):
+        return None
     if not int8 and not projection_is_unquantized:
         return None
     weight = projection.weight
@@ -132,19 +141,18 @@ def try_fused_gdn_output(
             or any(not t.is_cuda or t.device != core.device or not t.is_contiguous()
                    or t.data_ptr() % 16 for t in tensors)):
         return None
-    residual = getattr(projection, "_qwen_exo_native_attention_residual", None)
     if residual is not None:
         if (getattr(residual, "fused_gdn_output_contract", None) != 1
                 or not callable(getattr(residual, "allows_fused_gdn_output", None))
                 or not residual.allows_fused_gdn_output(norm, projection)):
             return None
-        # Preserve the live norm and quantizer GEMMs. Calling forward directly
+        # Preserve the live norm and base GEMMs. Calling forward directly
         # bypasses only the native hook proven consumable above; apply it once
-        # through the exact four-GEMM residual and fused BF16 epilogue.
+        # through the ordered rank8 residual and fused BF16 epilogue.
         normalized = norm(core, gate).reshape(core.shape[0] // 48, 6144)
         base, _ = projection.forward(normalized)
         return residual.forward_fused_gdn_output(normalized, base)
-    if core.shape[0] > 384:
+    if not sm120 or core.shape[0] > 384:
         return None
     return fused_gdn_output(
         core, gate, norm.weight, weight, eps=norm.eps,

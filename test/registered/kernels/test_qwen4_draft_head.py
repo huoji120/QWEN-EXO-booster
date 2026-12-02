@@ -113,6 +113,49 @@ class TestQwen4DraftHeadCUDA(CustomTestCase):
         self.head.sm120_weight_scale = scales.clone()
         with self.assertRaises(RuntimeError): operation()
 
+    @torch.no_grad()
+    def test_sm121_int8_rows_preserve_snapshot_graph_and_source_guard(self):
+        if torch.cuda.get_device_capability() != (12, 1):
+            self.skipTest("SM121 INT8 draft rows")
+        from sglang.srt.layers.quantization.sm120_dense import quantize_sm120_int8
+        previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+        self.addCleanup(setattr, torch.backends.cuda.matmul, "allow_tf32", previous_tf32)
+        torch.backends.cuda.matmul.allow_tf32 = False
+
+        head = torch.nn.Linear(2560, 4096, bias=False, device="cuda", dtype=torch.bfloat16)
+        q, scales = quantize_sm120_int8(head.weight)
+        head.weight = torch.nn.Parameter(q, requires_grad=False)
+        head.register_buffer("sm120_weight_scale", scales)
+        head.sm120_group_size = 128
+        processor = DraftVocabLogitsProcessor(
+            SimpleNamespace(vocab_size=4096, hidden_size=2560), head, self.ids, int8_rows=True
+        )
+        ids = self.ids.cuda()
+        torch.testing.assert_close(processor.selected_weight, q.index_select(0, ids), rtol=0, atol=0)
+        torch.testing.assert_close(processor.sm120_weight_scale, scales.index_select(0, ids), rtol=0, atol=0)
+        self.assertNotEqual(processor.selected_weight.data_ptr(), q.data_ptr())
+        self.assertNotEqual(processor.sm120_weight_scale.data_ptr(), scales.data_ptr())
+        dense = (q.float() * scales.float().repeat_interleave(128, dim=1)).bfloat16()
+        outside = torch.ones(4096, dtype=torch.bool, device="cuda")
+        outside[ids] = False
+        x = torch.randn(4, 2560, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3):
+            processor._compute_lm_head(x, head)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = processor._compute_lm_head(x, head)
+        for scale in (0.25, 1.0, 4.0):
+            x.normal_().mul_(scale)
+            eager = processor._compute_lm_head(x, head).clone()
+            graph.replay()
+            torch.testing.assert_close(output, eager, rtol=0, atol=0)
+            expected = torch.nn.functional.linear(x.float(), dense.float()).bfloat16()
+            torch.testing.assert_close(output[:, ids], expected[:, ids], rtol=0.016, atol=0.016)
+            self.assertTrue(torch.isneginf(output[:, outside]).all())
+        head.sm120_weight_scale = scales.clone()
+        with self.assertRaisesRegex(RuntimeError, "source scales changed"):
+            processor._compute_lm_head(x, head)
+
     def test_target_only_rejection_can_emit_outside_draft_map(self):
         from sglang.kernels.ops.speculative.chain_target_only import chain_speculative_sampling_target_only
         # Draft proposes ID0. Target has all probability on ID4094, which is
@@ -132,6 +175,35 @@ class TestQwen4DraftHeadCUDA(CustomTestCase):
         chain_speculative_sampling_target_only(
             predicts, accepted, count, candidates, indices, links, coins,
             final_coin, probs, 1.0, 1.0,
+        )
+        self.assertEqual(count.item(), 0)
+        self.assertEqual(predicts[0].item(), 4094)
+
+    def test_classic_rejection_keeps_target_mass_outside_draft_map(self):
+        from sglang.kernels.ops.speculative.reject_sampling import chain_speculative_sampling_triton
+
+        # The active service uses p/q rejection, not the target-only verifier.
+        # A full-coordinate q with zero mass outside its shortlist must still
+        # allow the residual distribution to emit an unlisted target token.
+        self.assertNotIn(4094, self.ids.tolist())
+        target = torch.zeros((1, 2, 4096), device="cuda", dtype=torch.float32)
+        target[..., 4094] = 1
+        draft = torch.zeros_like(target)
+        draft[..., 0] = 1
+        predicts = torch.full((2,), -1, device="cuda", dtype=torch.int32)
+        accepted = torch.full((1, 2), -1, device="cuda", dtype=torch.int32)
+        count = torch.empty((1,), device="cuda", dtype=torch.int32)
+        candidates = torch.zeros((1, 2), device="cuda", dtype=torch.int64)
+        indices = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64)
+        links = torch.tensor([[1, -1]], device="cuda", dtype=torch.int64)
+        chain_speculative_sampling_triton(
+            predicts=predicts, accept_index=accepted, accept_token_num=count,
+            candidates=candidates, retrive_index=indices,
+            retrive_next_token=links, retrive_next_sibling=torch.full_like(links, -1),
+            uniform_samples=torch.ones((1, 2), device="cuda", dtype=torch.float32),
+            uniform_samples_for_final_sampling=torch.tensor([0.5], device="cuda"),
+            target_probs=target, draft_probs=draft,
+            threshold_single=1.0, threshold_acc=1.0, deterministic=True,
         )
         self.assertEqual(count.item(), 0)
         self.assertEqual(predicts[0].item(), 4094)

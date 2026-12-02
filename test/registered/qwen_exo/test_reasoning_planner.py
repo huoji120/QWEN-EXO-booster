@@ -35,7 +35,7 @@ class ScoreRunner:
             raise RuntimeError("score backend unavailable")
         return [SimpleNamespace(option_logprobs=tuple(
             0.0 if index == self.winner else -10.0 for index in range(len(labels))
-        )) for _ in jobs]
+        ), prompt_tokens=len(prompt) + 1) for prompt in prompts]
 
     async def finish_parent(self, parent):
         self.parents_finished.append(parent)
@@ -93,6 +93,22 @@ async def test_failed_scoring_is_not_replaced_with_a_fabricated_tier():
         await planner.choose([{"role": "user", "content": "task"}],
                              dict.fromkeys(("min", "low", "medium", "high", "xhigh"), 512))
     assert len(runner.parents_finished) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", [None, "none", "low", "xhigh"])
+async def test_unlimited_mode_preserves_explicit_thinking_without_auto_planning(effort):
+    from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
+    from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingResponses
+
+    runtime = SimpleNamespace(config=SimpleNamespace(
+        reasoning_mode="unlimited", force_auto_reasoning=True))
+    request = ResponsesRequest(input="Compute 17 + 25.",
+                               reasoning=None if effort is None else {"effort": effort})
+    serving = object.__new__(OpenAIServingResponses)
+    selected = await serving._resolve_reasoning_effort(request, None, runtime)
+    assert selected is request
+    assert selected.reasoning == request.reasoning
 
 
 @pytest.mark.asyncio

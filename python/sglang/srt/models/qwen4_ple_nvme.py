@@ -2,7 +2,7 @@
 
 The native snapshot format is intentionally row-addressable.  Its marker
 (`native-ple.json`) describes a table made from BF16/F16 rows or FP8 rows with
-one FP32 scale per row; no complete table is ever materialized by this module.
+one FP32 scale per row; no complete decoded table is ever materialized.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import mmap
 import os
 import re
 import struct
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
@@ -58,6 +59,9 @@ _PLE_SHARD_PATTERN = re.compile(r"^(?P<prefix>.+\.ngram_embedding)\.shard_(?P<in
 _NATIVE_MARKER = "native-ple.json"
 _GPU_DECODE_MIN_ROWS = 1024
 _PREAD_MAX_BYTES = 4 * 1024 * 1024
+_RAW_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_RAW_CACHE_MAX_ROWS = 4096
+_RAW_CACHE_MAX_GATHER_ROWS = 128
 
 
 class PLEShard(msgspec.Struct, frozen=True):
@@ -68,6 +72,7 @@ class PLEShard(msgspec.Struct, frozen=True):
     row_bytes: int
     scale_offset: int = -1
     scale_row_bytes: int = 0
+    sha256: str = ""
 
 
 class PLEManifest(msgspec.Struct, frozen=True):
@@ -81,6 +86,7 @@ class PLEManifest(msgspec.Struct, frozen=True):
     scale_is_per_row: bool = False
     expected_layout: dict[str, Any] | None = None
     external_effective_values: bool = False
+    manifest_sha256: str = ""
 
     @classmethod
     def from_snapshot(
@@ -89,13 +95,19 @@ class PLEManifest(msgspec.Struct, frozen=True):
         *,
         expected_shards: int,
         expected_layout: dict[str, Any] | None = None,
+        verify_only_shards: range | None = None,
+        expected_manifest_sha256: str | None = None,
     ) -> "PLEManifest":
         root = Path(snapshot).resolve()
         marker = root / _NATIVE_MARKER
         if marker.is_file():
             return cls._from_native_marker(
-                marker, expected_shards=expected_shards, expected_layout=expected_layout
+                marker, expected_shards=expected_shards, expected_layout=expected_layout,
+                verify_only_shards=verify_only_shards,
+                expected_manifest_sha256=expected_manifest_sha256,
             )
+        if verify_only_shards is not None or expected_manifest_sha256 is not None:
+            raise ValueError("resident PLE requires a native-ple.json manifest")
         return cls._from_checkpoint_snapshot(root, expected_shards=expected_shards)
 
     @classmethod
@@ -193,15 +205,21 @@ class PLEManifest(msgspec.Struct, frozen=True):
         *,
         expected_shards: int,
         expected_layout: dict[str, Any] | None,
+        verify_only_shards: range | None = None,
+        expected_manifest_sha256: str | None = None,
     ) -> "PLEManifest":
-        marker = json.loads(marker_path.read_text())
+        marker_bytes = marker_path.read_bytes()
+        manifest_sha256 = hashlib.sha256(marker_bytes).hexdigest()
+        if expected_manifest_sha256 is not None and manifest_sha256 != expected_manifest_sha256.lower():
+            raise ValueError("native PLE manifest SHA256 mismatch")
+        marker = json.loads(marker_bytes)
         config_path = marker_path.parent / "config.json"
         if config_path.is_file():
             config = json.loads(config_path.read_text())
             declared = config.get("qwen_exo_native_ple")
             if not isinstance(declared, dict) or declared.get("schema") != 1:
                 raise ValueError("model config must explicitly bind its external PLE source")
-            if declared.get("manifest") != marker_path.name or declared.get("manifest_sha256") != hashlib.sha256(marker_path.read_bytes()).hexdigest():
+            if declared.get("manifest") != marker_path.name or declared.get("manifest_sha256") != manifest_sha256:
                 raise ValueError("external PLE manifest does not match its model identity")
         if marker.get("schema") != 1:
             raise ValueError("unsupported native PLE marker schema")
@@ -240,6 +258,9 @@ class PLEManifest(msgspec.Struct, frozen=True):
             raise ValueError("native PLE marker is missing its hash/layout record")
         if expected_layout is not None:
             cls._validate_layout(marker_hash, expected_layout)
+        selected = set(range(num_shards) if verify_only_shards is None else verify_only_shards)
+        if any(type(index) is not int or not 0 <= index < num_shards for index in selected):
+            raise ValueError("native PLE selected shard indices are invalid")
 
         shards = []
         prefix = str(marker.get("prefix", "native-ple"))
@@ -259,11 +280,23 @@ class PLEManifest(msgspec.Struct, frozen=True):
             path = (table_root / relative_file).resolve()
             if not path.is_relative_to(table_root):
                 raise ValueError("native PLE shard escapes its table root")
+            digest = descriptor.get("sha256")
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None:
+                raise ValueError("native PLE shard is missing sha256")
+            if rows <= 0 or rows > rows_per_shard or (rows != rows_per_shard and index != num_shards - 1):
+                raise ValueError("only the final native PLE shard may be short")
+            if declared_size <= 0:
+                raise ValueError("native PLE shard size must be positive")
+            if index not in selected:
+                shards.append(PLEShard(
+                    path=path, row_start=index * rows_per_shard,
+                    row_end=index * rows_per_shard + rows, offset=-1,
+                    row_bytes=embedding_dim * dtype_bytes,
+                    scale_row_bytes=4 if per_row else 0, sha256=digest.lower(),
+                ))
+                continue
             if not path.is_file() or path.stat().st_size != declared_size:
                 raise ValueError(f"native PLE shard size mismatch: {relative_file}")
-            digest = descriptor.get("sha256")
-            if not isinstance(digest, str) or len(digest) != 64:
-                raise ValueError("native PLE shard is missing sha256")
             hasher = hashlib.sha256()
             with path.open("rb") as source:
                 for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
@@ -332,6 +365,7 @@ class PLEManifest(msgspec.Struct, frozen=True):
                     row_bytes=embedding_dim * dtype_bytes,
                     scale_offset=scale_offset,
                     scale_row_bytes=scale_row_bytes,
+                    sha256=digest.lower(),
                 )
             )
         if shards[-1].row_end != total_rows:
@@ -347,6 +381,7 @@ class PLEManifest(msgspec.Struct, frozen=True):
             external_effective_values=True,
             scale_is_per_row=per_row,
             expected_layout=marker_hash,
+            manifest_sha256=manifest_sha256,
         )
 
     @staticmethod
@@ -368,15 +403,36 @@ class PLEManifest(msgspec.Struct, frozen=True):
 
 
 class PLEFileReader:
-    def __init__(self, manifest: PLEManifest, backend: str):
+    def __init__(self, manifest: PLEManifest, backend: str, *, raw_cache_bytes: int = 0,
+                 mmap_advice: str = "normal"):
         if backend not in {"pread", "mmap"}:
             raise ValueError("native disk PLE supports only pread or mmap")
         if backend == "pread" and not hasattr(os, "pread"):
             raise ValueError("pread PLE requires POSIX; select mmap on Windows")
+        if not isinstance(raw_cache_bytes, int) or not 0 <= raw_cache_bytes <= _RAW_CACHE_MAX_BYTES:
+            raise ValueError("PLE raw cache bytes must be an integer in [0, 8388608]")
+        if raw_cache_bytes and backend != "mmap":
+            raise ValueError("PLE raw row reuse requires the mmap backend")
+        if mmap_advice not in ("normal", "random"):
+            raise ValueError("PLE mmap advice must be normal or random")
+        if mmap_advice == "random" and (
+            backend != "mmap" or not hasattr(mmap.mmap, "madvise")
+            or not hasattr(mmap, "MADV_RANDOM")
+        ):
+            raise ValueError("Random PLE advice requires mmap with MADV_RANDOM support")
+        if any(shard.offset < 0 for shard in manifest.shards):
+            raise ValueError("disk PLE requires every shard payload to be validated")
+        self._mmap_advice = mmap_advice
         self.manifest = manifest
         self.backend = backend
         self.files = {}
         self.maps = {}
+        # Snapshot rows are immutable for this reader's lifetime. Cache only
+        # native bytes, never request history, decoded output, or CUDA buffers.
+        # Both payload bytes and Python entry count are independently bounded.
+        self._raw_cache_limit = raw_cache_bytes
+        self._raw_cache_size = 0
+        self._raw_cache: OrderedDict[int, tuple[bytes, bytes]] = OrderedDict()
 
     def _read(self, path: Path, offset: int, size: int) -> bytes:
         if path not in self.files:
@@ -392,12 +448,71 @@ class PLEFileReader:
         if path not in self.maps:
             if os.fstat(self.files[path].fileno()).st_size == 0:
                 raise OSError(f"incomplete PLE row at {path}:0")
-            self.maps[path] = mmap.mmap(
-                self.files[path].fileno(), 0, access=mmap.ACCESS_READ
-            )
+            mapping = mmap.mmap(self.files[path].fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                if self._mmap_advice == "random":
+                    # Hashed rows are scattered. This hint suppresses speculative
+                    # readahead; it neither evicts pages nor changes stored bytes.
+                    mapping.madvise(mmap.MADV_RANDOM)
+            except BaseException:
+                mapping.close()
+                raise
+            self.maps[path] = mapping
         return self.maps[path]
 
+    def _read_mmap_record(self, row: int, with_scale: bool) -> tuple[bytes, bytes]:
+        shard = self.manifest.locate_record(row)
+        mapping = self._mapping(shard.path)
+        delta = row - shard.row_start
+        offset = shard.offset + delta * shard.row_bytes
+        record = mapping[offset : offset + shard.row_bytes]
+        if len(record) != shard.row_bytes:
+            raise OSError(f"incomplete PLE row at {shard.path}:{offset}")
+        scale = b""
+        if with_scale:
+            if shard.scale_offset < 0:
+                scale = struct.pack("<f", 1.0)
+            else:
+                per_row = shard.scale_row_bytes == 4 and self.manifest.scale_is_per_row
+                scale_offset = shard.scale_offset + (delta * 4 if per_row else 0)
+                scale = mapping[scale_offset : scale_offset + 4]
+                if len(scale) != 4:
+                    raise OSError(f"incomplete PLE row scale at {shard.path}:{scale_offset}")
+        return record, scale
+
+    def _read_cached_mmap_rows(self, rows: list[int], data: bytearray, scales: bytearray):
+        # Validate the whole gather before touching cache state or the source.
+        # The worker is serialized by NVMePLEEmbedding's single executor.
+        for row in rows:
+            if not isinstance(row, int) or not 0 <= row < self.manifest.total_rows:
+                raise IndexError(f"PLE row {row!r} is outside the table")
+        width = self.manifest.shards[0].row_bytes
+        for position, row in enumerate(rows):
+            cached = self._raw_cache.get(row)
+            if cached is None:
+                cached = self._read_mmap_record(row, bool(scales))
+                size = len(cached[0]) + len(cached[1])
+                if size <= self._raw_cache_limit:
+                    while self._raw_cache and (
+                        self._raw_cache_size + size > self._raw_cache_limit
+                        or len(self._raw_cache) >= _RAW_CACHE_MAX_ROWS
+                    ):
+                        _, evicted = self._raw_cache.popitem(last=False)
+                        self._raw_cache_size -= len(evicted[0]) + len(evicted[1])
+                    self._raw_cache[row] = cached
+                    self._raw_cache_size += size
+            else:
+                self._raw_cache.move_to_end(row)
+            # Return fresh owned payloads even on a complete hit. Pending
+            # gathers can finish in reverse order or outlive cache eviction.
+            data[position * width : (position + 1) * width] = cached[0]
+            if scales:
+                scales[position * 4 : (position + 1) * 4] = cached[1]
+
     def _read_mmap_rows(self, rows: list[int], data: bytearray, scales: bytearray):
+        if self._raw_cache_limit and len(rows) <= _RAW_CACHE_MAX_GATHER_ROWS:
+            self._read_cached_mmap_rows(rows, data, scales)
+            return
         # Decode/verify gathers contain few rows spread across many shards.
         # Building NumPy groups and indexed views costs more than copying those
         # short records directly. Prefill keeps the bounded vectorized path.
@@ -589,6 +704,10 @@ class PLEFileReader:
         return data, scales
 
     def close(self):
+        # Closing is also the explicit source-generation invalidation boundary;
+        # callers must drain outstanding reads before replacing a snapshot.
+        self._raw_cache.clear()
+        self._raw_cache_size = 0
         for mapping in self.maps.values():
             mapping.close()
         for source in self.files.values():
@@ -602,6 +721,7 @@ class _GatherPayload:
     raw_data: bytearray | None = None
     raw_scales: bytearray | None = None
     decoded: torch.Tensor | None = None
+    ready: torch.cuda.Event | None = None
 
 @dataclass
 class _StagingSlot:
@@ -626,7 +746,7 @@ class PendingGather(msgspec.Struct):
 
 
 class NVMePLEEmbedding(nn.Module):
-    """TP1 eager PLE lookup; staging is proportional to the current token batch."""
+    """TP1 external PLE facade; disk, fully GPU-resident, or private sharded storage."""
 
     def __init__(
         self,
@@ -638,8 +758,24 @@ class NVMePLEEmbedding(nn.Module):
         expected_layout: dict[str, Any] | None = None,
     ):
         super().__init__()
+        self.placement = os.environ.get("QWEN_EXO_PLE_PLACEMENT", "mmap")
+        if self.placement not in {"mmap", "gpu", "sharded"}:
+            raise ValueError("QWEN_EXO_PLE_PLACEMENT must be mmap, gpu, or sharded")
+        manifest_sha = os.environ.get("QWEN_EXO_PLE_MANIFEST_SHA256") or None
+        remote_config = None
+        if self.placement == "sharded":
+            from qwen_exo_booster.ple_sharded import DistributedPLEConfig
+            config_path = os.environ.get("QWEN_EXO_PLE_SHARDED_CONFIG")
+            if not config_path:
+                raise ValueError("sharded PLE requires QWEN_EXO_PLE_SHARDED_CONFIG")
+            remote_config = DistributedPLEConfig.from_file(config_path)
+            if manifest_sha is not None and manifest_sha.lower() != remote_config.manifest_sha256:
+                raise ValueError("sharded PLE config and manifest pin disagree")
+            manifest_sha = remote_config.manifest_sha256
         self.manifest = PLEManifest.from_snapshot(
-            snapshot, expected_shards=expected_shards, expected_layout=expected_layout
+            snapshot, expected_shards=expected_shards, expected_layout=expected_layout,
+            verify_only_shards=range(0) if self.placement == "sharded" else None,
+            expected_manifest_sha256=manifest_sha,
         )
         if (self.manifest.total_rows, self.manifest.embedding_dim) != (num_embeddings, embedding_dim):
             raise ValueError("native PLE snapshot geometry does not match the model")
@@ -653,8 +789,30 @@ class NVMePLEEmbedding(nn.Module):
         )
         self.source_global_scale = float(self.manifest.source_global_scale)
         self.register_buffer("weight_scale", torch.ones(1, dtype=torch.bfloat16))
-        self.reader = PLEFileReader(self.manifest, envs.SGLANG_QWEN4_PLE_NVME_BACKEND.get())
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-prefetch")
+        self.reader = self.bank = None
+        self.executor = None
+        if self.placement == "mmap":
+            self.reader = PLEFileReader(
+                self.manifest,
+                envs.SGLANG_QWEN4_PLE_NVME_BACKEND.get(),
+                raw_cache_bytes=int(os.environ.get("QWEN_EXO_PLE_RAW_CACHE_BYTES", "0")),
+                mmap_advice=os.environ.get("QWEN_EXO_PLE_MMAP_ADVICE", "normal"),
+            )
+        else:
+            if not torch.cuda.is_available():
+                raise ValueError("resident/sharded PLE requires CUDA")
+            from sglang.srt.models.qwen4_ple_resident import ResidentPLEBank, ple_manifest_identity
+            ple_manifest_identity(self.manifest)
+            if self.placement == "gpu":
+                self.bank = ResidentPLEBank.from_manifest(
+                    self.manifest, device=torch.device("cuda", torch.cuda.current_device()),
+                    min_free_bytes=int(os.environ.get("QWEN_EXO_PLE_GPU_MIN_FREE_BYTES", str(8 << 30))),
+                )
+            else:
+                from qwen_exo_booster.ple_sharded import DistributedPLEStore
+                self.bank = DistributedPLEStore(remote_config, self.manifest)
+        if self.placement != "gpu":
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-prefetch")
         # Each slot owns its host/device buffers and completion lease. A
         # second slot lets a new request proceed while the previous stream is
         # still consuming the first slot; reuse waits only when both are busy.
@@ -800,15 +958,45 @@ class NVMePLEEmbedding(nn.Module):
                 )
             staging = slot.pinned_staging[:rows]
             staging.copy_(decoded)
-            copy_stream = stream if stream is not None else torch.cuda.current_stream(device)
+            caller_stream = torch.cuda.current_stream(device)
+            copy_stream = stream if stream is not None else caller_stream
+            if copy_stream != caller_stream:
+                # Order allocation/prior output readers before the side-stream
+                # write, and retain the output if the caller releases it early.
+                copy_stream.wait_stream(caller_stream)
+                output.record_stream(copy_stream)
             with torch.cuda.stream(copy_stream):
                 try:
                     output.copy_(staging.view(shape), non_blocking=True)
                 finally:
                     self._record_staging_event(slot, copy_stream)
 
+    def _remote_lookup(self, ids):
+        return _GatherPayload(decoded=self.bank.lookup(ids).reshape(-1, self.embedding_dim))
+
     def start_gather(self, input_ids: torch.Tensor) -> PendingGather:
         _check_disk_gather_capture(input_ids.device)
+        if self._closed:
+            raise RuntimeError("native PLE embedding is closed")
+        if self.placement == "gpu":
+            # Each pending result owns its device rows and stream event. No
+            # host gather or mutable input-ID reference survives this call.
+            with self._staging_lock:
+                if self._closed:
+                    raise RuntimeError("native PLE embedding is closed")
+                decoded = self.bank.lookup(input_ids.detach())
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(decoded.device))
+                future = Future()
+                future.set_result(_GatherPayload(decoded=decoded, ready=ready))
+                return PendingGather(future=future, shape=tuple(input_ids.shape))
+        if self.placement == "sharded":
+            if input_ids.dtype not in (torch.int32, torch.int64):
+                raise ValueError("sharded PLE requires integer indices")
+            ids = input_ids.detach().to(device="cpu", dtype=torch.int64, copy=True)
+            return PendingGather(
+                future=self.executor.submit(self._remote_lookup, ids), shape=tuple(input_ids.shape)
+            )
         ids = input_ids.detach().reshape(-1).to(device="cpu", dtype=torch.int64).tolist()
         raw_only = (
             input_ids.is_cuda
@@ -823,10 +1011,19 @@ class NVMePLEEmbedding(nn.Module):
     def finish_gather(
         self, pending: PendingGather, device: torch.device, out=None, stream=None
     ):
+        """Finish lookup, leaving CUDA writes queued on the selected stream.
+
+        Host-backed copies wait for the caller stream's prior output users and
+        allocations, and retain output storage through the asynchronous write.
+        Callers consuming on another stream must still wait for this stream.
+        """
         _check_disk_gather_capture(device, stream)
         payload = pending.future.result()
         shape = (*pending.shape, self.embedding_dim)
-        output = out if out is not None else self.allocate_output(shape, device)
+        if out is None and payload.decoded is not None and payload.decoded.is_cuda:
+            output = payload.decoded.view(shape)
+        else:
+            output = out if out is not None else self.allocate_output(shape, device)
         if (
             tuple(output.shape) != shape
             or output.device != device
@@ -835,6 +1032,16 @@ class NVMePLEEmbedding(nn.Module):
             raise ValueError("invalid native PLE output buffer")
         row_count = math.prod(pending.shape)
         if row_count == 0:
+            return output
+        if payload.decoded is not None and payload.decoded.is_cuda:
+            if payload.decoded.device != device or payload.ready is None:
+                raise ValueError("resident PLE output must remain on its bank device")
+            copy_stream = stream if stream is not None else torch.cuda.current_stream(device)
+            with torch.cuda.device(device), torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(payload.ready)
+                if out is not None:
+                    output.copy_(payload.decoded.view(shape))
+                payload.decoded.record_stream(copy_stream)
             return output
 
         raw_fast = (
@@ -863,7 +1070,14 @@ class NVMePLEEmbedding(nn.Module):
             scales = torch.frombuffer(payload.raw_scales, dtype=torch.float32)
             slot.pinned_raw[:row_count].copy_(raw)
             slot.pinned_scales[:row_count].copy_(scales)
-            copy_stream = stream if stream is not None else torch.cuda.current_stream(device)
+            caller_stream = torch.cuda.current_stream(device)
+            copy_stream = stream if stream is not None else caller_stream
+            if copy_stream != caller_stream:
+                # This must follow staging allocation: recycled CUDA storage
+                # can still have queued work on its allocation stream. It also
+                # orders the previous eager output consumer before overwrite.
+                copy_stream.wait_stream(caller_stream)
+                output.record_stream(copy_stream)
             with torch.cuda.stream(copy_stream):
                 try:
                     slot.cuda_raw[:row_count].copy_(
@@ -897,7 +1111,8 @@ class NVMePLEEmbedding(nn.Module):
             if self._closed:
                 return
             self._closed = True
-        self.executor.shutdown(wait=True)
+        if self.executor is not None:
+            self.executor.shutdown(wait=True)
         with self._staging_lock:
             for slot in self._staging_slots:
                 self._wait_slot(slot)
@@ -910,7 +1125,10 @@ class NVMePLEEmbedding(nn.Module):
                 slot.device = None
                 slot.event = None
                 slot.event_device = None
-        self.reader.close()
+        if self.reader is not None:
+            self.reader.close()
+        if self.bank is not None:
+            self.bank.close()
 
 
 def is_nvme_ple_embedding(module) -> bool:

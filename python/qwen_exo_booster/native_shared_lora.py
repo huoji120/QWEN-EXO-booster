@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import torch
 from torch.nn.modules import module as module_hooks
+from qwen_exo_booster.sm121_dense_profile import sm121_dense_runtime_enabled
 
 
 FUSED_HOOK_ATTRIBUTE = "_qwen_exo_native_shared_silu"
@@ -69,7 +70,8 @@ def native_shared_lora_hook(shared, x):
             or x.ndim != 2 or x.shape[1] != 2560 or x.shape[0] == 0
             or not x.is_contiguous() or getattr(projection, "tp_size", None) != 1
             or getattr(projection, "bias", None) is not None
-            or torch.cuda.get_device_capability(x.device) != (12, 0)):
+            or ((capability := torch.cuda.get_device_capability(x.device)) != (12, 0)
+                and not (capability == (12, 1) and sm121_dense_runtime_enabled()))):
         return None
     from sglang.srt.layers.quantization.sm120_dense import is_sm120_int8_linear
     if (not is_sm120_int8_linear(projection)

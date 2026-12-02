@@ -85,7 +85,22 @@ class SchedulerWeightUpdaterManager:
     offload_tags: set = field(default_factory=set)
     stashed_model_static_state: Any = None
 
-    def _draft_vocab_update_error(self) -> Optional[str]:
+    def _weight_update_error(self) -> Optional[str]:
+        from qwen_exo_booster.sm121_dense_profile import sm121_dense_runtime_enabled
+
+        if sm121_dense_runtime_enabled():
+            return (
+                "Weight updates are disabled while the SM121 dense INT8 profile "
+                "is active; restart with the new checkpoint to rebuild weights and scales"
+            )
+        target_runner = getattr(self.tp_worker, "model_runner", None)
+        target_model = getattr(target_runner, "model", None)
+        processor = getattr(target_model, "logits_processor", None)
+        if getattr(processor, "_gb10_head_tp_binding", None) is not None:
+            return (
+                "Weight updates are disabled while the GB10 target head TP binding "
+                "is active; restart both head ranks with the new checkpoint"
+            )
         runner = _get_draft_model_runner(self.draft_worker)
         if runner is None:
             return None
@@ -124,7 +139,7 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
-        if error := self._draft_vocab_update_error():
+        if error := self._weight_update_error():
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=error, num_paused_requests=0
             )
@@ -159,7 +174,7 @@ class SchedulerWeightUpdaterManager:
         recv_req: UpdateWeightsFromDistributedReqInput,
     ) -> Tuple[bool, str]:
         """Update the online model parameter."""
-        if error := self._draft_vocab_update_error():
+        if error := self._weight_update_error():
             return UpdateWeightsFromDistributedReqOutput(success=False, message=error)
         with self._observe_weight_load("distributed"):
             success, message = self.tp_worker.update_weights_from_distributed(recv_req)
@@ -173,7 +188,7 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors."""
-        if error := self._draft_vocab_update_error():
+        if error := self._weight_update_error():
             return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         with self._observe_weight_load("tensor"):
             if recv_req.disable_draft_model:
@@ -190,7 +205,7 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
-        if error := self._draft_vocab_update_error():
+        if error := self._weight_update_error():
             return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
             success, message = self.tp_worker.update_weights_from_ipc(recv_req)

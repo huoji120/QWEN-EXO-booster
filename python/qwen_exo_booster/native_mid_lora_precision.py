@@ -8,20 +8,47 @@ import types
 import torch
 from torch import nn
 from torch.nn import functional as F
+from .native_mid_lora_frozen_tensorcore import current_admission, try_projection
 
 
-def _forward(inputs, weight, bias=None):
+def _frozen_input_workspace(flat, weight, bias=None):
+    """Invocation-owned CUDA cast buffer; None preserves the original path."""
+    if (flat.device.type != "cuda" or flat.dtype != torch.bfloat16
+            or torch.is_grad_enabled() or not flat.is_contiguous()
+            or weight.requires_grad or (bias is not None and bias.requires_grad)
+            or not flat.shape[0]):
+        return None
+    # Reuse only the input cast: F.linear has no public out= contract, and an
+    # addmm/mm substitution could change dispatch and accumulation. Keep its
+    # FP32 result allocation. A contiguous BF16 slice's float() has this layout.
+    # Grad-enabled calls (including higher-order backward) retain fresh casts.
+    return torch.empty((min(128, flat.shape[0]), flat.shape[1]),
+                       device=flat.device, dtype=torch.float32)
+
+
+def _forward(inputs, weight, bias=None, *, admission=None):
     if inputs.dtype != torch.bfloat16:
         return F.linear(inputs, weight, bias)
+    if admission is not None:
+        candidate = try_projection(inputs, weight, bias, admission=admission)
+        if candidate is not None:
+            return candidate
     flat = inputs.reshape(-1, inputs.shape[-1])
     result = torch.empty((flat.shape[0], weight.shape[0]), device=inputs.device, dtype=inputs.dtype)
     # Bound FP32 input/output workspace, including the large vocabulary head.
     w = weight.float()
     b = None if bias is None else bias.float()
+    workspace = _frozen_input_workspace(flat, weight, bias)
     with torch.autocast(device_type=inputs.device.type, enabled=False):
         for start in range(0, flat.shape[0], 128):
             stop = min(start + 128, flat.shape[0])
-            result[start:stop] = F.linear(flat[start:stop].float(), w, b).to(inputs.dtype)
+            if workspace is None:
+                result[start:stop] = F.linear(flat[start:stop].float(), w, b).to(inputs.dtype)
+            else:
+                chunk = workspace[:stop - start]
+                chunk.copy_(flat[start:stop])
+                # One FP32->BF16 cast into the final buffer, no BF16 temporary.
+                result[start:stop].copy_(F.linear(chunk, w, b))
     return result.reshape(*inputs.shape[:-1], weight.shape[0])
 
 
@@ -32,30 +59,42 @@ class _FrozenAccumulation(torch.autograd.Function):
             raise ValueError('stable_frozen_linear_cannot_train_base')
         ctx.save_for_backward(weight)
         ctx.input_dtype = inputs.dtype
-        return _forward(inputs, weight, bias)
+        ctx.admission = current_admission()
+        return _forward(inputs, weight, bias, admission=ctx.admission)
 
     @staticmethod
     def backward(ctx, gradient):
         (weight,) = ctx.saved_tensors
+        if ctx.admission is not None and ctx.input_dtype == torch.bfloat16:
+            candidate = try_projection(gradient, weight, backward=True, admission=ctx.admission)
+            if candidate is not None:
+                return candidate, None, None
         flat = gradient.reshape(-1, gradient.shape[-1])
         result = torch.empty((flat.shape[0], weight.shape[1]), device=gradient.device, dtype=ctx.input_dtype)
         w = weight.float()
+        workspace = _frozen_input_workspace(flat, weight)
         with torch.autocast(device_type=gradient.device.type, enabled=False):
             for start in range(0, flat.shape[0], 128):
                 stop = min(start + 128, flat.shape[0])
-                result[start:stop] = flat[start:stop].float().matmul(w).to(ctx.input_dtype)
+                if workspace is None:
+                    result[start:stop] = flat[start:stop].float().matmul(w).to(ctx.input_dtype)
+                else:
+                    chunk = workspace[:stop - start]
+                    chunk.copy_(flat[start:stop])
+                    result[start:stop].copy_(chunk.matmul(w))
         return result.reshape(*gradient.shape[:-1], weight.shape[1]), None, None
 
 
 def frozen_linear_fp32(inputs, weight, bias=None):
     if inputs.requires_grad and torch.is_grad_enabled():
         return _FrozenAccumulation.apply(inputs, weight, bias)
-    return _forward(inputs, weight, bias)
+    return _forward(inputs, weight, bias, admission=current_admission())
 
 
 def install_frozen_fp32_accumulation(reference):
     """Use FP32 accumulation for frozen materialized linears and streamed experts."""
     count = 0
+    activation_dtype = None
     def forward(module, inputs):
         return frozen_linear_fp32(inputs, module.weight, module.bias)
     for module in reference.modules():
@@ -64,9 +103,10 @@ def install_frozen_fp32_accumulation(reference):
                 raise ValueError('install stable accumulation before adapters')
             module.forward = types.MethodType(forward, module)
             count += 1
+            activation_dtype = module.weight.dtype
     reference.native_checkpoint.fp32_accumulation = True
     reference._mid_lora_fp32_accumulation = True
-    return {'linear_accumulation':'fp32','activation_dtype':str(reference.lm_head.weight.dtype),
+    return {'linear_accumulation':'fp32','activation_dtype':str(activation_dtype),
             'materialized_linears':count,'streamed_experts':True,'checkpoint_bytes_changed':False}
 
 

@@ -312,3 +312,38 @@ def test_auto_dispatch_is_per_forward_and_preserves_tail_policy_and_input_guards
         with pytest.raises(ValueError, match="invalid standard routed topk"):
             candidate.forward_gpu(x, ids, weights.double())
         assert calls == []
+
+
+def _load_reuse_gate(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/qwen_exo"))
+    spec = importlib.util.spec_from_file_location(
+        "routed_input_reuse_gate", ROOT / "scripts/qwen_exo/verify_routed_input_reuse.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_reuse_gate_requires_authorization_before_cuda_access(monkeypatch):
+    reuse_gate = _load_reuse_gate(monkeypatch)
+    def forbidden():
+        raise AssertionError("GPU must not be inspected without authorization")
+    monkeypatch.setattr(torch.cuda, "is_available", forbidden)
+    with pytest.raises(reuse_gate.reference.GateFailure, match="gpu_not_authorized"):
+        reuse_gate.run(SimpleNamespace(authorize_gpu=False), {})
+
+
+@pytest.mark.parametrize("finish", [False, True])
+def test_reuse_gate_switches_are_module_local(monkeypatch, finish):
+    reuse_gate = _load_reuse_gate(monkeypatch)
+    original_reuse = reuse_gate.decode.native_routed_input_reuse_enabled
+    original_finish = reuse_gate.decode.native_routed_finish_fusion_enabled
+    before = dict(os.environ)
+    oracle = reuse_gate.isolated_variant(reuse_gate.decode, False, finish)
+    candidate = reuse_gate.isolated_variant(reuse_gate.decode, True, finish)
+    assert not oracle.native_routed_input_reuse_enabled()
+    assert candidate.native_routed_input_reuse_enabled()
+    assert oracle.native_routed_finish_fusion_enabled() is finish
+    assert candidate.native_routed_finish_fusion_enabled() is finish
+    assert reuse_gate.decode.native_routed_input_reuse_enabled is original_reuse
+    assert reuse_gate.decode.native_routed_finish_fusion_enabled is original_finish
+    assert dict(os.environ) == before

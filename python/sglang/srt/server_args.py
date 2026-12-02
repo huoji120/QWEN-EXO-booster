@@ -2906,6 +2906,10 @@ class ServerArgs:
         bool,
         "Enable the model-bound SM120 W4A16/INT8 and exact-RS preset; requires a separately fingerprinted profile.",
     ] = False
+    qwen_exo_sm121_dense_int8: A[
+        bool,
+        "Enable the independent SM121 main-dense/head g128 INT8 profile; preserves native LoRA and classic rejection sampling.",
+    ] = False
     qwen_exo_moe_top_k: A[
         Optional[int],
         Arg(
@@ -3002,8 +3006,8 @@ class ServerArgs:
     qwen_exo_reasoning_mode: A[
         str,
         Arg(
-            help="When forced automatic reasoning is off: use the fixed fallback or dynamically select omitted effort; explicit effort wins.",
-            choices=["fixed", "dynamic"],
+            help="unlimited skips external reasoning caps and automatic effort selection; fixed/dynamic retain budget controls. Total output and context limits still apply.",
+            choices=["fixed", "dynamic", "unlimited"],
         ),
     ] = "fixed"
     qwen_exo_force_auto_reasoning: A[
@@ -3580,6 +3584,15 @@ class ServerArgs:
 
         if sm120_profile_enabled(hf_config) != self.qwen_exo_sm120_fast:
             raise ValueError("SM120 fast model marker and launch flag disagree")
+        from qwen_exo_booster.sm121_dense_profile import (
+            sm121_dense_profile_enabled, validate_sm121_dense_profile_config,
+        )
+
+        dense_enabled = sm121_dense_profile_enabled(hf_config)
+        if dense_enabled != self.qwen_exo_sm121_dense_int8:
+            raise ValueError("SM121 dense model marker and launch flag disagree")
+        if dense_enabled:
+            validate_sm121_dense_profile_config(hf_config)
 
         # HRM-Text needs bidirectional prompt attention (prefill), which only
         # the Triton backend honors at the kernel level. Radix/prefix reuse is
@@ -3897,6 +3910,10 @@ class ServerArgs:
             from qwen_exo_booster.sm120_profile import validate_sm120_profile_args
 
             validate_sm120_profile_args(self)
+        if self.qwen_exo_sm121_dense_int8:
+            from qwen_exo_booster.sm121_dense_profile import validate_sm121_dense_profile_args
+
+            validate_sm121_dense_profile_args(self)
         if self.qwen_exo_moe_top_k is not None and not self.enable_qwen_exo:
             raise ValueError("--qwen-exo-moe-top-k requires --enable-qwen-exo")
         if self.qwen_exo_moe_extra_experts < 0:
@@ -4027,8 +4044,8 @@ class ServerArgs:
             raise ValueError("QWEN-EXO max output tokens must be positive")
         if self.qwen_exo_max_reasoning_tokens < 1:
             raise ValueError("QWEN-EXO max reasoning tokens must be positive")
-        if self.qwen_exo_reasoning_mode not in ("fixed", "dynamic"):
-            raise ValueError("qwen_exo_reasoning_mode must be fixed or dynamic")
+        if self.qwen_exo_reasoning_mode not in ("fixed", "dynamic", "unlimited"):
+            raise ValueError("qwen_exo_reasoning_mode must be fixed, dynamic or unlimited")
         if type(self.qwen_exo_force_auto_reasoning) is not bool:
             raise ValueError("qwen_exo_force_auto_reasoning must be a boolean")
         if type(self.qwen_exo_reasoning_session_once) is not bool:

@@ -31,7 +31,7 @@ def attention_projection_targets(config, layer_types: Sequence[str]) -> list[str
     targets = []
     for layer in range(first, last + 1):
         kind = layer_types[layer]
-        if kind in ("full_attention", "qwen_sparse_attention"):
+        if kind in ("full_attention", "qwen_sparse_attention", "indexed_attention"):
             owner, projections = "self_attn", _ATTENTION_PROJECTIONS
         elif kind == "linear_attention":
             owner, projections = "linear_attn", _GDN_PROJECTIONS

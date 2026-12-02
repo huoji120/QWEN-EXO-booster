@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import torch
 
 from sglang.jit_kernel.utils import cache_once, load_jit
+from qwen_exo_booster.sm121_candidates import sm121_persistent_moe_enabled
 
 
 @cache_once
@@ -99,6 +100,18 @@ def _scratch(device):
     return scratch
 
 
+def persistent_moe_enabled(device, *, sm120_fast=False):
+    """Keep marked SM120 and independently opted-in SM121 dispatch separate."""
+    if torch.device(device).type != "cuda":
+        return False
+    if not sm120_fast and not sm121_persistent_moe_enabled():
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    return (capability == (12, 0) and sm120_fast) or (
+        capability == (12, 1) and sm121_persistent_moe_enabled()
+    )
+
+
 def supports_persistent_moe(hidden_states, ids, weights, quant, config):
     """Metadata-only guard; every declined shape retains native W4A16 Marlin."""
     if not (
@@ -108,6 +121,7 @@ def supports_persistent_moe(hidden_states, ids, weights, quant, config):
         and 1 <= hidden_states.shape[0] <= 8
         and hidden_states.shape[1] == 2560
         and config.is_gated
+        and config.num_fused_shared_experts in (None, 0)
         and config.activation == "silu"
         and config.gemm1_alpha is None
         and not config.apply_router_weight_on_input
@@ -146,7 +160,7 @@ def supports_persistent_moe(hidden_states, ids, weights, quant, config):
         t is not None and t.shape == shape and t.dtype == dtype
         and t.device == hidden_states.device and t.is_contiguous()
         for t, shape, dtype in tensors
-    ) and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
+    ) and persistent_moe_enabled(hidden_states.device, sm120_fast=True)
 
 
 def persistent_moe(hidden_states, ids, weights, quant, *, scratch=None, out=None):

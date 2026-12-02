@@ -121,6 +121,8 @@ Responses 的思考预算截断独立于 Observer 和外部记忆工具；它限
 
 未开启强制自动预算时，托管设置 `default_enable_thinking` 控制未显式指定时是否思考，显式请求设置优先；`default_preserve_thinking` 控制模板是否保留历史 assistant 思考。保留历史不会恢复客户端未发送的 THINK，客户端仍须提供历史推理。
 
+`--qwen-exo-reasoning-mode unlimited`（托管设置同名下划线键）关闭外部 Responses 请求的独立 THINK 硬预算、自动选档及预算关联的思考塑形，不向调度器下发 reasoning cutoff。它保留默认/显式 THINK 开关和客户端 effort 的模板语义；自然 `</think>` 仍正常结束思考。请求总输出 token 上限、上下文容量和内部后台任务预算不变，因此不是无限上下文或无限总输出。其他模式下的默认及五档数值预算继续有效；`0` 不作为无限预算哨兵。
+
 #### 五档思考预算与动态模式
 
 `POST /v1/responses` 可用 `reasoning: {"effort": "xhigh"}` 指定档位。参考启动模板默认关闭强制自动选档，尊重客户端的显式 effort（包括 `none`），默认开启 THINK 并保留客户端提供的历史思考。模板五档最大**生成思考 token** 均为 8192；以下不是独立 CLI／配置类的默认值：
@@ -154,6 +156,10 @@ Responses 在单次请求内复用同一份已渲染文本、相同编码选项�
 此前单回合交替的一次三轮 64K 冷 prefill 与 512-token 生成重叠实验中，最长流式停顿中位数从 5.56 秒降至 1.46 秒，生成总耗时从 14.92 秒降至 10.50 秒；冷请求耗时从 5.93 秒增至 6.36 秒。该历史数据不是当前 8 回合窗口的测量。两侧均使用相同输入哈希、MTP/Graph 配置和输出上限，冷请求缓存为 0，后续热请求均命中 61440 tokens；测试期间生产流量仍可进入，因此这是该批样本的调度权衡，不是全负载性能保证或 GPU 算子加速倍率。
 
 原生单卡 Flash-Next 的 target-only 打分与 MTP 生成在安全 forward 边界轮转：同优先级的另一通道不必等待长生成结束。切换前提交 overlap 结果并同步 forward stream，停放原 batch 与 KV/GDN/PLE/请求槽；准入仍计算停放请求、剩余输出和下一轮 decode 的内存需求，不以回收长生成状态换取打分执行。资源不足时继续原生成；不混合两种执行模式。此路径不适用于多卡、PP/DP/CP、disaggregation、LoRA、HiSparse、hybrid-SWA、DLLM、PD multiplexing 或 decode offload。
+
+待训练结束后验证的本地候选：同优先级 target-only 长打分不再绕过上述 decode 窗口，每个打分 chunk 后允许最多8个 MTP decode 回合，再继续打分；更高优先级、取消/超时及无可运行 decoder 时保留原切换行为。仍是同一模型实例的分块交错与多请求批处理，不是在两个 CUDA stream 上同时复用 Graph 静态缓冲。未启用 `mixed_chunk` 或 PD multiplexing，未改动现有 MTP、LoRA、精确拒绝采样及形状安全回退。
+
+同一候选把参考启动器的 decode Graph 默认上限扩展到10请求，并为1–10的小规模上限生成连续精确桶，避免9请求补齐到10；显式 `QWEN_EXO_CUDA_GRAPH_MAX_BS` 仍有效，`QWEN_EXO_CUDA_GRAPH_BS_DECODE` 可指定空格分隔的正整数桶。较大上限仍沿用 SGLang 稀疏桶。增加 Graph 可能增加启动耗时与显存，因此尚未部署，也没有宣称吞吐或延迟提升；回归与真实多路验收均待当前训练结束后执行。joint-A／INT8 的小行数限制和 breakable prefill 单请求限制保持不变，不能把扩大 Graph 桶当作扩大这些内核的适用范围。
 
 `/v1/systemone` 在读取完整请求体后监听客户端断开，取消并等待该请求的评分、子任务和预留资源清理；正在等待准入的任务不会在调用方离开后继续派发。正常完成、断连和 handler 取消的竞态都等待 parent 清理结束，不取消其他请求。
 
@@ -273,6 +279,8 @@ Flash-Next 原生中层训练检查点使用独立的 `qwen_exo_native_mid_lora`
 
 原生 adapter 为显式可选：加载后的外层配置没有 `qwen_exo_native_mid_lora` 时，不访问本地 adapter profile，普通 Hugging Face 模型 ID 保持可用；字段存在但格式无效、缺少 QWEN-EXO 隔离或磁盘声明消失时明确拒绝。
 
+`QWEN_EXO_NATIVE_LORA_MULTIPLIER` 控制原生 LoRA 的统一推理倍率，默认 `1.0`，只接受有限的 `0 < s <= 2`。主模型安装适配器前，将所有 Shared、Routed、QSA/GDN 的 FP32 B 张量复制并乘以 s；A、原始 adapter 文件和 alpha/r 元数据保持不变，报告中的 `inference_multiplier` 标明实际值。倍率在普通／融合路径及 CUDA Graph 打包前固定，必须重启生效，不能热改或沿用旧 KV/GDN 状态；draft 模型不安装该 adapter。数学上对应 s·(alpha/r)BA，但 FP32 B 缩放发生在 BF16 残差舍入前，不保证与舍入后乘 s 逐位相同。该参数不会自行恢复默认值；效果须另做同检查点对照，健康检查不代表质量提升。
+
 测试模型本身时，可在启动环境设置 `QWEN_EXO_MEMORY_ENABLED=0` 后重启，临时关闭服务端记忆工具、提示／人格／Cognition 注入、记忆 GDN 初始化、自动反思／摘要／dream 和压缩服务。默认 `1`；仅接受 `0`/`1`。该开关不关闭 QWEN-EXO 运行时、固定 LoRA、普通会话历史或正常前缀缓存，客户端工具仍可调用；管理接口和已有记忆文件保留。`/qwen-exo/status` 的 `memory_enabled` 与各服务状态反映实际生效值，持久化服务配置仍保留恢复时的偏好。改回 `1` 并重启即可恢复；开关不是热切换，A/B 测试请新开会话，客户端已发送的旧记忆文本不会被自动删除。
 
 `SGLANG_ENABLE_QSA_COMPACT_PREFILL=1` 启用小 query／长 NVFP4 prefix 的选中 KV 并集 staging；`SGLANG_ENABLE_QSA_DENSE_PREFILL=1` 启用完整因果选集下的 dense FlashAttention。不满足条件时保持原 sparse 路径，开关开启不代表每个请求都命中。当前 SM120 FA4 安装还需要 cp.async kernel 的 `use_tma_O=False`、256 维 Q/K/V 使用不超 99 KiB 的 tile，并关闭不兼容的 packed-GQA ragged epilogue。依赖修复位于安装环境的 `flash_attn/cute/flash_fwd.py` 与 `interface.py`，不在仓库源码树内；重新安装依赖后必须重新验证。GPU 检查应覆盖非单位 NVFP4 scale、host/GPU 混合 KV、prefix 因果边界和 compact scratch 复用；组件通过不等于端到端提速证明。
@@ -315,7 +323,7 @@ QSA 仅接收无 padding、无缓存的完整因果窗口；非因果／非连�
 
 `prepare_mid_lora_self_think.py --profile PROFILE --source REPAIRED_JSONL --output PRIVATE_DATA` 用真实 tokenizer/Jinja 为每个 assistant 目标保留完整因果前缀，去掉源 assistant Think，先预留完整答案与边界，再分配 Think 预算；总长度不超过 32768，不截断标准答案，不拼接脱离上下文的工具结果。任务根分组隔离 train/heldout；超长样本明确排除，实验采样上限不会截短完整准备索引。`--verify-only --output PRIVATE_RECEIPT` 是不占 GPU 的模板、答案隔离、mask 和边界检查。
 
-针对已有推理轨迹的完整上下文 SFT，Python 准备接口 `prepare_example(..., preserve_history_reasoning=True)` 可显式保留当前目标之前的原始文本思考及全部工具结果；当前目标的原始 Think 仍由 supplied cache 单独监督，未来消息不进入输入。默认清理策略和 32768 预算不变；只有该完整历史模式可显式准备至 131072，超预算目标保留在排除记录，不以隐藏正文或截断凑合。数据范围变更通过显式 dataset transfer 保留父 checkpoint 的 Adam/RNG，并重置新数据游标。
+针对已有推理轨迹的完整上下文 SFT，Python 准备接口 `prepare_example(..., preserve_history_reasoning=True)` 可显式保留当前目标之前的原始文本思考及全部工具结果；当前目标的原始 Think 仍由 supplied cache 单独监督，未来消息不进入输入。默认清理策略和 32768 预算不变；完整历史模式可显式准备至 262144，超预算目标保留在排除记录，不隐藏正文或截断凑合。准备上限不改变原单设备训练器的 131072 上限，也不证明 GPU 容量。数据范围变更需显式 dataset transfer，保留父 Adam/RNG，重置新数据游标。
 
 `run_mid_lora_experiment.py` 提供 `--mode verify-cpu|capacity|experiment`。真实 GPU 需要 `--authorize-gpu`，优化器更新还需要 `--authorize-training --data PREPARED_JSONL`。实验从同一零 adapter 比较底座、空 Think 的答案 SFT、自生成 Think 的答案 SFT；两种训练使用相同模板、相同接受样本和相同更新数。生成函数只接收问题 token，按当前 adapter 每样本重新生成 Think；未闭合或越界的 Think 被拒绝。重放时问题和 Think 的 labels 为 `-100`，但整个 suffix 的 Think 计算保持 autograd，使答案 loss 可经过其状态回传。普通反向不穿过离散采样；没有 GRPO、Think token loss 或线上 adapter 接入。
 
@@ -324,6 +332,72 @@ QSA 仅接收无 padding、无缓存的完整因果窗口；非因果／非连�
 真实 RTX PRO 6000 96GB 上，完整 shared32＋routed4 v5 adapter 的 65536-token／2048-supervised-token SFT 容量检查已完成前向、反向、测试更新及精确 Adam/RNG 保存重载：单层 checkpoint＋CPU 卸载、query chunk128、packed cache1024MiB，峰值已分配约65.3GiB。两层一组的64K重计算曾 OOM，因此不能把更大的分组当作更省显存；128K尚未完成容量验收。GPU attention 回归7项和完整4K原生重复/分块对照通过既定门槛；loss一致，梯度存在原生重复本身也有的浮点噪声，不宣称逐位一致。实现固定 CUDA BF16 efficient-SDPA 前向及其已测舍入边界，完整历史仍参与梯度；内存有界不等于计算量变成线性，也不等于真实任务效果提升。
 
 持续训练的 CPU 激活卸载使用 pageable 内存（`save_on_cpu(pin_memory=False)`）。锁页分配器会跨不同序列长度缓存大块内存：实测旧路径在样本间保留的共享/锁页驻留量从64GiB增长至107.5GiB，不能用单次容量通过证明长期稳定。隔离 GPU 对照确认 pageable 卸载保留相同 loss、梯度及一次 Adam 更新，并避免该锁页缓存累积；代价是同步拷贝可能变慢。诊断需同时记录进程 RSS/匿名/共享内存、cgroup 事件、训练阶段和已提交检查点；`-9` 只证明 SIGKILL，零 cgroup OOM 计数不能判定外部信号发送者。监控心跳不是训练进度，不应盲目循环重启。
+
+四节点入口 `scripts/qwen_exo/run_native_pipeline.py` 通过每节点 `torchrun` 和服务端 `launch_spark_pipeline.py` 启动 Ulysses CP4＋ZeRO-1，不再按层轮流执行单样本 PP4。四节点同时处理不同 token 分片；QSA、GDN 经 NCCL all-to-all 转为部分 heads 的完整因果序列，再转回 token 分片。GDN 卷积也在完整序列的对应 Q/K/V 通道上执行，避免时间 halo 反向合并已舍入 BF16 梯度。前16层 no-grad，16–31层完整 v6 LoRA，后续冻结层仍执行输入反向；不截断历史、不拆成四次64K更新。参数梯度按全序列目标求和而非按节点数平均，规范参数名的 Adam 所有者保留年龄、RNG 和游标。各节点持久化后 rank0 才发布 `COMPLETE.json`；普通恢复使用本地 shard，显式数据切换前 coordinator 收齐校验全部 shard。`--sample-order` 及摘要绑定目标顺序，禁止重排已完成目标。
+
+GB10 主机本地 FLA autotune 曾导致相同输入的 GDN 输出不同。训练和单机验收统一使用版本/源码绑定的 `deterministic_fla_kernels()`，每次按实际 shape 执行原 pruning，以固定规则选择有效配置，不读计时 winner、不在编译失败后本地换配置；不修改 installed FLA 或底座。`verify_native_pipeline.py reference --context-partitions 4` 仍在单机计算完整序列 attention，同时匹配 token-local 投影、逐头 QSA backward 和跨分片下一 token 的 CE 投影分组，以分离 GEMM 分组差异与通信/梯度错误；默认1保留未分组串行参考。比较覆盖同输入、同父检查点的 loss、全部活动梯度及下一步权重，只有前向一致不能放行。capacity 模式执行真实前后向和丢弃的 Adam 更新，不发布续训检查点；262144 配置上限不代表实际长序列验收。
+
+当前固定运行时和分区图下，梯度 bucket 经标准 NCCL gather 到 Adam owner，再按 rank3→2→1→0 执行 FP32 加法；owner 复用至多128MiB的接收 scratch，避免 collective SUM 自由结合造成末位差异。检查点绑定 `context_gradient_reduction=descending_rank_fp32`，不允许恢复时静默切换求和策略。真实四机256-token验收中，49,400个参数、14,108个活动梯度、loss及梯度范数全部零数值差；这不是256K容量或训练效果证明。
+
+训练 QSA 的确定性反向将 dK/dV 外积直接融合进有序行累加，不再物化每个 head 的 `[B,C,S,D]` FP32 临时张量；乘法和逐次加法分别舍入，禁止 FMA，保持 chunk／occurrence 次序、BF16 边界和 KV head 梯度规约。原 `add_rows_` 保留为物化对照。冻结线性层仅在 CUDA、连续 BF16、无梯度执行上下文下复用每调用独占的128行 FP32 输入缓冲；GEMM 运算符、128行及尾块形状不变，直接转换写入最终输出。可微调用保持原路径，不缓存整份 FP32 权重或跨调用 scratch。GB10 组件交替 A/B 中，所测 QSA 外积＋累加约快1.88–2.73倍并省去约256MiB临时分配，冻结投影前反向约快1.02–1.12倍，均数值一致；这些不是完整训练步的加速倍数。
+
+正式续训可显式启用 `--training-qsa-cache-mib 192 --training-qsa-reuse-kv`：每层 checkpoint 只缓存压缩块选择，反向按已验证的 head 来源复用只读 K/V gather，并成对执行保持原顺序的 dK/dV 累加；不共享各 head 的梯度。保留原前向时，不启用 `--training-qsa-topk` 或 `--training-qsa-trim-future`。`guarded_backward` 切换使用独立的 `guard_pending` 回执与 `--training-first-update-witness`／`--training-first-update-witness-sha256`，绑定同父检查点、同输入及既有基准；首个正式更新在四节点核对前向、全部梯度、下一步 Adam/RNG 后才发布 `COMPLETE.json`，通过后同进程继续。它不是预先通过的完整数值验收，失败也不会发布未通过的更新。
+
+一次真实176,175-token同起点对照中，该原前向配置的正式更新与基准四个 owner shard 及 `COMPLETE.json` 字节摘要完全一致；前向／反向／更新计时由2399.53秒降至1804.04秒（约1.33倍，耗时减少24.8%），其中反向由1590.43秒降至956.58秒。计时不含检查点写盘及更新后的首步状态核验；仅代表该固定运行时的一个完整样本，不代表全部样本或训练质量收益。检查只输出哈希和数值统计，不查看或展示训练正文。
+
+`prepare_pipeline_continuation.py` 以原始目标坐标恢复真实长历史，不填充；当前原 Think/答案监督、历史 masked、完整工具单元边界不变。`run_spark_continuation.py` 需源码/数据/父检查点绑定的严格验收回执，支持容量失败有限回退和一次额外完整重放，不对身份/数值错误回退、不自动部署。私有运行目录 `STOP` 停当前及后续，`NO_REPLAY` 只取消未来额外轮；最新 checkpoint 损坏时不允许选旧 checkpoint 重做已提交目标。
+
+worker 通过 `--precomputed-think-sha256` 绑定选定的固定 Think cache，显式切换数据也必须匹配该摘要；仅文件结构有效不足以放行。失败或停止状态重启时，若最后一次已启动尝试尚未记账，先校验最新 `COMPLETE.json` 及四个 owner shard、更新真实游标，再保留终止状态退出；不因主机观察失败而丢失已提交进度或自动重训。
+
+`prepare_ordered_supplied_corpus.py` 用显式文件清单及 SHA 按文件、JSONL 物理行、assistant 时序准备 supplied Think＋回答监督。工具定义参与原生模板；不同轨迹中相同的目标保留各自来源身份，不做全局去重、不生成 Think、不截断历史。实际 lazy loader 验证 prepared/cache/profile 后才发布完整回执及连续 `order.json`；失败只报告固定原因码和坐标，不输出正文。每个 assistant 仍是一次更新，同一轨迹的所有目标连续训练完再进入下一条，不改成整条轨迹合并 loss 的新目标。
+
+`run_spark_ordered_corpus.py` 将一次新数据集接在指定父批次之后：等待父控制器成功、独立 monitor 的完整终检及四份 owner 检查点，再以 `--transfer-dataset` 继承最新权重、Adam/RNG，只重置新数据游标。新源码快照必须保留已验收训练文件的原字节，只增加准备/控制/监控文件；沿用原前向 cache192＋K/V 反向复用。`--prepare-only` 固化计划，`--authorize-run --plan-sha256` 启动服务端等待任务，独立 `--monitor` 验证首次迁移和最终完整单遍。等待时不启动 GPU worker，STOP/NO_REPLAY、父批次失败或摘要变化均阻止接续；失败先核对最新提交，不自动重放。仅新 run 的已提交 payload 执行保留最近10份、每100步及首末检查点的策略：先核验更新的四份 owner 和待删除文件摘要，始终保留 COMPLETE 元数据，不清理历史父断点。
+
+`prepare_expanded_pipeline_layers.py` 可将已提交的四 owner 原生 v6 检查点从16–31层扩到16–47层：保留49,400个旧 A/B 张量、按名称映射的 Adam、参数年龄、各 rank RNG 和数据游标；新增49,400个张量使用确定性 A、零 B／动量／step0。循环四层 owner 分配保留旧参数所有者，新增参数出生时间为父 Adam session step。迁移先核对全部物理 shard，再独立校验新绑定 pair 和分布式检查点；CPU 迁移成功不等于 GPU 数值或最长输入容量通过。
+
+`run_spark_expanded_continuation.py` 区分不可变训练源与单独固定 SHA 的 operations bundle，固定顺序为当前批次余量、同数据同顺序的一次完整 epoch 重放、已准备的 FIX 逐轨迹单遍。`--restart-dataset-epoch` 与 `--transfer-dataset` 互斥；前者只在同数据／同顺序恢复中重置 epoch 游标，保留权重、Adam/RNG 和年龄。每个阶段均须独立四 owner 终检才进入下一阶段。
+
+用户取消额外重放时，`run_spark_direct_fix.py` 使用独立 SHA 绑定的取消回执和新运行目录，保留旧计划／STOP／claim。启动前确认重放的全部 owner 已退出且没有任何已发布更新，并验证7460检查点及原批次独立终检；若重放已有提交则拒绝隐式回退。随后只执行一次有序 FIX 数据迁移，保留 Adam/RNG，终点10097，不经过重放阶段。复用已有独立监控、有限 OOM 策略和检查点保留；OOM 后只有尚未提交新数据更新时才重新执行 transfer，已有提交则按实际新数据游标续训。
+
+直接 FIX 的独占 claim 绑定前序 `COMPLETE.json` 摘要和 FIX 阶段，而非取消回执的序列化字节；同一前序检查点不能通过重排 JSON 再启动一次。校验后的实际 selection 必须与计划的2637个目标一致，避免只训练扩大的语料前缀。OOM 分类从 coordinator 读取四个 launcher 日志，owner 的 failure/cgroup 证据仍在各自节点读取。
+
+经明确授权，`supervise_spark_expanded_training.py` 在健康时仅观察，OOM 恢复只接受 CUDA OOM 或身份绑定的 owner cgroup OOM 证据，拒绝把普通 `-9`、非有限值或检查点损坏当内存不足。有限策略依次为 query chunk128→64→32，再将末层47→43→39→35→31；`prepare_pipeline_oom_recovery.py` 保留最新游标和剩余参数的完整 Adam/RNG，原检查点归档保留被移除层，不截断样本或声称数值等价。每次恢复使用新计划、源码摘要和运行目录，首个真实恢复更新及最终更新核对四 owner；不为健康训练重复加载模型。元数据读取上限为128MiB，以容纳98,800叶子的检查点，仍拒绝超界输入。已知控制器元数据上限故障只能通过显式 SHA 绑定修复授权从最新完整提交接续，不伪装为 OOM，旧 claim 和失败记录均保留。
+
+DGX Spark 隔离评测入口为 `scripts/qwen_exo/serve_dgx_eval.py`：使用无 PRO6000 SM120 标记的原始基座和完整 native LoRA，保留 EAGLE 3/1/4、精确拒绝采样、FP8 KV、Marlin 非适配专家、原生 routed-LoRA 和 decode CUDA Graph。SM121 的 QSA decode 使用 FlashInfer 明确支持的 XQA 自动后端，稀疏 prefill 采用 SM12x 共享内存安全 tile；不解除188-SM persistent HC 的硬件保护。入口关闭全部外部记忆、THINK 词语压制和结束思考偏置，但仍允许模型生成 THINK。`--prepare-only` 只解析配置、不申请 GPU或创建runtime目录；正式启动先检查目录可写和独立密钥注册表。API key 使用 `ApiKeyStore.create` 签发，不能只设置静态 `--api-key` 就假设动态注册表会接受它。
+
+SM121 dense INT8 profile 启用时，scheduler 和 model runner 在任何磁盘、分布式、tensor 或 IPC 在线权重更新副作用之前明确拒绝；该保护不依赖 draft map 或 head-TP。更换检查点须重启并一起重建 INT8 权重及 scales，不能把 BF16 数据直接复制进既有 INT8 storage。
+
+GB10 优化保持显式启用。`--sm121-kernel-candidates`（shell 为 `DGX_EVAL_SM121_KERNEL_CANDIDATES=1`）开放1024行 BF16 HC prefill、1–8行 LoRA joint-A，以及 native residual 的 GDN LoRA epilogue。额外的 `--sm121-joint-a-prefill` / `DGX_EVAL_JOINT_A_PREFILL=1` 为128–1024行启用联合 A，保留逐 rank8 的 B 投影、加法顺序和 BF16 边界，但明确允许 FP32 舍入差异。实际7379全部124个相关投影、边界与三种输入幅度共877组通过：最大 FP32 绝对差2.3842e-7，最终 BF16 相对L2最大1.3636e-5；不是整模型逐位一致证明。原SM120门槛不变，额外 hooks 或不支持的设备/形状仍用标准路径，不解除188-SM HC保护。
+
+`--draft-vocab-map FILE`（shell 为 `DGX_EVAL_DRAFT_VOCAB_MAP`）默认使用独立 BF16 草稿 head，只计算所选词表行；target head 和 draft logits/q 的 target-ID 坐标仍完整，保持 classic p/q exact rejection sampling。`prepare_draft_vocab_map.py --rebind-map OLD_MAP --model-path PROFILE --output NEW_MAP` 要求 tokenizer 字节哈希及维度一致，并保留来源链。7379 map 为97,800/248,320行，默认额外 BF16 权重约477.5MiB；GPU 检查覆盖换输入 Graph 和 map 外 target residual，行数减少不等于整体加速比例。
+
+进一步独立开关为 `--sm121-persistent-moe` / `DGX_EVAL_PERSISTENT_MOE=1`（仅无 adapter 专家、1–8物理行，按实际occupancy调度、Graph私有arena）及 `--routed-finish-fusion` / `DGX_EVAL_ROUTED_FINISH_FUSION=1`（native routed 的 M≤4 split finish＋activation，保持各 FP32/BF16 边界）。7379已通过 persistent 的9项/55子用例及 routed 的20组实际适配器对照。`--mtp-steps` 的验证宽度为 steps+1，启动前必须小于等于模型 `indexer_compress_ratio`；当前ratio4不支持width8，不能仅删掉后端guard跨越候选环边界。
+
+`build_sm121_dense_profile.py` 生成独立 `qwen_exo_sm121_dense_int8` 模型配置：原始权重、完整7379 adapter和PLE不改写，运行时仅将白名单 main dense/head 转为G128 INT8；这与原BF16模型精度不同，不启用PRO6000整套SM120配置或INT8 HC。SM121的M1–32使用单次launch的≤8行MMA分块；SM120仍限制M1–8。128–1024行、输出宽度1280–32768的合适形状用融合解量化prefill，省去中间BF16权重矩阵；小通道、巨大head及大M窄输出保留cuBLAS。tile由离线105组真实权重对照确定，线上不自动调参。
+
+`--sm121-draft-int8` / `DGX_EVAL_DRAFT_INT8=1` 必须搭配独立INT8配置与草稿词表：直接复制已量化target head的所选q/scale，不再次量化、不保存所选BF16副本，不改target head或classic p/q拒绝采样。97,800行的权重与scale驻留从500,736,000降至254,280,000字节；1–4行组件实测2.1–2.7倍，不能视作整机提速。实际GPU验收覆盖源权重不变、换输入Graph及词表外target residual；较大草稿批次不承诺加速。
+
+原BF16目标模型阶段的回环对照采用同一权重、温度0、292输出token、每种输入3轮：60-token短输入的流式区间近似解码率中位数由36.27升至43.53t/s，TTFT由0.597降至0.467s；6607-token输入TTFT由19.839降至19.495s。这是INT8配置切换前的记录，并未达到单路100t/s；不把多路合计或GPU算子时间冒充单请求吞吐。分阶段 Torch profiler 导出后发生析构段错误，后续验收使用不带profiler的干净重启。
+
+后续独立INT8配置的同请求、同输出哈希对照：本轮执行优化将短输入解码中位数52.72→55.01t/s（约4.3%），6607-token输入TTFT20.073→19.654s，长输入后的解码51.73→54.26t/s。每项3轮、292输出token；仍未达到100t/s，不以组件倍率推算整机收益。最终源通过98项CPU/125子用例、10项GPU回归、8项短请求/工具及2项长上下文合成检查，并重新验证公网四路请求、默认THINK和真实`response.completed`；这些不是完整下游评测质量证明。
+
+后续候选默认关闭。`run_isolated_mtp_sweep.py` 默认只生成计划，用同一输入对照 MTP 步数 1/2/3 和全词表/指定草稿词表；不修改在线服务。`--ple-raw-cache-mib` 控制每个 PLE reader 的行缓存（最多 4096 行）；热页下重复读取有收益，高未命中率可能更慢。`--ple-mmap-advice random` 是单独的 Linux 随机访问提示，未证明能改善线上延迟。`--sm121-breakable-prefill` 仅为符合条件的单请求 1024-token 块启用分段 Graph，不能据此推断模型级 KV/GDN/PLE 等价。MoE 的 `--native-routed-input-reuse` 在组件对照中没有稳定收益；`--native-routed-tensorcore` 改变累加顺序且实测更慢，两者均不建议随重启启用。当前原生 LoRA/INT8/PLE/草稿头组合仍仅支持 TP1/EP1。
+
+`--native-routed-grouped-gemm`（`DGX_EVAL_ROUTED_GROUPED_GEMM=1`）按专家与原槽次序稳定分组。在 SM121、M64–1024 下，16 行 tile 内至少有 8 条有效路由才使用 BF16 矩阵乘法；稀疏尾组保留原投影。稳定次序避免同一路由在不同累加方式之间漂移。7379 的第 16、31 层实测：M1024 均匀路由约 2.58 倍，集中到 16 个专家时约 3.79 倍，M64 均匀约 0.97 倍。这里是含分组开销的算子速度，不是整机解码速度。累加非逐位等价；单请求 MTP 的 2–4 行验证仍走原路径。验收工具为 `verify_gb10_grouped_gemm.py`。
+
+同一 GB10/7379 对同一组输入分别测 MTP 1、2、3 步，以及 3 步加分组 GEMM。每种配置测试短计数、短代码和约 6.7K token 的长输入，各三次，全部未命中前缀缓存。3 步的计数解码中位数为 54.89 tokens/s，1/2 步为 35.66/45.69；代码样本 2/3 步接近。分组把长输入首字中位数 20.72s 降至 9.86s，但后续解码约 53 tokens/s 不变。36 次测量的匹配输出哈希一致；代码样本上限 128 token，不是完整任务质量验收。默认保持 MTP3、分组关闭，不承诺单路 100。
+
+7379 四副本最终部署显式开启分组 GEMM，保留 MTP3、mmap PLE 和原适配器；CLI 的默认值不变。滚动维护通过池数据库的 `draining` 序号阻止新提交，已绑定请求不会被改投别的模型。SQLite 保留归属，不保存模型进程中的 Responses 历史；后端重启或历史过期后，旧 `previous_response_id` 可能返回 404。训练占用全部 GPU 时保留入口并返回 503，不伪造推理结果。
+
+已暂停的截断目标补训使用 `resume_spark_truncated_replay.py`：首先在已准入的 `root/source` **之外**以 `--prepare-only` 绑定原计划和最新 `COMPLETE` 两个 SHA256、验证四个实际 owner 与原 89 项次序。再用新计划 SHA 和 `--authorize-run` 运行，保留旧 STOP 与失败回执；同数据集不设置 `--transfer-dataset`，从 7379/游标 8 只做 81 个新更新，到 7460/89 即停。`monitor_spark_replay.py` 可独立运行到终点：`monitor/status.json` 报进展，`final.json` 仅在四个 rank 的连续提交、Adam 年龄及全部最终分片校验通过后写入，错误写 `failure.json`。不得将启动回执当成训练完成。
+
+**GB10 并发与单请求分开部署。** `scripts/qwen_exo/serve_dgx_replica_pool.py` 只监听回环，按实际在途请求把独立任务分给 2–4 个相同模型副本。保留 `--primary` / `--secondary` 为固定序号 0/1；可重复添加至多两个 `--additional URL`，依次成为序号 2/3。SQLite 原双副本 ownership 表自动在同一事务内迁移，保留原认证身份与响应/缓存归属；端点按序号持久保存，只能追加，扩容后不能删除、替换或重排已有端点。每个副本有独立 runtime 和四个请求槽；`previous_response_id` 与 `prompt_cache_key` 按认证身份持久绑定。副本不可用时新请求可选健康副本；已有会话不迁移，不重放已发请求。公网仍使用原 `/dgx-eval/v1`。多条独立请求的合计 tokens/s 不是单路解码速度。
+
+**PLE 放置**：`DGX_EVAL_PLE_PLACEMENT=mmap` 是默认磁盘模式；`gpu` 常驻原始 FP8 行与原始 FP32 行 scale；`sharded` 可让模型机不驻留表，由一台或两台专用 GPU 按行归属查表。后两者要求 `DGX_EVAL_PLE_MANIFEST_SHA256`。`gpu` 的 `DGX_EVAL_PLE_GPU_MIN_FREE_GIB` 默认 8；真实表载荷 52,480,251,904 字节，GB10 统一内存还要容纳模型、KV 和临时分配。不要把空卡的整表测试当作与完整模型共存的容量证明。分片另需 `DGX_EVAL_PLE_SHARDED_CONFIG`、配置 SHA256 和显式只读私有目录映射；在指定私网使用 `python -m qwen_exo_booster.ple_sharded_worker`，专用密钥文件权限 0600。启动验证并加载后查表不读分片文件，结果通过带认证的 TCP/CPU 中转（非 GPUDirect、非加密公网协议）。完整配置与有限验证命令见 `scripts/qwen_exo/run_gb10_ple_placement_gate.py`。`verify_gb10_head_tp.py` 单独测量跨机输出词表分区；这不等于整模型 TP，不能用组件或查表速度承诺单路 100 tokens/s。
+
+`prepare_dgx_eval_profile.py` 从完整四分片 checkpoint 重组 adapter，基座权重保持同 inode；运行它时 base/output 必须处于同一可硬链接的文件系统挂载，不能改用逃逸 profile 目录的 symlink。`run_dgx_eval_server.sh` 保留训练基座和 PLE 的绝对路径、独立 runtime 与缓存；`run_dgx_eval_tunnel.sh` 仅建立回环反向 SSH 转发。两个 user systemd unit 独立托管，推理启动失败不自动恢复训练；训练恢复必须依据暂停回执和最新 COMPLETE，不能从旧游标重训。`dgx_eval_nginx.locations.conf` 包含在现有 HTTPS server 内，将 `/dgx-eval/v1/{models,chat/completions,responses}` 转到专用回环端口，其他评测路径404；沿用主server的认证头规范化、HTTP/1.1与无缓冲SSE。密钥和公网地址不写入源码。
+
+需要只补训旧64K截断样本时，`run_spark_truncated_replay.py` 从原64K数据的 `removed_message_indices` 选择目标，而不是按当前长度或当前进度猜测。先用当前任务目录的 `NO_REPLAY` 取消原全量追加，再通过独立目录的 `--prepare-only` 生成并分发完整256K历史子集，使用返回的 `--plan-sha256 --detach` 启动等待任务。它不停止当前训练，只在父任务成功完成且最终四个 checkpoint shard 校验通过后接续最新 Adam/RNG，子集仅训练一次。当前数据筛出89个旧截断目标、排除99个未截断目标；所选完整版本均无历史裁剪。该补训任务不向128K/64K回退；容量失败保留已提交进度并停止，避免再次用截断样本补训。父任务失败、来源变化或重复启动均拒绝执行。
 
 训练分支仅支持 `--arms self_think_sft`，或按 `self_think_sft ordinary_sft` 顺序执行匹配对照；单独 ordinary 或倒序配置会在模型分配前拒绝，避免使用尚未产生的接受样本集合。
 
@@ -425,7 +499,7 @@ CUDA 生成与训练现在共用 cache-aware chunked QSA：全量 `[B,1,N,N]` �
 | 容量 | TP=1，context=262144，mem-fraction=0.95，max-running=10 |
 | 调度与状态 | prefill=32768，chunk=1024，Mamba 槽=64 |
 | KV／PLE | FP8 `fp8_e4m3`，GPU-first Host KV 上限=1300032，磁盘 PLE=`mmap` |
-| 执行 | FlashInfer attention／sampling，decode full Graph batch 1–6，prefill eager |
+| 执行 | FlashInfer attention／sampling，decode full Graph 默认 batch 1–10（本地候选待验证），prefill eager |
 | 模型数值契约 | 已标记的 **MAIN 模型**派生 SM120、Marlin、EAGLE 3/1/4、exact RS／threshold=1 |
 | 生成 | output=32768，默认 THINK／保留历史开启，默认及五档思考预算=8192；不强制自动选档 |
 | 思考塑形 | suppress=512／strength=5，landing=0.75／bias=8 |

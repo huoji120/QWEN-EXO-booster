@@ -17,12 +17,22 @@ tiled BN8, including their final partial chunk. Auto ignores projection_bn;
 all variants require four warps. Dispatch is call-local and chosen before scratch
 allocation. Split-K scratch is bounded by the existing token chunk and reused
 by gate/up/down within that chunk.
+
+An independent explicit SM121 Tensor Core experiment may override ``auto``.
+Unlike the strict variants above it changes base summation order; it retains
+BF16-decoded weights and the original adapter/activation/route boundaries.
+It is default-off and requires separate numerical acceptance before deployment.
 """
 from functools import lru_cache
 import weakref
 
 import torch
 import torch.nn.functional as F
+
+from qwen_exo_booster.sm121_candidates import (
+    native_routed_grouped_gemm_enabled,
+    native_routed_tensorcore_enabled,
+)
 
 
 @lru_cache(maxsize=1)
@@ -310,6 +320,11 @@ class RoutedLoRA:
     def _project_base(self, W, BS, GS, X, IDS, B, Z, Y, partial,
                       n, k, common, wrows, row_offset, gs_width, gs_offset, count,
                       variant, bn):
+        if variant == "tensorcore_experiment":
+            from qwen_exo_booster.native_routed_tensorcore import project_base
+            project_base(self,W,BS,GS,X,IDS,B,Z,Y,n,k,common,wrows,row_offset,
+                         gs_width,gs_offset,count)
+            return
         if variant == "baseline":
             project_base = _kernels()[1]
             project_base[((n+3)//4,count)](
@@ -347,7 +362,18 @@ class RoutedLoRA:
                 or ids.device != hidden.device or weights.device != hidden.device
                 or not ids.is_contiguous() or not weights.is_contiguous()):
             raise ValueError("invalid standard routed topk tensors")
+        tensorcore = False
         if self.projection_variant == "auto":
+            # Grouped GEMM owns this experiment switch. Sparse/small unsupported
+            # shapes keep legacy auto, never the rejected per-route padded MMA.
+            if native_routed_grouped_gemm_enabled():
+                from qwen_exo_booster.native_routed_grouped_gemm import eligible, forward
+                if eligible(self, hidden, ids, weights):
+                    return forward(self, hidden, ids, weights)
+            elif native_routed_tensorcore_enabled():
+                from qwen_exo_booster.native_routed_tensorcore import eligible
+                tensorcore = eligible(self, hidden, ids, weights)
+        if self.projection_variant == "auto" and not tensorcore:
             if 1 <= hidden.shape[0] <= 40:
                 from qwen_exo_booster.native_routed_decode_fast import eligible, forward
                 if eligible(self, hidden, ids, weights):
@@ -359,7 +385,9 @@ class RoutedLoRA:
                 if eligible(self, hidden, ids, weights):
                     return forward(self, hidden, ids, weights)
         variant, bn = self.projection_variant, self.projection_bn
-        if variant == "auto":
+        if tensorcore:
+            variant = "tensorcore_experiment"
+        elif variant == "auto":
             # Select once per call, not per final chunk; never mutate the state
             # shared by concurrent requests or previously captured graphs.
             variant, bn = ("split_k", 16) if hidden.shape[0] <= 4 else ("tiled", 8)

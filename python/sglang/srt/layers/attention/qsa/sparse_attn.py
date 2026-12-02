@@ -514,10 +514,10 @@ def sparse_gqa_fwd_interface_triton_paged(
     if (
         head_dim == 256
         and q.dtype in (torch.float16, torch.bfloat16)
-        and torch.cuda.get_device_capability(q.device) == (12, 0)
+        and torch.cuda.get_device_capability(q.device) in ((12, 0), (12, 1))
     ):
         # Indirect FP8 loads need more warps than the dense 16-token tile.
-        # A 64-token/two-stage tile exceeds SM120 shared-memory capacity.
+        # A 64-token/two-stage tile exceeds SM12x shared-memory capacity.
         block_n, warps, stages = 32, 4, 2
     has_host = host_k is not None and host_k.shape[0] > 0
     _sparse_gqa_chunk_prefill[(max_q, batch * num_kv_heads)](

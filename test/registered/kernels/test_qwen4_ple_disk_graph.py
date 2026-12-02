@@ -89,9 +89,12 @@ def make_fixture(tmp_path, mode):
 
 
 @pytest.mark.parametrize("mode", [ForwardMode.DECODE, ForwardMode.TARGET_VERIFY])
+@pytest.mark.parametrize("cache_bytes", [0, 4096])
 @torch.no_grad()
-def test_disk_ple_graph_replays_changed_rows_and_preserves_state(tmp_path, mode):
-    f = make_fixture(tmp_path, mode)
+def test_disk_ple_graph_replays_changed_rows_and_preserves_state(tmp_path, mode, cache_bytes, monkeypatch):
+    monkeypatch.setenv("QWEN_EXO_PLE_RAW_CACHE_BYTES", str(cache_bytes))
+    with envs.SGLANG_QWEN4_PLE_NVME_BACKEND.override("mmap"):
+        f = make_fixture(tmp_path, mode)
     try:
         with forward_context(ForwardContext(attn_backend=SimpleNamespace(req_to_token_pool=f.pool))):
             def run():
@@ -123,7 +126,11 @@ def test_disk_ple_graph_replays_changed_rows_and_preserves_state(tmp_path, mode)
                 before_ngram = f.ngram.context.clone()
                 before_conv = f.conv.conv_state.clone()
                 f.batch.qwen4_ple_graph_embeddings = None
-                expected = run().clone()
+                # The oracle uses the original mmap path, not the candidate
+                # cache being checked by eager preparation + graph replay.
+                with monkeypatch.context() as oracle:
+                    oracle.setattr(f.ple.ple_embedding.ngram_embedding.reader, "_raw_cache_limit", 0)
+                    expected = run().clone()
                 expected_ngram = f.ngram.context.clone()
                 expected_conv = f.conv.conv_state.clone()
                 expected_intermediate = f.ngram.intermediate_context.clone()

@@ -842,29 +842,68 @@ class TestDFlashPriorityYield(CustomTestCase):
                 self.assertEqual(self._select_chunk_turn(scheduler).reqs, [generator])
                 self.assertEqual(generator.retraction_count, 0)
 
-    def test_long_score_chunks_rotate_with_generation_at_every_safe_boundary(self):
-        scheduler, generator, score, _ = self._resident_lane_scheduler(8192)
-        turns = []
-        for _ in range(8):
-            batch = self._select_chunk_turn(scheduler)
-            if batch.spec_algorithm.is_none():
-                turns.append("score")
-                self.assertEqual(batch.reqs, [score])
-                score.inflight_middle_chunks -= int(batch.chunked_req is score)
-                if scheduler.chunked_req is None:
-                    score.finished.return_value = True
-            else:
-                turns.append("generate")
-                self.assertEqual(batch.reqs, [generator])
-                generator.output_ids.append(6)
-            self.assertEqual(generator.req_pool_idx, 7)
-            self.assertEqual(generator.mamba_pool_idx.item(), 5)
-            self.assertEqual(generator.retraction_count, 0)
-        self.assertEqual(turns, ["score", "generate"] * 4)
-        self.assertEqual(score.extend_range.end, 8192)
-        self.assertEqual(generator.output_ids, [4, 5, 6, 6, 6, 6])
-        self.assertTrue(score.finished())
-        self.assertFalse(generator.finished())
+    def test_long_score_chunks_preserve_generation_quantum_and_owners(self):
+        for quantum in (1, 3, 8):
+            with self.subTest(quantum=quantum):
+                scheduler, generator, score, _ = self._resident_lane_scheduler(8192)
+                scheduler._qwen_exo_prefill_fairness = BackgroundPrefillFairness(
+                    decode_turns=quantum
+                )
+                turns = []
+                for _ in range(4 * (quantum + 1)):
+                    batch = self._select_chunk_turn(scheduler)
+                    if batch.spec_algorithm.is_none():
+                        turns.append("score")
+                        self.assertEqual(batch.reqs, [score])
+                        score.inflight_middle_chunks -= int(batch.chunked_req is score)
+                        if scheduler.chunked_req is None:
+                            score.finished.return_value = True
+                    else:
+                        turns.append("generate")
+                        self.assertEqual(batch.reqs, [generator])
+                        generator.output_ids.append(6)
+                    self.assertEqual(generator.req_pool_idx, 7)
+                    self.assertEqual(generator.mamba_pool_idx.item(), 5)
+                    self.assertEqual(generator.retraction_count, 0)
+                self.assertEqual(turns, (["score"] + ["generate"] * quantum) * 4)
+                self.assertEqual(score.extend_range.end, 8192)
+                self.assertEqual(generator.output_ids, [4, 5] + [6] * (4 * quantum))
+                self.assertTrue(score.finished())
+                self.assertFalse(generator.finished())
+
+    def test_resident_quantum_keeps_priority_cancel_and_no_decoder_exceptions(self):
+        scheduler, generator, score, _ = self._resident_lane_scheduler()
+        fairness = BackgroundPrefillFairness(decode_turns=8)
+        scheduler._qwen_exo_prefill_fairness = fairness
+        fairness.record_prefill([score])
+        batch = scheduler.running_batch
+        self.assertFalse(scheduler._qwen_exo_lane_rotation_due(batch, None))
+        score.to_finish = object()
+        self.assertTrue(scheduler._qwen_exo_lane_rotation_due(batch, None))
+        score.to_finish = None
+        score.priority = generator.priority + (
+            -1 if scheduler.server_args.schedule_low_priority_values_first else 1
+        )
+        self.assertTrue(scheduler._qwen_exo_lane_rotation_due(batch, None))
+        score.priority = generator.priority
+        scheduler.enable_priority_scheduling = False
+        score.priority = generator.priority = None
+        self.assertFalse(scheduler._qwen_exo_lane_rotation_due(batch, None))
+        generator.finished.return_value = True
+        self.assertTrue(scheduler._qwen_exo_lane_rotation_due(batch, None))
+
+    def test_resident_quantum_continues_for_other_live_decoders(self):
+        scheduler, generator, score, _ = self._resident_lane_scheduler()
+        survivor = self._request("surviving-generator", 0)
+        survivor.to_finish = None
+        scheduler.running_batch.reqs.append(survivor)
+        scheduler._qwen_exo_prefill_fairness = BackgroundPrefillFairness(decode_turns=3)
+        scheduler._qwen_exo_prefill_fairness.record_prefill([score])
+        generator.finished.return_value = True
+        self.assertFalse(scheduler._qwen_exo_lane_rotation_due(scheduler.running_batch, None))
+        for _ in range(3):
+            scheduler._qwen_exo_prefill_fairness.record_decode()
+        self.assertTrue(scheduler._qwen_exo_lane_rotation_due(scheduler.running_batch, None))
 
     def test_failed_score_admission_resumes_generation_without_retraction_or_idle(self):
         for resource in ("tokens", "slots"):
