@@ -3372,6 +3372,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                     reasoning_chunk, delta = reasoning_parser_obj.parse_stream_chunk(
                         delta
                     )
+                    if finish_reason and finish_reason.get("type") != "abort":
+                        end_reasoning, end_normal = (
+                            reasoning_parser_obj.parse_stream_end()
+                        )
+                        reasoning_chunk = (reasoning_chunk or "") + (end_reasoning or "")
+                        delta = (delta or "") + (end_normal or "")
                 else:
                     reasoning_chunk = None
 

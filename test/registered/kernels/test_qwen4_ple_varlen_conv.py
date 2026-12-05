@@ -376,11 +376,13 @@ class TestQwen4ShortConv(CustomTestCase):
             layer_id=1, conv1d=SimpleNamespace(weight=weight),
             short_conv_dilation=3, short_conv_state_len=9, conv_channels=65,
         )
+        from sglang.srt.server_args import ServerArgs
         from sglang.srt.runtime_context import get_context
 
         with (
+            get_context().override_server_args(),
             forward_context(ForwardContext(attn_backend=SimpleNamespace(req_to_token_pool=pool))),
-            get_context().override_server_args(mamba_cache_chunk_size=4),
+            patch.object(ServerArgs, "mamba_cache_chunk_size", property(lambda self: 4)),
         ):
             batch = qwen4_exp._prepare_ple_batch(
                 forward.input_ids, forward, ngram_size=None, ngram_eos_token_id=None

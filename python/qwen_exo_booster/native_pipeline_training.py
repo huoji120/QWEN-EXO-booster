@@ -4,6 +4,9 @@ All ranks execute every layer concurrently on disjoint token/head partitions.
 The original full causal sequence and backward remain connected through A2A.
 Capacity updates are discarded; only admitted real-data runs publish a
 transactional distributed checkpoint and advance their selection cursor.
+Allocator reclamation is opt-in, runs before input allocation, and is timed
+separately from the unchanged forward/backward/update window. It does not
+change the checkpoint's numerical or execution-memory contract.
 """
 from __future__ import annotations
 
@@ -30,6 +33,10 @@ from .native_context_optimizer import owned_parameters, reduce_gradients, broadc
 from .native_pipeline_kernel_policy import deterministic_fla_kernels
 from .native_pipeline_communication import admit, metadata_all
 from .native_pipeline_assets import verify_pipeline_assets
+from .native_training_allocator import (
+    allocator_reclaim_threshold, reclaim_training_allocator,
+    verification_allocator_precondition_bytes,
+)
 
 
 def _sha(path):
@@ -355,6 +362,22 @@ def run_pipeline(args):
         data_group = dist.new_group(backend='nccl', timeout=timeout)
         warm = torch.zeros(1, device=device)
         dist.all_reduce(warm, group=data_group)
+        reclaim_threshold, error = None, None
+        try:
+            reclaim_threshold = allocator_reclaim_threshold(getattr(args, 'training_allocator_reclaim_mib', 0))
+        except Exception as exc:
+            error = f'{type(exc).__name__}: {exc}'
+        admit(error, world, 'training_allocator_reclaim_policy')
+        if any(value != reclaim_threshold for value in metadata_all(reclaim_threshold, world)):
+            raise ValueError('pipeline_cross_rank_allocator_reclaim_policy_mismatch')
+        precondition_bytes, error = None, None
+        try:
+            precondition_bytes = verification_allocator_precondition_bytes(args)
+        except Exception as exc:
+            error = f'{type(exc).__name__}: {exc}'
+        admit(error, world, 'verification_allocator_precondition_policy')
+        if any(value != precondition_bytes for value in metadata_all(precondition_bytes, world)):
+            raise ValueError('pipeline_cross_rank_allocator_precondition_policy_mismatch')
         error = None
         try:
             kernel_report = kernel_context.__enter__()
@@ -504,8 +527,46 @@ def run_pipeline(args):
         emit('ready', {'parallel_execution': 'ulysses_cp4_zero1_v1', 'owned_parameters': len(parameters),
             'optimizer_step': state['progress']['optimizer_step'], 'cursor': state['progress']['next_sample_index'],
             'mode': args.mode, 'max_context_tokens': limit})
+        if precondition_bytes:
+            # Synthetic allocator history for matched isolated gates only. The
+            # uint8 block is zero-filled to commit pages without consuming RNG.
+            precondition, error = None, None
+            try:
+                began = time.monotonic()
+                memory_before = _memory(device)
+                allocation = torch.empty(precondition_bytes, dtype=torch.uint8, device=device)
+                allocation.zero_()
+                torch.cuda.synchronize(device)
+                del allocation
+                torch.cuda.synchronize(device)
+                memory_after = _memory(device)
+                precondition = {
+                    'synthetic_allocator_precondition': True, 'requested_bytes': precondition_bytes,
+                    'zero_filled': True,
+                    'allocated_before_bytes': memory_before['allocated_bytes'],
+                    'reserved_before_bytes': memory_before['reserved_bytes'],
+                    'allocated_after_bytes': memory_after['allocated_bytes'],
+                    'reserved_after_bytes': memory_after['reserved_bytes'],
+                    'mem_available_before_bytes': memory_before['MemAvailable_bytes'],
+                    'mem_available_after_bytes': memory_after['MemAvailable_bytes'],
+                    'seconds': time.monotonic() - began,
+                }
+            except Exception as exc:
+                error = f'{type(exc).__name__}: {exc}'
+            admit(error, world, 'verification_allocator_precondition')
+            emit('verification_allocator_precondition', precondition)
         cases = []
         for iteration in range(args.steps):
+            # Previous graphs/inputs were deleted, reduction buffers dropped,
+            # and owner gradients set to None at the previous iteration's end.
+            cleanup_started = time.monotonic() if reclaim_threshold else None
+            reclaim = reclaim_training_allocator(torch.cuda, device, reclaim_threshold,
+                world=world, admit=admit, executing=stage._executing)
+            if reclaim is not None:
+                emit('training_allocator_reclaim', {
+                    'iteration': iteration, 'cursor': state['progress']['next_sample_index'], **reclaim})
+            allocator_cleanup_seconds = (time.monotonic() - cleanup_started
+                                         if cleanup_started is not None else 0.0)
             error, ids_cpu, labels_cpu, metadata = None, None, None, None
             if rank == 0:
                 try:
@@ -554,6 +615,9 @@ def run_pipeline(args):
                     digest = hashlib.sha256()
                     for part in hidden.detach().reshape(-1).split(2**20):
                         digest.update(part.contiguous().view(torch.uint8).cpu().numpy())
+                    # The final detached view otherwise pins the full hidden
+                    # storage beyond del hidden, including through checkpointing.
+                    del part
                     metadata['forward_output'] = {'dtype': str(hidden.dtype),
                                                   'shape': list(hidden.shape), 'sha256': digest.hexdigest()}
                 if first_update_guard is not None:
@@ -601,7 +665,9 @@ def run_pipeline(args):
                 'active_parameters': len(active), 'inactive_parameters': len(inactive),
                 'seconds': time.monotonic() - step_started, 'memory': _memory(device),
                 'forward_seconds': forward_seconds, 'backward_seconds': backward_seconds,
+                'allocator_cleanup_seconds': allocator_cleanup_seconds,
                 'full_backward': True, 'optimizer_update_performed': optimizer is not None}
+            del loss_value
             emit('step_verified', metrics)
             if speed_options:
                 emit('training_fast_path', {key: stage.qsa_report[key] for key in (
@@ -645,6 +711,7 @@ def run_pipeline(args):
                   'full_sequence_backward': True, 'cases': cases,
                   'execution_policy': state['training']['execution_memory_policy'],
                   'frozen_assets': assets,
+                  'training_allocator_reclaim_mib': reclaim_threshold >> 20,
                   'bf16_reduced_precision_reduction': torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
                   'checkpoint_published': args.mode == 'train',
                   'capacity_update_discarded': args.mode == 'capacity',

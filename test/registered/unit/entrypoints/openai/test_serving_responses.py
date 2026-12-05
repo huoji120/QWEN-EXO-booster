@@ -1528,6 +1528,7 @@ class ResponsePromptEncodingRegressionTestCase(CustomTestCase):
 
         serving._process_messages = process_messages
         runtime = SimpleNamespace(
+            config=SimpleNamespace(memory_enabled=True),
             observer=SimpleNamespace(mode="off"),
             # Responses reserves two BOS/EOS headroom tokens before generation.
             max_output_tokens=3,
@@ -1557,7 +1558,9 @@ class ResponsePromptEncodingRegressionTestCase(CustomTestCase):
     def test_planning_prompt_and_store_share_public_history_across_server_copies(self):
         serving, _tokenizer, _tokenized, raw_request = self._fixture(context_len=128)
         runtime = raw_request().app.state.qwen_exo_runtime
-        runtime.config = SimpleNamespace(reasoning_mode="dynamic", force_auto_reasoning=False)
+        runtime.config = SimpleNamespace(
+            reasoning_mode="dynamic", force_auto_reasoning=False, memory_enabled=True
+        )
         planned = []
         rendered = []
 

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ from utils import (
 )
 
 from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
     RequestResponseMetadata,
     ResponsesRequest,
 )
@@ -429,6 +431,210 @@ class NonHarmonyStreamTestCase(unittest.TestCase):
         calls = [item for item in output if item["type"] == "function_call"]
         self.assertEqual([call["name"] for call in calls], ["run_shell"])
         self.assertEqual(json.loads(calls[0]["arguments"]), {"command": "ls -la"})
+
+
+class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
+    """Replay synthetic raw deltas through both real parser stages."""
+
+    TOOL = {
+        "type": "function",
+        "name": "run_shell",
+        "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    }
+    CALL = (
+        "<tool_call>\n<function=run_shell>\n"
+        "<parameter=command>printf safe</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+
+    def _serving(self, incremental=False):
+        serving = make_serving()
+        serving.reasoning_parser = "qwen3"
+        serving.tool_call_parser = "qwen3_coder"
+        serving.template_manager.force_reasoning = True
+        serving.tokenizer_manager.server_args.incremental_streaming_output = incremental
+        return serving
+
+    def _request(self, **overrides):
+        fields = dict(
+            model="x", input="synthetic tool boundary", stream=True,
+            store=False, tools=[self.TOOL],
+        )
+        fields.update(overrides)
+        return ResponsesRequest(**fields)
+
+    def _replay(self, parts, *, incremental=False, finish_type="stop", **overrides):
+        serving = self._serving(incremental)
+        request = self._request(**overrides)
+        chunks = []
+        full = ""
+        for index, part in enumerate(parts):
+            full += part
+            chunks.append(_engine_chunk(part if incremental else full, index + 1))
+        # A separate empty terminal delta must flush rejected/pending text.
+        chunks.append(_engine_chunk(
+            "" if incremental else full, len(parts),
+            finish_reason={"type": finish_type},
+        ))
+        events = _StreamFixture(serving, request).run(chunks)
+        nonstream = serving._make_response_output_items(
+            request, full, tokenizer=serving.tokenizer_manager.tokenizer,
+        )
+        return event_payloads(events), [item.model_dump() for item in nonstream]
+
+    def _assert_one_call(self, payloads, nonstream, expected_reasoning):
+        terminal = payloads[-1]
+        self.assertEqual(terminal["type"], "response.completed")
+        output = terminal["response"]["output"]
+        for items in (output, nonstream):
+            self.assertEqual([item["type"] for item in items], ["reasoning", "function_call"])
+            self.assertEqual(items[0]["content"][0]["text"].strip(), expected_reasoning.strip())
+            self.assertEqual(items[1]["name"], "run_shell")
+            self.assertEqual(json.loads(items[1]["arguments"]), {"command": "printf safe"})
+        added_calls = [
+            event for event in payloads
+            if event["type"] == "response.output_item.added"
+            and event["item"]["type"] == "function_call"
+        ]
+        self.assertEqual(len(added_calls), 1)
+        done_args = [
+            event for event in payloads
+            if event["type"] == "response.function_call_arguments.done"
+        ]
+        self.assertEqual(len(done_args), 1)
+        self.assertEqual(json.loads(done_args[0]["arguments"]), {"command": "printf safe"})
+        streamed_args = "".join(
+            event["delta"] for event in payloads
+            if event["type"] == "response.function_call_arguments.delta"
+        )
+        self.assertEqual(json.loads(streamed_args), {"command": "printf safe"})
+        reasoning_done = next(
+            index for index, event in enumerate(payloads)
+            if event["type"] == "response.output_item.done"
+            and event["item"]["type"] == "reasoning"
+        )
+        self.assertLess(reasoning_done, payloads.index(added_calls[0]))
+        self.assertFalse(any(event["type"] == "response.output_text.delta" for event in payloads))
+
+    def test_split_raw_tags_and_late_think_close_dispatch_once(self):
+        for incremental in (False, True):
+            for prefix in ("", "<think>"):
+                for suffix in ("", "</think>"):
+                    with self.subTest(incremental=incremental, prefix=prefix, suffix=suffix):
+                        raw = prefix + "I will use the declared tool.\n" + self.CALL + suffix
+                        payloads, nonstream = self._replay(list(raw), incremental=incremental)
+                        self._assert_one_call(payloads, nonstream, "I will use the declared tool.")
+
+    def test_quoted_example_then_real_call_keeps_example_in_reasoning(self):
+        reasoning = "Quoted example:\n```xml\n" + self.CALL + "\n```\nNow call it.\n"
+        for parts in ([reasoning + self.CALL], list(reasoning + self.CALL)):
+            with self.subTest(chunks=len(parts)):
+                payloads, nonstream = self._replay(parts)
+                self._assert_one_call(payloads, nonstream, reasoning)
+
+    def test_explicit_think_close_preserves_normal_tool_routing(self):
+        payloads, nonstream = self._replay(list("Reasoning.\n</think>" + self.CALL))
+        self._assert_one_call(payloads, nonstream, "Reasoning.")
+
+    def test_implicit_recovery_rejects_undeclared_disallowed_and_invalid_calls(self):
+        cases = [
+            ("none", self.CALL, {"tool_choice": "none"}),
+            ("no_tools", self.CALL, {"tools": []}),
+            ("unknown", self.CALL.replace("function=run_shell", "function=unknown"), {}),
+            ("missing_required", "<tool_call><function=run_shell></function></tool_call>", {}),
+            ("unexpected_argument", self.CALL.replace("parameter=command", "parameter=unknown"), {}),
+            ("incomplete", self.CALL.removesuffix("</tool_call>"), {}),
+            ("quoted", "```xml\n" + self.CALL + "\n```", {}),
+        ]
+        for label, text, overrides in cases:
+            for incremental in (False, True):
+                with self.subTest(case=label, incremental=incremental):
+                    raw = "Still reasoning.\n" + text
+                    payloads, nonstream = self._replay(list(raw), incremental=incremental, **overrides)
+                    self.assertEqual(payloads[-1]["type"], "response.completed")
+                    for items in (payloads[-1]["response"]["output"], nonstream):
+                        self.assertEqual([item["type"] for item in items], ["reasoning"])
+                        self.assertEqual(items[0]["content"][0]["text"], raw)
+                    self.assertFalse(any(
+                        event["type"].startswith("response.function_call_arguments")
+                        for event in payloads
+                    ))
+
+    def test_length_terminal_flushes_incomplete_call_as_reasoning(self):
+        raw = "Still reasoning.\n" + self.CALL.removesuffix("</tool_call>")
+        payloads, nonstream = self._replay(list(raw), finish_type="length")
+        self.assertEqual(payloads[-1]["type"], "response.incomplete")
+        for items in (payloads[-1]["response"]["output"], nonstream):
+            self.assertEqual([item["type"] for item in items], ["reasoning"])
+            self.assertEqual(items[0]["content"][0]["text"], raw)
+
+    def test_chat_stream_routes_real_parser_output_once(self):
+        async def collect(parts, request):
+            serving = self._serving()
+            offsets, reasoning_parsers, tool_parsers, has_calls = {}, {}, {}, {}
+            events = []
+            full = ""
+            for index, part in enumerate(parts + [""]):
+                full += part
+                terminal = index == len(parts)
+                chunk = _engine_chunk(full, index + 1, finish=terminal)
+                async for event in serving._generate_stream_content(
+                    content=chunk, index=0, request=request,
+                    stream_offsets=offsets, reasoning_parser_dict=reasoning_parsers,
+                    parser_dict=tool_parsers, has_tool_calls=has_calls,
+                    choice_logprobs=None, finish_reason_type="stop" if terminal else None,
+                    continuous_usage_stats=False, prompt_tokens={},
+                    reasoning_tokens={}, completion_tokens={},
+                ):
+                    events.append(event)
+            return event_payloads(events)
+
+        for choice in ("auto", "required", "none", "run_shell", "other_tool"):
+            enabled = choice in ("auto", "required", "run_shell")
+            with self.subTest(tool_choice=choice):
+                request = ChatCompletionRequest(
+                    model="x", messages=[{"role": "user", "content": "synthetic"}],
+                    tools=[
+                        {"type": "function", "function": {
+                            **{key: value for key, value in self.TOOL.items() if key != "type"},
+                            "name": name,
+                        }}
+                        for name in ("run_shell", "other_tool")
+                    ],
+                    tool_choice=(
+                        choice if choice in ("auto", "required", "none")
+                        else {"type": "function", "function": {"name": choice}}
+                    ),
+                    stream=True, stream_reasoning=True, separate_reasoning=True,
+                )
+                raw = "Reasoning.\n" + self.CALL
+                payloads = asyncio.run(collect(list(raw), request))
+                deltas = [event["choices"][0]["delta"] for event in payloads]
+                calls = [call for delta in deltas for call in (delta.get("tool_calls") or [])]
+                reasoning = "".join(delta.get("reasoning_content") or "" for delta in deltas)
+                if enabled:
+                    self.assertEqual(reasoning.strip(), "Reasoning.")
+                    self.assertEqual([call["function"]["name"] for call in calls if call["function"].get("name")], ["run_shell"])
+                    self.assertEqual(json.loads("".join(call["function"].get("arguments") or "" for call in calls)), {"command": "printf safe"})
+                else:
+                    self.assertFalse(calls)
+                    self.assertEqual(reasoning, raw)
+                chunk = _engine_chunk(raw, 1, finish=True)
+                chunk["meta_info"]["weight_version"] = "synthetic"
+                response = self._serving()._build_chat_response(request, [chunk], 0)
+                message = response.choices[0].message
+                if enabled:
+                    self.assertEqual(message.reasoning_content.strip(), "Reasoning.")
+                    self.assertEqual([call.function.name for call in message.tool_calls], ["run_shell"])
+                    self.assertEqual(json.loads(message.tool_calls[0].function.arguments), {"command": "printf safe"})
+                else:
+                    self.assertFalse(message.tool_calls)
+                    self.assertEqual(message.reasoning_content, raw)
 
 
 if __name__ == "__main__":

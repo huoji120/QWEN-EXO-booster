@@ -357,12 +357,360 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         return self._scan_backticks(self._reasoning_in_backticks, text[:position])
 
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
-        result = super().parse_streaming_increment(new_text)
-        if result.reasoning_text:
-            self._reasoning_in_backticks = self._scan_backticks(
-                self._reasoning_in_backticks, result.reasoning_text
+        if not self._recover_tools:
+            result = super().parse_streaming_increment(new_text)
+            if result.reasoning_text:
+                self._reasoning_in_backticks = self._scan_backticks(
+                    self._reasoning_in_backticks, result.reasoning_text
+                )
+            return result
+        self._buffer += new_text
+        if self._implicit_end_pending:
+            return StreamingParseResult(normal_text=self._consume_late_end())
+        text = self._buffer
+        position = 0
+        reasoning = []
+        while position < len(text):
+            char = text[position]
+            if char == "<":
+                remaining = text[position:]
+                tokens = (self.think_start_token, self.think_end_token)
+                if self._in_reasoning:
+                    tokens += (self.tool_start_token,)
+                if any(token.startswith(remaining) for token in tokens):
+                    # Preserve a marker suffix even when preceded by prose.
+                    if remaining not in tokens:
+                        if self._in_reasoning and self.tool_start_token.startswith(remaining):
+                            self._saw_tool_candidate = True
+                        break
+            if not self.stripped_think_start and text.startswith(
+                self.think_start_token, position
+            ):
+                self._in_reasoning = True
+                position += len(self.think_start_token)
+                # Repeated leading start markers are not reasoning payload.
+                continue
+            if not self._in_reasoning:
+                self._buffer = ""
+                return StreamingParseResult(normal_text=text[position:])
+            if char != "`":
+                self._finish_tick_run()
+            if text.startswith(self.think_end_token, position) and not (
+                self._quote or self._code_ticks
+            ):
+                self._buffer = ""
+                self._in_reasoning = False
+                return self._recovery_result(
+                    "".join(reasoning),
+                    text[position + len(self.think_end_token) :],
+                    complete=True,
+                )
+            if text.startswith(self.tool_start_token, position):
+                self._saw_tool_candidate = True
+            if text.startswith(self.tool_start_token, position) and not (
+                self._quote or self._code_ticks or self._inline_example()
+            ):
+                status, end = self._complete_tool_call(remaining)
+                if status == "pending":
+                    break
+                self._candidate_search_from = 0
+                if status == "valid":
+                    self._buffer = remaining[end:]
+                    self._in_reasoning = False
+                    self._implicit_end_pending = True
+                    return self._recovery_result(
+                        "".join(reasoning),
+                        remaining[:end] + self._consume_late_end(),
+                        complete=True,
+                    )
+                if end:
+                    # A rejected complete block is opaque reasoning. Its payload
+                    # cannot supply another candidate or change quote state.
+                    reasoning.append(remaining[:end])
+                    position += end
+                    self.stripped_think_start = True
+                    continue
+            reasoning.append(char)
+            self._advance_quote(char)
+            self.stripped_think_start = True
+            position += 1
+        self._buffer = text[position:]
+        return self._recovery_result("".join(reasoning))
+
+    def _recovery_result(
+        self, reasoning: str, normal: str = "", complete: bool = False
+    ) -> StreamingParseResult:
+        if self._force_nonempty_content:
+            self._accumulated_reasoning += reasoning
+        if not self.stream_reasoning:
+            self._pending_reasoning += reasoning
+            reasoning = ""
+            if complete:
+                reasoning, self._pending_reasoning = self._pending_reasoning, ""
+        return StreamingParseResult(reasoning_text=reasoning, normal_text=normal)
+
+    def _finish_tick_run(self):
+        if self._tick_run:
+            if not self._quote:
+                if not self._code_ticks:
+                    self._code_ticks = self._tick_run
+                elif self._code_ticks == self._tick_run:
+                    self._code_ticks = 0
+                    self._line_context = ""
+            self._tick_run = 0
+
+    def _advance_quote(self, char: str):
+        # Count complete backtick runs, not chunks: inline and fenced examples
+        # must stay quoted even if every backtick arrives separately.
+        if char == "`" and not self._quote:
+            self._tick_run += 1
+        else:
+            self._finish_tick_run()
+            if not self._code_ticks:
+                if self._escaped:
+                    self._escaped = False
+                elif char == "\\" and self._quote:
+                    self._escaped = True
+                elif self._quote:
+                    if char == self._quote:
+                        self._quote = ""
+                        self._line_context = ""
+                elif char == '"' or (char == "'" and not self._last_char.isalnum()):
+                    self._quote = char
+        self._last_char = char
+        if char == "\n":
+            self._line_context = ""
+        elif not (self._quote or self._code_ticks or char == "`"):
+            self._line_context = (self._line_context + char)[-256:]
+
+    def _inline_example(self) -> bool:
+        # Explicit example/format introductions are not execution boundaries.
+        # This guard intentionally abstains; it cannot infer semantic intent.
+        return re.search(
+            r"\b(?:example|format|syntax|template|literal|quote|quoted)\b[^.!?\n]*$",
+            self._line_context,
+            re.IGNORECASE,
+        ) is not None
+
+    def _consume_late_end(self) -> str:
+        # Only the whitespace-delimited boundary immediately after a recovered
+        # complete call may contain a late closer. Never search call arguments
+        # or arbitrary subsequent normal text for </think>.
+        text = self._buffer
+        stripped = text.lstrip()
+        if not stripped or self.think_end_token.startswith(stripped):
+            if stripped != self.think_end_token:
+                return ""
+        whitespace = len(text) - len(stripped)
+        if stripped.startswith(self.think_end_token):
+            text = text[:whitespace] + stripped[len(self.think_end_token) :]
+        self._buffer = ""
+        self._implicit_end_pending = False
+        return text
+
+    @staticmethod
+    def _field(value, name, default=None):
+        if isinstance(value, dict):
+            return value.get(name, default)
+        return getattr(value, name, default)
+
+    @staticmethod
+    def _reject_json_constant(value):
+        raise ValueError(f"Not a JSON constant: {value}")
+
+    def _complete_tool_call(self, text: str) -> Tuple[str, int]:
+        """Recognize one complete protocol block, not arbitrary reasoning.
+
+        Quoting is a conservative syntactic guard, not proof of semantic intent.
+        The downstream tool detector still owns parsing and execution routing.
+        """
+        body_start = len(self.tool_start_token)
+        body = text[body_start:].lstrip()
+        body_start = len(text) - len(body)
+        end = text.find(
+            self.tool_call_end_token, max(body_start, self._candidate_search_from)
+        )
+        if not body or "<function=".startswith(body):
+            return "pending", 0
+        xml = body.startswith("<function=")
+        if xml or body.startswith("{"):
+            if end < 0:
+                # Do not repeatedly decode/schema-check growing argument bodies.
+                self._candidate_search_from = max(
+                    body_start, len(text) - len(self.tool_call_end_token) + 1
+                )
+                return "pending", 0
+        if body.startswith("{"):
+            try:
+                payload, body_end = json.JSONDecoder(
+                    parse_constant=self._reject_json_constant
+                ).raw_decode(body)
+            except ValueError:
+                in_string = escaped = False
+                for char in text[body_start:end]:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\" and in_string:
+                        escaped = True
+                    elif char == '"':
+                        in_string = not in_string
+                if in_string:
+                    # A sentinel inside a JSON string does not terminate a call.
+                    self._candidate_search_from = end + len(self.tool_call_end_token)
+                    return "pending", 0
+                return "invalid", end + len(self.tool_call_end_token)
+            suffix = body[body_end:].lstrip()
+            if not suffix or self.tool_call_end_token.startswith(suffix):
+                if suffix != self.tool_call_end_token:
+                    return "pending", 0
+            if not suffix.startswith(self.tool_call_end_token):
+                return "invalid", 0
+            end = len(text) - len(suffix) + len(self.tool_call_end_token)
+            name = payload.get("name", payload.get("action"))
+            arguments = next(
+                (
+                    payload[key]
+                    for key in ("arguments", "args", "parameters", "input")
+                    if key in payload
+                ),
+                None,
             )
-        return result
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(
+                        arguments, parse_constant=self._reject_json_constant
+                    )
+                except ValueError:
+                    return "invalid", end
+        elif xml:
+            match = re.fullmatch(
+                r"<function=([A-Za-z0-9_.:-]+)>\s*(.*?)\s*</function>\s*",
+                text[body_start:end],
+                re.DOTALL,
+            )
+            end += len(self.tool_call_end_token)
+            if match is None:
+                return "invalid", end
+            name, parameters = match.groups()
+            arguments = {}
+            offset = 0
+            for parameter in re.finditer(
+                r"<parameter=([A-Za-z0-9_.:-]+)>(.*?)</parameter>",
+                parameters,
+                re.DOTALL,
+            ):
+                if parameters[offset : parameter.start()].strip():
+                    return "invalid", end
+                key, value = parameter.groups()
+                if key in arguments or any(
+                    marker in value
+                    for marker in ("<function=", "</function>", "<parameter=", "<tool_call>")
+                ):
+                    return "invalid", end
+                # Match the existing Qwen coder detector's newline semantics.
+                if value.startswith("\n"):
+                    value = value[1:]
+                if value.endswith("\n"):
+                    value = value[:-1]
+                arguments[key] = value
+                offset = parameter.end()
+            if parameters[offset:].strip():
+                return "invalid", end
+        else:
+            return "invalid", 0
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", name):
+            return "invalid", end
+        if not isinstance(arguments, dict):
+            return "invalid", end
+        if self._request is not None:
+            schema = self._tool_schemas.get(name)
+            if schema is None or (self._forced_tool and name != self._forced_tool):
+                return "invalid", end
+            from jsonschema import Draft202012Validator, SchemaError
+            from referencing import Registry
+            from referencing.exceptions import Unresolvable
+
+            try:
+                Draft202012Validator.check_schema(schema)
+            except SchemaError:
+                return "invalid", end
+            if xml:
+                from sglang.srt.function_call.qwen3_coder_detector import (
+                    Qwen3CoderDetector,
+                )
+
+                converter = Qwen3CoderDetector()
+                config = schema.get("properties", {})
+                for key, value in arguments.items():
+                    parameter_schema = config.get(key, {})
+                    if (
+                        isinstance(parameter_schema, dict)
+                        and parameter_schema.get("type") == "boolean"
+                        and value.lower() not in {"true", "false", "null"}
+                    ):
+                        return "invalid", end
+                    arguments[key] = converter._convert_param_value(
+                        value, key, config, name
+                    )
+            try:
+                # XML coercion can produce NaN/Infinity although the wire
+                # arguments must remain strict JSON, just like the JSON path.
+                json.dumps(arguments, allow_nan=False)
+                validator = Draft202012Validator(schema, registry=Registry())
+                if not validator.is_valid(arguments):
+                    return "invalid", end
+            except (Unresolvable, TypeError, ValueError):
+                # Tool schemas are untrusted request data, never network input.
+                return "invalid", end
+        return "valid", end
+
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
+        if not self._recover_tools:
+            return super().detect_and_parse(text)
+        result = self._detect_and_parse_impl(text)
+        tail = text[text.rfind("<") :] if "<" in text else ""
+        if self.tool_start_token in text or (
+            tail and self.tool_start_token.startswith(tail)
+        ):
+            # A failed or quoted candidate must not be promoted by the optional
+            # nonempty-content fallback either.
+            return result
+        return self._maybe_apply_force_nonempty_content(result)
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        if not self._recover_tools:
+            return super()._detect_and_parse_impl(text)
+        # Use the identical incremental grammar without mutating this detector.
+        detector = Qwen3Detector(
+            force_reasoning=self._in_reasoning,
+            continue_final_message=self.continue_final_message,
+            previous_content=self.previous_content,
+            request=self._request,
+        )
+        first = detector.parse_streaming_increment(text)
+        last = detector.finish()
+        return StreamingParseResult(
+            reasoning_text=first.reasoning_text + last.reasoning_text,
+            normal_text=first.normal_text + last.normal_text,
+        )
+
+    def finish(self) -> StreamingParseResult:
+        if not self._recover_tools:
+            return super().finish()
+        text, self._buffer = self._buffer, ""
+        if self._implicit_end_pending:
+            self._implicit_end_pending = False
+            stripped = text.lstrip()
+            if stripped and self.think_end_token.startswith(stripped):
+                text = text[: len(text) - len(stripped)]
+            return StreamingParseResult(normal_text=text)
+        if self._in_reasoning:
+            result = self._recovery_result(text, complete=True)
+            if self._force_nonempty_content and not self._saw_tool_candidate:
+                result = StreamingParseResult(normal_text=self._accumulated_reasoning)
+            self._accumulated_reasoning = ""
+            return result
+        return StreamingParseResult(normal_text=text)
 
     def _tool_call_boundary_status(self, text: str, tool_idx: int) -> str:
         """Do not close reasoning on quoted or placeholder tool examples."""
@@ -416,8 +764,42 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        request=None,
+        recover_tools: bool = True,
     ):
         self._reasoning_in_backticks = False
+        self._recover_tools = recover_tools and type(self) is Qwen3Detector
+        self._request = request
+        self._tool_schemas = {}
+        self._forced_tool = None
+        if request is not None:
+            choice = self._field(request, "tool_choice")
+            if choice != "none":
+                for tool in self._field(request, "tools", None) or []:
+                    if self._field(tool, "type") != "function":
+                        continue
+                    function = self._field(tool, "function", tool)
+                    name = self._field(function, "name")
+                    schema = self._field(function, "parameters", {})
+                    if schema is None:
+                        schema = {}
+                    if isinstance(name, str) and isinstance(schema, dict):
+                        self._tool_schemas[name] = schema
+                if choice is not None and not isinstance(choice, str):
+                    function = self._field(choice, "function", choice)
+                    self._forced_tool = self._field(function, "name")
+                    if not self._forced_tool:
+                        self._tool_schemas.clear()
+        self._pending_reasoning = ""
+        self._quote = ""
+        self._escaped = False
+        self._code_ticks = 0
+        self._tick_run = 0
+        self._last_char = ""
+        self._line_context = ""
+        self._saw_tool_candidate = False
+        self._implicit_end_pending = False
+        self._candidate_search_from = 0
         think_excluded_tokens = [
             "<tool_call>",
             "</tool_call>",
@@ -1573,6 +1955,9 @@ class ReasoningParser:
             if "tokenizer" in sig.parameters:
                 kwargs["tokenizer"] = tokenizer
 
+        if detector_class is Qwen3Detector:
+            kwargs["recover_tools"] = model_type.lower() in {"qwen3", "qwen3-thinking"}
+            kwargs["request"] = request
         self.detector = detector_class(**kwargs)
 
     def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:

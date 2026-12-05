@@ -1,6 +1,9 @@
 """Unit tests for srt/parser/reasoning_parser.py"""
 
+import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.parser.reasoning_parser import (
     Apertus2509Detector,
@@ -226,12 +229,12 @@ class TestQwen3Detector(CustomTestCase):
         self.assertFalse(self.detector._in_reasoning)
 
     def test_streaming_tool_call_removes_late_think_end(self):
-        self.detector.parse_streaming_increment("<think>decide ")
+        prefix = self.detector.parse_streaming_increment("<think>decide ")
         result = self.detector.parse_streaming_increment(
             '<tool_call>{"action":"run","arguments":{}}</tool_call></think>answer'
         )
 
-        self.assertEqual(result.reasoning_text, "decide ")
+        self.assertEqual(prefix.reasoning_text + result.reasoning_text, "decide ")
         self.assertEqual(
             result.normal_text,
             '<tool_call>{"action":"run","arguments":{}}</tool_call>answer',
@@ -239,12 +242,12 @@ class TestQwen3Detector(CustomTestCase):
         self.assertFalse(self.detector._in_reasoning)
 
     def test_streaming_qwen_coder_tool_call_closes_reasoning(self):
-        self.detector.parse_streaming_increment("<think>decide ")
+        prefix = self.detector.parse_streaming_increment("<think>decide ")
         result = self.detector.parse_streaming_increment(
             "<tool_call><function=run></function></tool_call>"
         )
 
-        self.assertEqual(result.reasoning_text, "decide ")
+        self.assertEqual(prefix.reasoning_text + result.reasoning_text, "decide ")
         self.assertEqual(
             result.normal_text,
             "<tool_call><function=run></function></tool_call>",
@@ -258,6 +261,254 @@ class TestQwen3Detector(CustomTestCase):
         self.assertEqual(result.reasoning_text, "")
         self.assertEqual(result.normal_text, "")
         self.assertTrue(self.detector._in_reasoning)
+
+    XML_CALL = (
+        "<tool_call><function=lookup><parameter=city>Paris</parameter>"
+        "</function></tool_call>"
+    )
+    JSON_CALL = '<tool_call>{"name":"lookup","arguments":{"city":"Paris"}}</tool_call>'
+
+    @staticmethod
+    def request(schema=None, tool_choice="auto", name="lookup"):
+        return SimpleNamespace(
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "parameters": schema or {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                            "additionalProperties": False,
+                        },
+                    },
+                }
+            ],
+            tool_choice=tool_choice,
+        )
+
+    def assert_replay(self, text, reasoning, normal, **kwargs):
+        detector = Qwen3Detector(**kwargs)
+        result = detector.detect_and_parse(text)
+        self.assertEqual((result.reasoning_text, result.normal_text), (reasoning, normal))
+        chunkings = [[text[:index], text[index:]] for index in range(len(text) + 1)]
+        chunkings.append(list(text))
+        for chunks in chunkings:
+            with self.subTest(chunks=chunks, options=kwargs):
+                detector = Qwen3Detector(**kwargs)
+                results = [detector.parse_streaming_increment(chunk) for chunk in chunks]
+                results.append(detector.finish())
+                results.append(detector.finish())
+                self.assertEqual("".join(part.reasoning_text for part in results), reasoning)
+                self.assertEqual("".join(part.normal_text for part in results), normal)
+
+    def test_all_splits_complete_calls_and_prefilled_think(self):
+        for call in (self.XML_CALL, self.JSON_CALL):
+            for stream_reasoning in (True, False):
+                for prefilled in (True, False):
+                    prefix = "" if prefilled else "<think>"
+                    self.assert_replay(
+                        prefix + "Let's call it; it's ready. " + call,
+                        "Let's call it; it's ready. ",
+                        call,
+                        request=self.request(),
+                        force_reasoning=prefilled,
+                        stream_reasoning=stream_reasoning,
+                    )
+
+    def test_reported_prose_and_function_prefix_chunks(self):
+        for chunks in (
+            ["<think>I will look up. <tool", self.XML_CALL[len("<tool") :]],
+            ["<think>I will look up. ", "<tool_call><fun", self.XML_CALL[len("<tool_call><fun") :]],
+        ):
+            detector = Qwen3Detector(request=self.request())
+            results = [detector.parse_streaming_increment(chunk) for chunk in chunks]
+            results.append(detector.finish())
+            self.assertEqual("".join(part.reasoning_text for part in results), "I will look up. ")
+            self.assertEqual("".join(part.normal_text for part in results), self.XML_CALL)
+
+    def test_quoted_and_fenced_examples_then_real_call_all_splits(self):
+        for opening, closing in (("`", "`"), ("```xml\n", "\n```"), ('"', '"'), ("'", "'")):
+            example = "Example: " + opening + self.XML_CALL + closing + " Now call. "
+            self.assert_replay(
+                "<think>" + example + self.XML_CALL,
+                example,
+                self.XML_CALL,
+                request=self.request(),
+            )
+        for call in (self.XML_CALL, self.JSON_CALL):
+            example = "Example: " + call + "\n"
+            self.assert_replay("<think>" + example + self.XML_CALL, example, self.XML_CALL)
+
+    def test_quoted_think_end_cannot_promote_another_example(self):
+        for opening, closing in (("`", "`"), ("```xml\n", "\n```"), ('"', '"'), ("'", "'")):
+            example = (
+                "Example: " + opening
+                + self.XML_CALL.replace("Paris", "</think>")
+                + "\n" + self.XML_CALL + closing + " Now call. "
+            )
+            self.assert_replay(
+                "<think>" + example + self.XML_CALL,
+                example,
+                self.XML_CALL,
+                request=self.request(),
+            )
+
+    def test_escaped_quotes_and_nonmatching_tick_runs(self):
+        example = 'Quoted "say \\"hello\\" ' + self.XML_CALL + '"; now call. '
+        self.assert_replay("<think>" + example + self.XML_CALL, example, self.XML_CALL)
+        example = "``one ` " + self.XML_CALL + " ` two`` Now call. "
+        self.assert_replay("<think>" + example + self.XML_CALL, example, self.XML_CALL)
+
+    def test_invalid_candidate_does_not_block_later_real_call(self):
+        for invalid in (
+            "<tool_call>{...}</tool_call>",
+            "<tool_call><function=lookup>unstructured prose</function></tool_call>",
+            "<tool_call><function=other></function></tool_call>",
+        ):
+            self.assert_replay(
+                "<think>" + invalid + " Now call. " + self.XML_CALL,
+                invalid + " Now call. ",
+                self.XML_CALL,
+                request=self.request(),
+            )
+
+    def test_late_closer_all_splits_preserves_parameter_literals(self):
+        for call in (self.XML_CALL, self.JSON_CALL):
+            call = call.replace("Paris", "literal </think>")
+            self.assert_replay(
+                "<think>decide " + call + "\n</think>answer </think>",
+                "decide ",
+                call + "\nanswer </think>",
+                request=self.request(),
+            )
+            self.assert_replay("<think>" + call + "</thi", "", call)
+
+    def test_json_sentinel_inside_string_all_splits(self):
+        call = self.JSON_CALL.replace("Paris", "literal </tool_call>")
+        self.assert_replay("<think>" + call, "", call, request=self.request())
+
+    def test_json_quotes_escapes_and_unicode_all_splits(self):
+        payload = {"name": "lookup", "arguments": {"city": 'Paris "quoted" \\path\n北京'}}
+        call = "<tool_call>" + json.dumps(payload, ensure_ascii=False) + "</tool_call>"
+        self.assert_replay("<think>" + call, "", call, request=self.request())
+
+    def test_incomplete_and_malformed_calls_flush_as_reasoning(self):
+        malformed = [
+            self.XML_CALL[:-1],
+            "<tool_call><fun",
+            "<tool",
+            self.XML_CALL.replace("</parameter>", ""),
+            self.XML_CALL.replace("city", "wrong"),
+            self.XML_CALL.replace("lookup", "unknown"),
+            self.XML_CALL.replace("<parameter=city>Paris</parameter>", ""),
+            self.XML_CALL.replace("<parameter=city>Paris</parameter>", "<parameter=city>Paris</parameter>" * 2),
+            self.JSON_CALL.replace('"city":"Paris"', '"city":42'),
+            self.JSON_CALL.replace('"arguments":', '"wrong":'),
+            self.JSON_CALL.replace("}}", "}"),
+            '<tool_call>{"name":"lookup","arguments":{"city":NaN}}</tool_call>',
+        ]
+        for call in malformed:
+            for stream_reasoning in (True, False):
+                self.assert_replay(
+                    "<think>decide " + call,
+                    "decide " + call,
+                    "",
+                    request=self.request(),
+                    stream_reasoning=stream_reasoning,
+                )
+
+    def test_disabled_missing_and_forced_tools(self):
+        requests = [
+            SimpleNamespace(tools=[], tool_choice="auto"),
+            SimpleNamespace(tools=None, tool_choice=None),
+            self.request(tool_choice="none"),
+            self.request(tool_choice={"type": "function", "function": {"name": "other"}}),
+        ]
+        for request in requests:
+            self.assert_replay("<think>" + self.XML_CALL, self.XML_CALL, "", request=request)
+        self.assert_replay(
+            "<think>" + self.XML_CALL,
+            "",
+            self.XML_CALL,
+            request=self.request(tool_choice={"type": "function", "function": {"name": "lookup"}}),
+        )
+
+    def test_xml_nonfinite_number_arguments_stay_reasoning(self):
+        schema = {
+            "type": "object",
+            "properties": {"city": {"type": "number"}},
+            "required": ["city"],
+        }
+        for value in ("NaN", "Infinity", "-Infinity"):
+            call = self.XML_CALL.replace("Paris", value)
+            self.assert_replay(
+                "<think>" + call, call, "", request=self.request(schema=schema)
+            )
+
+    def test_request_schema_types_and_local_refs(self):
+        schema = {
+            "type": "object",
+            "$defs": {"city": {"type": "string", "enum": ["Paris"]}},
+            "properties": {"city": {"$ref": "#/$defs/city"}},
+            "required": ["city"],
+            "additionalProperties": False,
+        }
+        self.assert_replay("<think>" + self.XML_CALL, "", self.XML_CALL, request=self.request(schema))
+        for schema in (
+            {"type": "not-a-json-schema-type"},
+            {"$ref": "https://example.invalid/schema.json"},
+            {"$dynamicRef": "https://example.invalid/schema.json#node"},
+        ):
+            with patch("urllib.request.urlopen", side_effect=AssertionError("Network schema resolution")):
+                self.assert_replay("<think>" + self.XML_CALL, self.XML_CALL, "", request=self.request(schema))
+
+    def test_xml_parameter_conversion_matches_declared_schema(self):
+        for kind, value, accepted in (
+            ("integer", "42", True),
+            ("integer", "wrong", False),
+            ("boolean", "true", True),
+            ("boolean", "wrong", False),
+            ("array", '["Paris"]', True),
+            ("array", "not-json", False),
+        ):
+            schema = {
+                "type": "object",
+                "properties": {"city": {"type": kind}},
+                "required": ["city"],
+                "additionalProperties": False,
+            }
+            call = self.XML_CALL.replace("Paris", value)
+            self.assert_replay(
+                "<think>" + call,
+                "" if accepted else call,
+                call if accepted else "",
+                request=self.request(schema),
+            )
+
+    def test_explicit_close_uses_existing_normal_tool_path(self):
+        self.assert_replay(
+            "<think>decide</think>" + self.XML_CALL,
+            "decide",
+            self.XML_CALL,
+            request=SimpleNamespace(tools=[], tool_choice="none"),
+        )
+
+    def test_reasoning_parser_passes_request_context(self):
+        for model_type in ("qwen3", "qwen3-thinking"):
+            request = self.request(tool_choice="none")
+            parser = ReasoningParser(model_type, request=request)
+            reasoning, normal = parser.parse_non_stream("<think>" + self.XML_CALL)
+            self.assertEqual((reasoning, normal), (self.XML_CALL, ""))
+
+    def test_nonempty_fallback_cannot_promote_incomplete_call(self):
+        self.assert_replay(
+            "<think>decide <tool_call><function=lookup>",
+            "decide <tool_call><function=lookup>",
+            "",
+            force_nonempty_content=True,
+        )
 
 
 class TestInklingDetector(CustomTestCase):

@@ -351,8 +351,24 @@ def monitor(cli):
             raise
 
 
+def performance_flags(plan):
+    """Performance-only flags survive phase cloning and OOM migration."""
+    flags = plan.get("performance_flags", {})
+    require(isinstance(flags, dict) and set(flags) <= {"training_allocator_reclaim_mib", "training_expert_stream"},
+            "Unapproved runtime performance flag")
+    value = flags.get("training_allocator_reclaim_mib", 0)
+    require(type(value) is int and value >= 0, "Invalid allocator reclaim threshold")
+    stream = flags.get("training_expert_stream", False)
+    require(type(stream) is bool, "Invalid expert stream toggle")
+    argv = ["--training-allocator-reclaim-mib", str(value)] if value else []
+    if stream:
+        argv.append("--training-expert-stream")
+    return argv
+
+
 def execute_phase(module, plan, receipt, supervisor):
     output = Path(plan["output"])
+    runtime_flags = performance_flags(plan)
     require(not (Path(plan["root"]) / "runs" / plan["run_id"]).exists(), "Recovery run already exists")
     output.mkdir(mode=0o700, exist_ok=False)
     expanded.exclusive_json(output / "plan.json", plan)
@@ -410,7 +426,7 @@ def execute_phase(module, plan, receipt, supervisor):
             check_markers(plan)
             time.sleep(1)
         module.trainer_command = lambda a, r, t, p: expanded.command(
-            argparse.Namespace(trainer_command=original_command), plan, a, r, t, p)
+            argparse.Namespace(trainer_command=original_command), plan, a, r, t, p) + runtime_flags
         module.atomic = guarded_atomic
         module.supervise(args, Path(plan["root"]), output, state, attempt)
         module.atomic = original_atomic

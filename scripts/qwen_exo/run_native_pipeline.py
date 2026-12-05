@@ -5,6 +5,9 @@ forward/backward/Adam admission check with synthetic tokens and discarded
 updates; it never publishes a training checkpoint. Train mode preserves the
 saved permutation, attempted-example cursor, Adam ages and learning rate.
 Changing prepared data requires an explicit latest-checkpoint dataset transfer.
+--training-allocator-reclaim-mib is a performance-only, default-off threshold
+for unused CUDA allocator blocks at the idle pre-input boundary. Cleanup time
+is reported separately; forward/update math and checkpoint metadata are unchanged.
 """
 from __future__ import annotations
 
@@ -53,8 +56,12 @@ def build_parser():
     p.add_argument('--training-qsa-reuse-kv', action='store_true', help='Share read-only expanded KV gathers and paired ordered reductions')
     p.add_argument('--training-expert-stream', action='store_true', help='Bounded lookahead for immutable NVFP4 expert weights')
     p.add_argument('--training-qsa-cache-mib', type=int, default=0, help='Compressed indices per suffix QSA layer, never retained across steps')
+    p.add_argument('--training-allocator-reclaim-mib', type=int, default=0,
+                   help='Reclaim unused CUDA allocator blocks before input when reserved-minus-allocated reaches this MiB; 0 disables, cleanup timed separately')
     p.add_argument('--training-selective-checkpoint-policy', type=json.loads, help='Explicit length- and memory-bounded frozen GEMM retention policy')
     p.add_argument('--verify-one-update', action='store_true', help='Export private numerical evidence for exactly one isolated same-data update')
+    p.add_argument('--verification-allocator-precondition-mib', type=int, default=0,
+                   help='TEST ONLY: synthetic zero-filled cached CUDA block before an isolated train --verify-one-update --export-numerics --steps 1 gate; forbidden in production')
     p.add_argument('--export-numerics', action='store_true', help='Private gradients/next parameters for capacity or an explicit matched one-update gate')
     p.add_argument('--training-first-update-witness', help='Immutable v1 witness for exact first production update admission before COMPLETE')
     p.add_argument('--training-first-update-witness-sha256', help='Required SHA-256 of the first-update witness JSON')

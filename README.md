@@ -117,6 +117,8 @@ Score Bias 可以把相关的系统规约、工具轨迹和历史证据提供给
 
 长思考和多轮工具调用最容易出现截断、半个 tool call 或 reasoning 泄漏。QWEN-EXO 将 reasoning、tool call、tool output 和最终 output 分开处理，并对不完整响应提供受控恢复路径。即使模型在预算边界停止，也不会把半截内部思考直接冒充最终答案。
 
+Qwen3解析器支持模型未输出 `</think>` 时的受控工具边界恢复：跨delta缓冲完整Qwen XML／JSON工具块，核对本次请求的工具名、`tool_choice`和参数schema，再交给原工具解析器产生标准调用事件；不会另行执行reasoning文本。标签／函数前缀分块、预填充THINK、引用示例后接真实调用和迟到的结束标签均保持流式／非流式一致。代码围栏、引号、占位／畸形／未闭合调用留在reasoning，截断时不补造参数；schema引用仅本地解析，不访问远程URL。引用过滤是保守的语法边界，不是对模型意图的证明；客户端仍须保留工具授权和副作用确认。该兼容处理不启用THINK抑制、不改变推理预算或模型权重。
+
 Responses 的思考预算截断独立于 Observer 和外部记忆工具；它限制目标模型实际生成的思考 tokens，因此保留 EAGLE/MTP 也可执行预算截断。未强制自动且显式关闭 THINK 时不进入两阶段路径；截断后用剩余总输出预算继续回答，耗尽总预算仍标记 `incomplete`。思考与回答在同一个调度请求内完成，自问注入（截断自检问题、Think 中途发散自问）已整体移除。思考期间还有两项可配置的 logit 塑形：思考超过 `qwen_exo_think_suppress_after_tokens`（参考启动模板为 512；独立 CLI 默认 1024）后压低 Wait / Hmm / Alternatively / 等等 等反复验证用词；思考用到预算的 `qwen_exo_think_landing_start_ratio`（默认 0.75）后逐步提高 `</think>` 的概率（软着陆），预算用完时仍由硬截断兜底。`reasoning.budget_forced.observed_tokens` 是实际截断位置；API `reasoning_tokens` 还会计入合成边界／截断控制文本，不应直接等同于该生成限额。
 
 未开启强制自动预算时，托管设置 `default_enable_thinking` 控制未显式指定时是否思考，显式请求设置优先；`default_preserve_thinking` 控制模板是否保留历史 assistant 思考。保留历史不会恢复客户端未发送的 THINK，客户端仍须提供历史推理。
@@ -277,6 +279,10 @@ CUDA 单阶段、非 speculative 调度在后台 prefill 分块边界交替让�
 
 Flash-Next 原生中层训练检查点使用独立的 `qwen_exo_native_mid_lora` profile，不走通用 PEFT 加载器。schema 为 `1`，声明 `name`、绝对路径 `adapter_path` / `base_profile`、`adapter_sha256`、`base_config_sha256`、`base_index_sha256`，以及检查点元数据中的 `base_identity`。候选目录必须使用原始权重分片的硬链接和独立 config；除该字段及经过校验的 SM120 执行标记外，不得改变底模配置。支持 TP=EP=PP=1、48 层 Qwen4Exp 主模型第16–31层：v2/rank8 与 v3/rank32 保留旧共享 down-only，v4 增加共享 gate/up/down，v5 另加全部512个路由专家 gate/up/down 的 rank4/alpha8。共享分支 alpha16；其他组合明确拒绝。rank32 按训练时相同的四个 rank8 块顺序计算并相加，B 块在启动时连续打包，不能替换成一次 rank32 GEMM。启动时验证完整 FP32 adapter，并以 FP32 计算残差、转回 BF16 后缩放相加；共享 gate/up 残差写入合并投影对应半区，发生在 SiLU／乘法之前。路由专家保留原始 NVFP4 权重，使用 BF16 解码权重、FP32 计算和完整 gate/up/down LoRA 的独立推理路径，不重新量化合并，也不注入 MTP draft。所有推理路径共享固定残差，拒绝请求另选 adapter、动态 LoRA 和原地权重更新。更换检查点须切换 profile、重启并重建对应原生状态；draft 词表映射须重新绑定候选 config 哈希，但保留 token IDs。真实验证覆盖普通/流式 Responses、六行生成、零生成评分和 target/draft Decode Graph 捕获；训练 W4A16 与线上量化路径仍有差异，这些检查不证明质量提升。
 
+v6 Attention/GDN 推理支持从第16层到31／35／39／43／47层的完整 adapter；v2–v5 仍保持16–31层范围。加载器按元数据严格验证全量 canonical 名称、shape、连续 offsets、哈希及有限值，最大 adapter 3GiB、header 64MiB；不得只加载中间16层后忽略尾部。16–47层包含98,800个 A/B 张量，推理安装覆盖96个共享投影、全部32层路由专家和152个 QSA/GDN 投影。实际单卡部署检查核对当前 boot 的 adapter SHA 和首次应用记录；GPU kernel 兼容不等于所有训练精度与推理逐位一致。
+
+DGX 改动同步到 SM120 时保留现有单卡优化，仅移植可移植的 prefill 部分：QSA 查询 RoPE 的位置最大值在一次 forward 内复用，复用 batch 时由执行入口重置；packed-varlen PLE 短卷积保留 chunk/radix 状态写回和不支持形状的原路径。必须一起同步相关 producer/consumer，不能混入未验收的 SM121 joint-A、grouped GEMM 或 CUDA MQA decode 改动。单卡验收检查主状态／tracking 状态精确一致、图重放和实际长前缀生成；卷积输出按既有数值容差比较，不据此宣称整模型逐位等价或无对照的速度提升。
+
 原生 adapter 为显式可选：加载后的外层配置没有 `qwen_exo_native_mid_lora` 时，不访问本地 adapter profile，普通 Hugging Face 模型 ID 保持可用；字段存在但格式无效、缺少 QWEN-EXO 隔离或磁盘声明消失时明确拒绝。
 
 `QWEN_EXO_NATIVE_LORA_MULTIPLIER` 控制原生 LoRA 的统一推理倍率，默认 `1.0`，只接受有限的 `0 < s <= 2`。主模型安装适配器前，将所有 Shared、Routed、QSA/GDN 的 FP32 B 张量复制并乘以 s；A、原始 adapter 文件和 alpha/r 元数据保持不变，报告中的 `inference_multiplier` 标明实际值。倍率在普通／融合路径及 CUDA Graph 打包前固定，必须重启生效，不能热改或沿用旧 KV/GDN 状态；draft 模型不安装该 adapter。数学上对应 s·(alpha/r)BA，但 FP32 B 缩放发生在 BF16 残差舍入前，不保证与舍入后乘 s 逐位相同。该参数不会自行恢复默认值；效果须另做同检查点对照，健康检查不代表质量提升。
@@ -344,6 +350,12 @@ GB10 主机本地 FLA autotune 曾导致相同输入的 GDN 输出不同。训�
 正式续训可显式启用 `--training-qsa-cache-mib 192 --training-qsa-reuse-kv`：每层 checkpoint 只缓存压缩块选择，反向按已验证的 head 来源复用只读 K/V gather，并成对执行保持原顺序的 dK/dV 累加；不共享各 head 的梯度。保留原前向时，不启用 `--training-qsa-topk` 或 `--training-qsa-trim-future`。`guarded_backward` 切换使用独立的 `guard_pending` 回执与 `--training-first-update-witness`／`--training-first-update-witness-sha256`，绑定同父检查点、同输入及既有基准；首个正式更新在四节点核对前向、全部梯度、下一步 Adam/RNG 后才发布 `COMPLETE.json`，通过后同进程继续。它不是预先通过的完整数值验收，失败也不会发布未通过的更新。
 
 一次真实176,175-token同起点对照中，该原前向配置的正式更新与基准四个 owner shard 及 `COMPLETE.json` 字节摘要完全一致；前向／反向／更新计时由2399.53秒降至1804.04秒（约1.33倍，耗时减少24.8%），其中反向由1590.43秒降至956.58秒。计时不含检查点写盘及更新后的首步状态核验；仅代表该固定运行时的一个完整样本，不代表全部样本或训练质量收益。检查只输出哈希和数值统计，不查看或展示训练正文。
+
+GB10 统一内存上的长期训练可显式启用 `--training-allocator-reclaim-mib 8192`（默认0关闭）：只在前一计算图及梯度已释放、下一输入尚未准备的空闲边界，检查 reserved−allocated；达到阈值后同步、回收不可达对象并释放未使用的 CUDA allocator 块，不清除模型／packed 权重缓存，不改 loss、Adam、RNG、样本顺序或检查点数值契约。`training_allocator_reclaim` 记录实际回收量，`allocator_cleanup_seconds` 与训练计算耗时分别报告，评价整步性能须把两者相加。保留内存池过大可能挤压 mmap 权重／PLE 页缓存，但 reserved 字节不等于活跃张量。
+
+同一77,442-token实际目标、同父检查点的四机对照中，两边均用显式测试专用80GiB零填充后释放的块复现高保留池；回收配置保留了全部98,800参数、活动梯度、前向、Adam及RNG的精确一致，计算加回收耗时由1156.08秒降到913.30秒（约1.266倍）。这是受控内存压力案例，不是所有样本的保证。`--verification-allocator-precondition-mib` 仅允许显式单步数值验收，正式训练禁止带入。`resume_spark_direct_fix.py` 使用暂停捕获、物理A/B证据与源码SHA恢复最新完整检查点的原游标，不做数据迁移或额外重放；独立监控和既定OOM恢复保留该性能开关。
+
+`--training-expert-stream` 仍是默认关闭的实验选项，不因前向／梯度一致就自动启用。一次相同父检查点的26,701／77,442-token四机对照中，两组的前向、98,800参数及活动梯度、Adam、RNG均严格一致，但预取使完整验收步骤分别慢约6.1%／2.2%，因此未采用。此计时包含数值导出、缓存回收与检查点提交，不等于无导出的正常训练耗时。续训入口将基线性能开关绑定到暂停时的实际配置，精确验收后可选择保留基线；若实验未通过，独立的 `spark-unchanged-baseline-resume-admission-v1` 只允许凭物理失败证据恢复原运行时代码与原开关，不能把失败当作候选准入。预取开关采用严格布尔校验，获准后才随既有OOM恢复转发。
 
 `prepare_pipeline_continuation.py` 以原始目标坐标恢复真实长历史，不填充；当前原 Think/答案监督、历史 masked、完整工具单元边界不变。`run_spark_continuation.py` 需源码/数据/父检查点绑定的严格验收回执，支持容量失败有限回退和一次额外完整重放，不对身份/数值错误回退、不自动部署。私有运行目录 `STOP` 停当前及后续，`NO_REPLAY` 只取消未来额外轮；最新 checkpoint 损坏时不允许选旧 checkpoint 重做已提交目标。
 
