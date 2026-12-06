@@ -28,26 +28,30 @@ def _reuse_kernels():
         tl.device_assert((weight >= 0) & (weight < float("inf")), "invalid routed weight")
         # Clamping protects the load address even for an assertion-failing input.
         expert = tl.minimum(tl.maximum(raw_expert, 0), E - 1)
-        rr = tl.arange(0, R)
-        gate = tl.full((R,), 0, tl.float32)
-        up = tl.full((R,), 0, tl.float32)
         if not ZERO_PAD or ((raw_expert >= 0) & (raw_expert < E)):
             kk = tl.arange(0, BK)
-            for start in range(tl.cdiv(K, BK)):
-                k = start * BK + kk
-                x = tl.load(X + (route // TOP) * K + k, k < K, 0).to(tl.float32)
-                ga = tl.load(GA + (expert * R + rr[:, None]) * K + k[None, :],
-                             k[None, :] < K, 0)
-                ua = tl.load(UA + (expert * R + rr[:, None]) * K + k[None, :],
-                             k[None, :] < K, 0)
-                gate += tl.sum(ga * x[None, :], 1)
-                up += tl.sum(ua * x[None, :], 1)
+            for block in tl.static_range(R // 4):
+                rr = block * 4 + tl.arange(0, 4)
+                gate = tl.full((4,), 0, tl.float32)
+                up = tl.full((4,), 0, tl.float32)
+                for start in range(tl.cdiv(K, BK)):
+                    k = start * BK + kk
+                    x = tl.load(X + (route // TOP) * K + k, k < K, 0).to(tl.float32)
+                    ga = tl.load(GA + (expert * R + rr[:, None]) * K + k[None, :],
+                                 k[None, :] < K, 0)
+                    ua = tl.load(UA + (expert * R + rr[:, None]) * K + k[None, :],
+                                 k[None, :] < K, 0)
+                    gate += tl.sum(ga * x[None, :], 1)
+                    up += tl.sum(ua * x[None, :], 1)
+                tl.store(Z + route * R + rr, gate)
+                tl.store(Z + (COUNT + route) * R + rr, up)
         elif ZERO_PAD:
             n = tl.arange(0, BP)
             tl.store(PAD_OUT + route * N + n, 0, n < N)
             tl.store(PAD_OUT + (COUNT + route) * N + n, 0, n < N)
-        tl.store(Z + route * R + rr, gate)
-        tl.store(Z + (COUNT + route) * R + rr, up)
+            pad_rr = tl.arange(0, R)
+            tl.store(Z + route * R + pad_rr, 0)
+            tl.store(Z + (COUNT + route) * R + pad_rr, 0)
 
     @triton.jit
     def plan_reduction(IDS, WEIGHTS, ORDER, ORDERED_WEIGHTS,

@@ -19,10 +19,14 @@ from collections.abc import Mapping
 
 import torch
 
+from .native_routed_lora_geometry import (
+    ROUTED_BLOCK_SCHEMA, ROUTED_PARAMETER, expand_routed_targets, split_routed_target,
+)
+
 SHARD_SCHEMA = "native-pipeline-lora-shard-v1"
 COMPLETE_SCHEMA = "native-pipeline-lora-complete-v1"
 _SOURCE_SCHEMA = "native-mid-lora-training-state-v1"
-_ROUTED = re.compile(r"^model\.layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.lora_[AB]$")
+_ROUTED = ROUTED_PARAMETER
 _CANONICAL = re.compile(r"^model\.layers\.\d+\..+\.lora_[AB]$")
 _AGES = ("parameter_step_offsets", "parameter_birth_steps", "parameter_inactive_steps")
 
@@ -128,7 +132,7 @@ def _validate_metadata(metadata, names):
     _require(isinstance(metadata, dict) and set(metadata) ==
              {"schema", "identity", "config", "targets", "shapes", "adapter_dtype", "weight_reference"},
              "Invalid full adapter metadata")
-    _require(metadata["schema"] == "native-mid-lora-attention-gdn-v6-fp32-block8"
+    _require(metadata["schema"] in {"native-mid-lora-attention-gdn-v6-fp32-block8", ROUTED_BLOCK_SCHEMA}
              and metadata["adapter_dtype"] == "torch.float32", "Unsupported source adapter schema")
     targets = metadata["targets"]
     _require(isinstance(targets, list) and len(set(targets)) == len(targets)
@@ -139,6 +143,30 @@ def _validate_metadata(metadata, names):
     for shape in metadata["shapes"].values():
         _require(isinstance(shape, list) and len(shape) == 2
                  and all(type(size) is int and size > 0 for size in shape), "Invalid adapter shape")
+    if metadata["schema"] == ROUTED_BLOCK_SCHEMA:
+        rank = metadata["config"].get("routed_rank")
+        _require(type(rank) is int and rank in (8, 16)
+                 and metadata["config"].get("routed_alpha") == 2 * rank,
+                 "Invalid independently aged routed rank/alpha")
+        expected = []
+        for target in targets:
+            routed = split_routed_target(target)
+            _require((".rank_blocks." not in target and ".mlp.experts." not in target) or routed is not None,
+                     "Invalid routed block target")
+            if routed is None:
+                expected.append(target)
+            elif routed[1] == 0:
+                expected.extend(expand_routed_targets(target, rank))
+            if routed is not None:
+                base = routed[0]
+                for suffix, axis in ((".lora_A", 0), (".lora_B", 1)):
+                    shape = metadata["shapes"][target + suffix]
+                    _require(shape[axis] == 4 and shape == metadata["shapes"].get(base + suffix),
+                             "Invalid routed block shape")
+        _require(expected == targets, "Incomplete or unordered routed rank blocks")
+    else:
+        _require(not any(".rank_blocks." in name for name in names),
+                 "Independent routed blocks require v7 schema")
 
 
 def _validate_tensor(tensor, shape, label):
@@ -416,6 +444,15 @@ def _validate_shard(payload):
     owned_set = set(owned)
     _require(owned == [name for name in names if name in owned_set], "Owned names violate global order")
     _require(set(payload["adapter"]) == set(owned), "Incomplete rank adapter")
+    if payload["adapter_metadata"]["schema"] == ROUTED_BLOCK_SCHEMA:
+        _require(payload["training"].get("config") == payload["adapter_metadata"]["config"],
+                 "Routed block training/adapter config mismatch")
+        for name in owned:
+            routed = _ROUTED.fullmatch(name)
+            if routed is not None and routed.group("block") is not None:
+                base = split_routed_target(name.rsplit(".", 1)[0])[0]
+                _require(base + "." + name.rsplit(".", 1)[1] in owned_set,
+                         "Routed rank block differs from base owner")
     _validate_progress(payload["progress"], names, payload["training"])
     _validate_rng(payload["rng"])
     ids = _validate_groups(payload["global_optimizer_groups"], names, payload["training"])

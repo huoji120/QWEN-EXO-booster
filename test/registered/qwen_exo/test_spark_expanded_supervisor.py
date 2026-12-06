@@ -428,7 +428,6 @@ def test_expanded_complete_above_old_json_bound_loads(driver,tmp_path):
     # Synthetic metadata, no model tensors or trajectory data.
     path=tmp_path/"expanded-COMPLETE.json"
     path.write_text('{"canonical_metadata":"'+'x'*(34*1024*1024)+'"}')
-    assert driver.evidence.MAX_JSON==128*1024*1024
     assert len(driver.evidence.load(path)["canonical_metadata"])==34*1024*1024
 
 
@@ -479,6 +478,14 @@ def test_controller_repair_exact_bound_failure_admitted(driver,tmp_path,monkeypa
     assert admitted["newest_checkpoint"]["cursor"]==65
     assert migration["adapter"]["sha256"]=="a"*64
     assert pin["path"]=="/migration"
+
+def test_controller_repair_rejects_bound_below_committed_metadata(driver,tmp_path,monkeypatch):
+    plan,original,state,receipt,_=repair_fixture(driver,tmp_path,monkeypatch)
+    manifest=Path(receipt["newest_checkpoint"]["directory"])/"COMPLETE.json"
+    monkeypatch.setattr(driver.evidence,"MAX_JSON",manifest.stat().st_size-1)
+    with pytest.raises(ValueError,match="cannot read committed metadata"):
+        driver.controller_repair(plan,original,state,SimpleNamespace(alive=lambda _:False))
+
 
 
 def test_controller_repair_other_error_is_not_generic_retry(driver,tmp_path,monkeypatch):

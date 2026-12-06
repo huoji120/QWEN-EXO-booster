@@ -147,7 +147,8 @@ def run(args, report):
         report["stage"] = {"operation": "load_layer", "layer": layer_id}
         layer, tensors, provenance = reference.load_layer(args.base_profile, args.adapter, layer_id)
         report["layers"].append(provenance)
-        adapter = serving.RoutedLoRA(layer, tensors, rank=4, alpha=8., layer_id=layer_id,
+        adapter = serving.RoutedLoRA(layer, tensors, rank=provenance["routed_rank"],
+                                     alpha=provenance["routed_alpha"], layer_id=layer_id,
                                      projection_variant="auto", projection_bn=8)
         adapter.finalize()
         for size in args.sizes:

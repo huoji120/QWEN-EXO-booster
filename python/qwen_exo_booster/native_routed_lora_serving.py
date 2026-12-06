@@ -28,6 +28,7 @@ import weakref
 
 import torch
 import torch.nn.functional as F
+from qwen_exo_booster.native_routed_lora_geometry import routed_block_count
 
 from qwen_exo_booster.sm121_candidates import (
     native_routed_grouped_gemm_enabled,
@@ -36,9 +37,48 @@ from qwen_exo_booster.sm121_candidates import (
 
 
 @lru_cache(maxsize=1)
+def _rank_block_kernels():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def project_a_block(X, A, expert, row, block: tl.constexpr,
+                        K: tl.constexpr, R: tl.constexpr, BK: tl.constexpr):
+        rr = block * 4 + tl.arange(0, 4)
+        kk = tl.arange(0, BK)
+        total = tl.full((4,), 0, tl.float32)
+        for start in range(tl.cdiv(K, BK)):
+            k = start * BK + kk
+            x = tl.load(X + row * K + k, k < K, 0).to(tl.float32)
+            a = tl.load(A + (expert * R + rr[:, None]) * K + k[None, :],
+                        k[None, :] < K, 0)
+            total += tl.sum(a * x[None, :], 1)
+        return total
+
+    @triton.jit
+    def residual(B, Z, expert, route, n, N: tl.constexpr, R: tl.constexpr):
+        # Block zero keeps its original four-wide tree, without a leading +0.
+        rr = tl.arange(0, 4)
+        b = tl.load(B + (expert * N + n[:, None]) * R + rr[None, :],
+                    n[:, None] < N, 0)
+        z = tl.load(Z + tl.maximum(route, 0) * R + rr, route >= 0, 0)
+        delta = tl.sum(b * z[None, :], 1)
+        for block in tl.static_range(1, R // 4):
+            columns = block * 4 + rr
+            b = tl.load(B + (expert * N + n[:, None]) * R + columns[None, :],
+                        n[:, None] < N, 0)
+            z = tl.load(Z + tl.maximum(route, 0) * R + columns, route >= 0, 0)
+            delta = delta + tl.sum(b * z[None, :], 1)
+        return delta
+
+    return project_a_block, residual
+
+
+@lru_cache(maxsize=1)
 def _kernels():
     import triton
     import triton.language as tl
+    project_a_block, residual = _rank_block_kernels()
 
     @triton.jit
     def validate_routes(IDS, WEIGHTS, COUNT: tl.constexpr, E: tl.constexpr):
@@ -55,17 +95,11 @@ def _kernels():
                   BK: tl.constexpr):
         route = tl.program_id(0)
         expert = tl.maximum(tl.load(IDS + route), 0)
-        rr = tl.arange(0, R)
-        kk = tl.arange(0, BK)
-        total = tl.full((R,), 0, tl.float32)
         row = route // TOP if COMMON else route
-        for start in range(tl.cdiv(K, BK)):
-            k = start * BK + kk
-            x = tl.load(X + row * K + k, k < K, 0).to(tl.float32)
-            a = tl.load(A + (expert * R + rr[:, None]) * K + k[None, :],
-                        k[None, :] < K, 0)
-            total += tl.sum(a * x[None, :], 1)
-        tl.store(Z + route * R + rr, total)
+        for block in tl.static_range(R // 4):
+            total = project_a_block(X, A, expert, row, block, K, R, BK)
+            rr = block * 4 + tl.arange(0, 4)
+            tl.store(Z + route * R + rr, total)
 
     @triton.jit
     def project_base(W, BS, GS, X, IDS, B, Z, Y,
@@ -99,11 +133,7 @@ def _kernels():
             weight = (value * (block_scale * global_scale)).to(tl.bfloat16).to(tl.float32)
             x = tl.load(X + row * K + k, k < K, 0).to(tl.float32)
             acc += tl.sum(weight * x[None, :], 1)
-        rr = tl.arange(0, R)
-        b = tl.load(B + (expert * N + n[:, None]) * R + rr[None, :],
-                    n[:, None] < N, 0)
-        z = tl.load(Z + route * R + rr)
-        delta = tl.sum(b * z[None, :], 1).to(tl.bfloat16).to(tl.float32)
+        delta = residual(B, Z, expert, route, n, N, R).to(tl.bfloat16).to(tl.float32)
         delta = (delta * SCALE).to(tl.bfloat16).to(tl.float32)
         result = acc.to(tl.bfloat16).to(tl.float32) + delta
         tl.store(Y + route * N + n, result.to(tl.bfloat16), n < N)
@@ -138,15 +168,12 @@ def _kernels():
 def _projection_kernels():
     import triton
     import triton.language as tl
+    _, residual = _rank_block_kernels()
 
     @triton.jit
     def finish_projection(acc, B, Z, Y, expert, route, n,
                           N: tl.constexpr, R: tl.constexpr, SCALE: tl.constexpr):
-        rr = tl.arange(0, R)
-        b = tl.load(B + (expert * N + n[:, None]) * R + rr[None, :],
-                    n[:, None] < N, 0)
-        z = tl.load(Z + route * R + rr)
-        delta = tl.sum(b * z[None, :], 1).to(tl.bfloat16).to(tl.float32)
+        delta = residual(B, Z, expert, route, n, N, R).to(tl.bfloat16).to(tl.float32)
         delta = (delta * SCALE).to(tl.bfloat16).to(tl.float32)
         result = acc.to(tl.bfloat16).to(tl.float32) + delta
         tl.store(Y + route * N + n, result.to(tl.bfloat16), n < N)
@@ -216,13 +243,54 @@ def _projection_kernels():
     return project_base_tiled, finish_split_projection
 
 
+def _pack_adapters(tensors, rank, experts, hidden, intermediate, device):
+    """Validate every independent leaf, then pack only the small FP32 adapters."""
+    blocks = routed_block_count(rank)
+    expected = {"gate_a": (4, hidden), "gate_b": (intermediate, 4),
+                "up_a": (4, hidden), "up_b": (intermediate, 4),
+                "down_a": (4, intermediate), "down_b": (hidden, 4)}
+    if set(tensors) != set(range(experts)):
+        raise ValueError("routed adapter must contain every expert")
+    source_device = None
+    for expert in range(experts):
+        if set(tensors[expert]) != set(expected):
+            raise ValueError("routed adapter projection set mismatch")
+        for name, shape in expected.items():
+            leaves = (tensors[expert][name],) if blocks == 1 else tensors[expert][name]
+            if not isinstance(leaves, tuple) or len(leaves) != blocks:
+                raise ValueError("routed adapter rank block coverage mismatch")
+            for tensor in leaves:
+                if (not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != shape
+                        or tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all())):
+                    raise ValueError("invalid routed FP32 adapter tensor")
+                if source_device is None:
+                    source_device = tensor.device
+                elif tensor.device != source_device:
+                    raise ValueError("routed adapter source devices must match")
+    packed = {}
+    for name, shape in expected.items():
+        if blocks == 1:
+            packed[name] = torch.stack([tensors[n][name] for n in range(experts)]).to(device)
+            continue
+        axis = 0 if name.endswith("_a") else 1
+        full_shape = list(shape)
+        full_shape[axis] = rank
+        storage = torch.empty((experts, *full_shape), dtype=torch.float32, device=source_device)
+        for expert in range(experts):
+            for block, tensor in enumerate(tensors[expert][name]):
+                storage[expert].narrow(axis, block * 4, 4).copy_(tensor)
+        packed[name] = storage.to(device)
+    return packed
+
+
 class RoutedLoRA:
     """Immutable raw-weight views and once-packed FP32 adapters; per-call scratch."""
     def __init__(self, layer, tensors, *, rank, alpha, layer_id,
                  on_first_apply=None, chunk_tokens=64, projection_variant="baseline",
                  projection_bn=4, projection_warps=4):
-        if rank != 4 or alpha != 8.0:
-            raise ValueError("routed serving requires rank4 alpha8")
+        routed_block_count(rank)
+        if type(alpha) not in (int, float) or alpha != 2 * rank:
+            raise ValueError("routed serving requires rank4/8/16 and alpha=2*rank")
         if type(chunk_tokens) is not int or not 1 <= chunk_tokens <= 64:
             raise ValueError("routed scratch chunk must be in [1,64]")
         if projection_variant not in ("baseline", "tiled", "split_k", "auto"):
@@ -290,21 +358,7 @@ class RoutedLoRA:
         weight_swapped = swapped ^ bool(getattr(layer.quant_method, "load_up_proj_weight_first", False))
         self.gate_half = int(weight_swapped)
         self.gate_scale = int(swapped) if self.gs_width == 2 else 0
-        if set(tensors) != set(range(e)):
-            raise ValueError("routed adapter must contain every expert")
-        expected = {"gate_a": (rank,h), "gate_b": (i,rank),
-                    "up_a": (rank,h), "up_b": (i,rank),
-                    "down_a": (rank,i), "down_b": (h,rank)}
-        for expert in range(e):
-            if set(tensors[expert]) != set(expected):
-                raise ValueError("routed adapter projection set mismatch")
-            for name, shape in expected.items():
-                t = tensors[expert][name]
-                if tuple(t.shape) != shape or t.dtype != torch.float32 or not bool(torch.isfinite(t).all()):
-                    raise ValueError("invalid routed FP32 adapter tensor")
-        # Stack directly on the source device, then transfer once per projection.
-        self.adapters = {name: torch.stack([tensors[n][name] for n in range(e)]).to(device)
-                         for name in expected}
+        self.adapters = _pack_adapters(tensors, rank, e, h, i, device)
         self.raw_identity = tuple((id(t), t.data_ptr()) for t in
                                   (self.w13,self.w2,self.bs13,self.bs2,self.gs13,self.gs2))
 

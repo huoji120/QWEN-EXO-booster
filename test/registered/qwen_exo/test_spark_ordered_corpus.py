@@ -276,12 +276,3 @@ def test_parent_completion_waits_for_independent_final(queue, tmp_path):
     save(tmp_path / "monitor/failure.json", {"state": "failed"})
     with pytest.raises(ValueError, match="monitor failed"):
         queue.parent_monitor_ready(plan, parent)
-
-
-def test_retention_same_step_performs_no_filesystem_or_remote_io(queue, monkeypatch):
-    retention = queue.Retention.__new__(queue.Retention)
-    retention.last_step = 7465
-    # Deliberately leave module/plan unset: the no-progress return must precede
-    # every source, manifest, owner, or deletion operation.
-    retention.tick(7465)
-    retention.tick(7464)

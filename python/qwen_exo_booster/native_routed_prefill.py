@@ -19,12 +19,14 @@ import torch
 import torch.nn.functional as F
 
 from .sm121_candidates import native_routed_input_reuse_enabled
+from .native_routed_lora_serving import _rank_block_kernels
 
 
 @lru_cache(maxsize=1)
 def _grouped_kernels():
     import triton
     import triton.language as tl
+    project_a_block, residual = _rank_block_kernels()
 
     @triton.jit
     def count_routes(IDS, COUNTS, COUNT: tl.constexpr, E: tl.constexpr):
@@ -62,30 +64,22 @@ def _grouped_kernels():
                         N: tl.constexpr, BP: tl.constexpr, BK: tl.constexpr = 256):
         route = tl.program_id(0)
         expert = tl.load(IDS + route)
-        rr = tl.arange(0, R)
-        total = tl.full((R,), 0, tl.float32)
         if (expert >= 0) & (expert < E):
-            kk = tl.arange(0, BK)
             row = route // TOP if COMMON else route
-            for start in range(tl.cdiv(K, BK)):
-                k = start * BK + kk
-                x = tl.load(X + row * K + k, k < K, 0).to(tl.float32)
-                a = tl.load(A + (expert * R + rr[:, None]) * K + k[None, :],
-                            k[None, :] < K, 0)
-                total += tl.sum(a * x[None, :], 1)
+            for block in tl.static_range(R // 4):
+                total = project_a_block(X, A, expert, row, block, K, R, BK)
+                rr = block * 4 + tl.arange(0, 4)
+                tl.store(Z + route * R + rr, total)
         else:
             n = tl.arange(0, BP)
             tl.store(PAD_OUT + route * N + n, 0, n < N)
-        tl.store(Z + route * R + rr, total)
+            pad_rr = tl.arange(0, R)
+            tl.store(Z + route * R + pad_rr, 0)
 
     @triton.jit
     def finish(acc, B, Z, Y, expert, route, n,
                N: tl.constexpr, R: tl.constexpr, SCALE: tl.constexpr):
-        rr = tl.arange(0, R)
-        b = tl.load(B + (expert * N + n[:, None]) * R + rr[None, :],
-                    n[:, None] < N, 0)
-        z = tl.load(Z + tl.maximum(route, 0) * R + rr, route >= 0, 0)
-        delta = tl.sum(b * z[None, :], 1).to(tl.bfloat16).to(tl.float32)
+        delta = residual(B, Z, expert, route, n, N, R).to(tl.bfloat16).to(tl.float32)
         delta = (delta * SCALE).to(tl.bfloat16).to(tl.float32)
         result = acc.to(tl.bfloat16).to(tl.float32) + delta
         tl.store(Y + tl.maximum(route, 0) * N + n, result.to(tl.bfloat16),
@@ -196,9 +190,9 @@ def validate(adapter, hidden, ids, weights):
         raise RuntimeError("routed weights have not completed postload")
     if torch.is_grad_enabled():
         raise RuntimeError("routed serving requires no_grad/inference_mode")
-    if (adapter.rank != 4 or adapter.scale != 2.0 or adapter.experts < 1
+    if (adapter.rank not in (4, 8, 16) or adapter.scale != 2.0 or adapter.experts < 1
             or adapter.hidden % 16 or adapter.intermediate % 16):
-        raise ValueError("grouped prefill requires rank4 alpha8 raw NVFP4 geometry")
+        raise ValueError("grouped prefill requires rank4/8/16 scale2 raw NVFP4 geometry")
     if (hidden.device.type != "cuda" or hidden.device != adapter.w13.device
             or hidden.dtype != torch.bfloat16 or hidden.ndim != 2
             or hidden.shape[1] != adapter.hidden or not hidden.is_contiguous()

@@ -29,7 +29,9 @@ from qwen_exo_booster.native_ple_training_backend import (
     _tiny_native_ple_fixture, native_generation_cache_context,
 )
 
-_ROUTED_PARAMETER = re.compile(r"^model\.layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.lora_[AB]$")
+from qwen_exo_booster.native_routed_lora_geometry import ROUTED_BLOCK_SCHEMA, ROUTED_PARAMETER
+
+_ROUTED_PARAMETER = ROUTED_PARAMETER
 
 
 def _file_sha256(path):
@@ -1268,17 +1270,21 @@ def _long_context_adapter_config(path):
     with safe_open(str(path), framework="pt", device="cpu") as source:
         metadata = json.loads((source.metadata() or {}).get("native_mid_lora", "null"))
     schemas = {"native-mid-lora-shared-routed-v5-fp32-block8": 0,
-               "native-mid-lora-attention-gdn-v6-fp32-block8": 16}
+               "native-mid-lora-attention-gdn-v6-fp32-block8": 16,
+               ROUTED_BLOCK_SCHEMA: 16}
     if not isinstance(metadata, dict) or metadata.get("schema") not in schemas:
-        raise ValueError("Long-context SFT requires a complete native full-routed v5 or attention/GDN v6 adapter")
+        raise ValueError("Long-context SFT requires a complete native full-routed v5 or attention/GDN v6/v7 adapter")
     values = dict(metadata["config"])
     values["target_modules"] = tuple(values.get("target_modules", ("down_proj",)))
     config = MidLoraConfig(**values)
-    config.validate(32)
-    if (config.first_layer, config.last_layer, config.rank, config.alpha,
-            config.routed_rank, config.routed_alpha, config.target_modules) != (
-            16, 31, 32, 16., 4, 8., ("gate_proj", "up_proj", "down_proj")):
-        raise ValueError("Long-context SFT requires layers16-31 shared32/16 routed4/8")
+    config.validate(48)
+    if (config.first_layer != 16 or config.last_layer not in (31, 35, 39, 43, 47)
+            or config.rank != 32 or config.alpha != 16.
+            or config.routed_rank not in (4, 8, 16)
+            or config.target_modules != ("gate_proj", "up_proj", "down_proj")):
+        raise ValueError("Long-context SFT requires complete shared32/16 routed rank4/8/16 blocks")
+    if (metadata["schema"] == ROUTED_BLOCK_SCHEMA) != (config.routed_rank > 4):
+        raise ValueError("Long-context SFT routed configuration does not match adapter schema")
     if config.attention_rank != schemas[metadata["schema"]]:
         raise ValueError("Long-context SFT attention configuration does not match adapter schema")
     if not config.gradient_checkpointing or config.to_dict() != metadata["config"]:

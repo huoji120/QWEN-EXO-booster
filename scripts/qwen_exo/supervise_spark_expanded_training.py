@@ -454,6 +454,8 @@ def execute_phase(module, plan, receipt, supervisor):
         require(observer.returncode == 0 and proof["checkpoint"] == latest
                 and proof["plan_sha256"] == digest and proof["state"] == "verified_completed",
                 "Recovery closure mismatch")
+        if plan["retention"].get("mode") == "latest_only":
+            retention.tick(plan["target_step"])
         state.update(status="completed")
         original_atomic(output / "phase.json", state)
         return state, {"name": plan["name"], "checkpoint": latest, "proof": expanded.pin(proof_path)}
@@ -531,7 +533,8 @@ def controller_repair(plan, original, state, module):
             and sha(old_monitor) == original["monitor_sha256"], "Failed monitor source differs")
     require(Path(receipt["fixed_monitor"]["path"]).resolve() == Path(evidence.__file__).resolve()
             and sha(evidence.__file__) == receipt["fixed_monitor"]["sha256"]
-            and evidence.MAX_JSON == 128 * 1024 * 1024, "Fixed bounded metadata monitor differs")
+            and type(evidence.MAX_JSON) is int and 0 < evidence.MAX_JSON <= 512 * 1024 * 1024,
+            "Fixed bounded metadata monitor differs")
     logfile = Path(receipt["failure_log"]["path"])
     require(logfile.resolve().is_relative_to(Path(plan["root"]).resolve())
             and sha(logfile) == receipt["failure_log"]["sha256"], "Repair failure log differs")
@@ -548,7 +551,10 @@ def controller_repair(plan, original, state, module):
     authorization = expanded.resolve_pin(receipt["authorization"])
     _, migration = expanded.validate_authorization(original, authorization)
     checkpoint = receipt["newest_checkpoint"]
-    manifest = expanded.pinned(Path(checkpoint["directory"]) / "COMPLETE.json", checkpoint["complete_sha256"])
+    manifest_path = Path(checkpoint["directory"]) / "COMPLETE.json"
+    require(manifest_path.stat().st_size <= evidence.MAX_JSON,
+            "Fixed monitor cannot read committed metadata")
+    manifest = expanded.pinned(manifest_path, checkpoint["complete_sha256"])
     require(manifest["source"] == {"adapter_sha256":migration["adapter"]["sha256"],
                                    "state_sha256":migration["training_state"]["sha256"]}
             and manifest["progress"]["optimizer_step"] == checkpoint["optimizer_step"]

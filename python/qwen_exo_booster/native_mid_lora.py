@@ -28,6 +28,9 @@ from qwen_exo_booster.native_attention_lora_geometry import (
     ATTENTION_LORA_SCHEMA, attention_projection_seed,
     attention_projection_shapes, attention_projection_targets,
 )
+from qwen_exo_booster.native_routed_lora_geometry import (
+    ROUTED_BLOCK_SCHEMA, ROUTED_BLOCK_WIDTH, expand_routed_targets, split_routed_target,
+)
 from qwen_exo_booster.native_ple_knowledge import NativePLEIdentity, SparseNativePLEDelta
 from qwen_exo_booster.native_ple_training_backend import (
     _checkpoint_contexts,
@@ -96,10 +99,11 @@ class MidLoraConfig:
             raise ValueError("mid_lora_target_modules_invalid")
         if self.target_modules != ("down_proj",) and self.rank != 32:
             raise ValueError("mid_lora_shared_mlp_requires_rank32_block8")
-        if type(self.routed_rank) is not int or self.routed_rank not in (0, 4):
-            raise ValueError("mid_lora_routed_requires_rank4_alpha8")
-        if type(self.routed_alpha) not in (int, float) or self.routed_alpha != 8.0:
-            raise ValueError("mid_lora_routed_requires_rank4_alpha8")
+        if type(self.routed_rank) is not int or self.routed_rank not in (0, 4, 8, 16):
+            raise ValueError("mid_lora_routed_requires_rank4_8_16")
+        if (type(self.routed_alpha) not in (int, float)
+                or self.routed_alpha != (2 * self.routed_rank if self.routed_rank else 8.0)):
+            raise ValueError("mid_lora_routed_requires_alpha_twice_rank")
         if self.routed_rank and (self.target_modules != _SHARED_PROJECTIONS or self.rank != 32):
             raise ValueError("mid_lora_routed_requires_full_shared_rank32")
         if type(self.attention_rank) is not int or self.attention_rank not in (0, 16):
@@ -108,6 +112,8 @@ class MidLoraConfig:
             raise ValueError("mid_lora_attention_requires_rank16_alpha16")
         if self.attention_rank and (not self.routed_rank or self.alpha != 16.0):
             raise ValueError("mid_lora_attention_requires_full_shared_routed")
+        if self.routed_rank > 4 and self.attention_rank != 16:
+            raise ValueError("mid_lora_routed_blocks_require_attention_rank16")
 
 
 def _targets(config: MidLoraConfig, num_experts: int = 512, layer_types=()) -> list[str]:
@@ -115,9 +121,11 @@ def _targets(config: MidLoraConfig, num_experts: int = 512, layer_types=()) -> l
                for i in range(config.first_layer, config.last_layer + 1)
                for name in config.target_modules]
     if config.routed_rank:
-        targets.extend(f"model.layers.{i}.mlp.experts.{expert}.{name}"
+        targets.extend(target
                        for i in range(config.first_layer, config.last_layer + 1)
-                       for expert in range(num_experts) for name in _SHARED_PROJECTIONS)
+                       for expert in range(num_experts) for name in _SHARED_PROJECTIONS
+                       for target in expand_routed_targets(
+                           f"model.layers.{i}.mlp.experts.{expert}.{name}", config.routed_rank))
     return targets + attention_projection_targets(config, layer_types)
 
 
@@ -142,8 +150,10 @@ def inspect_mid_lora_profile(profile, config: MidLoraConfig = MidLoraConfig()) -
         targets = []
         attention_shapes = attention_projection_shapes(config, raw)
         for target in _targets(config, raw["num_experts"], raw["layer_types"]):
-            source_prefix = "model.language_model." + target[6:]
-            routed = ".mlp.experts." in target
+            routed_target = split_routed_target(target)
+            physical_target = routed_target[0] if routed_target else target
+            source_prefix = "model.language_model." + physical_target[6:]
+            routed = routed_target is not None
             info = source.metadata(source_prefix + ".weight")
             shape = source.linear_shape(source_prefix) if routed else info["shape"]
             if target in attention_shapes:
@@ -151,14 +161,14 @@ def inspect_mid_lora_profile(profile, config: MidLoraConfig = MidLoraConfig()) -
             else:
                 expected_shape = [raw["hidden_size"], raw["moe_intermediate_size"] if routed
                                   else raw["shared_expert_intermediate_size"]]
-                if not target.endswith(".down_proj"):
+                if not physical_target.endswith(".down_proj"):
                     expected_shape.reverse()
             if (list(shape) != expected_shape
                     or (not routed and info["dtype"] not in {"BF16", "F16", "F32"})):
                 raise ValueError(f"mid_lora_target_projection_geometry_invalid: {target}")
             targets.append({"name": target, "shape": list(shape), "dtype": info["dtype"],
                             "adapter_parameters": (config.attention_rank if target in attention_shapes
-                                                   else config.routed_rank if routed else config.rank) * sum(shape)})
+                                                   else ROUTED_BLOCK_WIDTH if routed else config.rank) * sum(shape)})
     finally:
         source.close()
     return {"profile": str(root), "identity": identity.to_dict(),
@@ -521,6 +531,7 @@ class NativeMidLoraSuffix(nn.Module):
                 for expert in layer.mlp.experts.lora_experts:
                     for name in _SHARED_PROJECTIONS:
                         yield expert[name]
+                        yield from expert[name].rank_blocks.values()
         for name in self.attention_target_names:
             _, _, index, owner, projection = name.split(".")
             yield getattr(getattr(self.layers[int(index) - self.config.first_layer], owner), projection)
@@ -548,8 +559,11 @@ class NativeMidLoraSuffix(nn.Module):
             for offset, layer in enumerate(self.layers[:self.config.last_layer - self.config.first_layer + 1]):
                 index = self.config.first_layer + offset
                 for expert in layer.mlp.experts.active_lora_experts:
-                    names.update(f"model.layers.{index}.mlp.experts.{expert}.{projection}.{suffix}"
-                                 for projection in _SHARED_PROJECTIONS for suffix in ("lora_A", "lora_B"))
+                    names.update(f"{target}.{suffix}"
+                                 for projection in _SHARED_PROJECTIONS
+                                 for target in expand_routed_targets(
+                                     f"model.layers.{index}.mlp.experts.{expert}.{projection}", self.config.routed_rank)
+                                 for suffix in ("lora_A", "lora_B"))
         return frozenset(names)
 
     def _adapter_tensors(self):
@@ -560,7 +574,8 @@ class NativeMidLoraSuffix(nn.Module):
         return tensors
 
     def _adapter_metadata(self):
-        schema = (ATTENTION_LORA_SCHEMA if self.config.attention_rank else
+        schema = (ROUTED_BLOCK_SCHEMA if self.config.routed_rank > 4 else
+                  ATTENTION_LORA_SCHEMA if self.config.attention_rank else
                   _ROUTED_MLP_SCHEMA if self.config.routed_rank else
                   _SHARED_MLP_SCHEMA if self.config.target_modules != ("down_proj",) else
                   _BLOCK8_SCHEMA if self.config.rank == 32 else _ADAPTER_SCHEMA)

@@ -593,14 +593,21 @@ def observe_phase(plan, checkpoint, state, cli, cache):
     directory = cli.output / "monitor"
     parent = pinned(Path(checkpoint["directory"]) / "COMPLETE.json", checkpoint["complete_sha256"])
     run_dir = root / "runs" / plan["run_id"]
-    while True:
-        step = checkpoint["optimizer_step"] + len(cache) + 1
-        path = run_dir / f"step-{step:06d}" / "COMPLETE.json"
-        if not path.exists():
-            break
-        validate_commit(path, plan, checkpoint, parent)
-        cache.append({"step": step, "sha256": sha(path)})
     final = state["status"] == "awaiting_phase_proof"
+    latest_only = plan.get("retention", {}).get("mode") == "latest_only"
+    if latest_only:
+        records, _ = evidence.retention_records(run_dir, dict(plan, checkpoint=checkpoint),
+            checkpoint["optimizer_step"], lambda path: validate_commit(path, plan, checkpoint, parent), final=final)
+        require(records[:len(cache)] == cache, "Previously observed commit ledger changed")
+        cache[:] = records
+    else:
+        while True:
+            step = checkpoint["optimizer_step"] + len(cache) + 1
+            path = run_dir / f"step-{step:06d}" / "COMPLETE.json"
+            if not path.exists():
+                break
+            validate_commit(path, plan, checkpoint, parent)
+            cache.append({"step": step, "sha256": sha(path)})
     first_path = directory / (plan["name"] + "-first-update.json")
     proof_step = checkpoint["optimizer_step"] + 1 if cache and not first_path.exists() else (plan["target_step"] if final else None)
     probe_plan = phase_probe(plan, checkpoint, parent)
@@ -612,9 +619,13 @@ def observe_phase(plan, checkpoint, state, cli, cache):
         for commit in result["events"]["committed"]:
             index = commit["step"] - checkpoint["optimizer_step"] - 1
             if index >= len(cache):
-                path = run_dir / f'step-{commit["step"]:06d}' / "COMPLETE.json"
-                validate_commit(path, plan, checkpoint, parent)
-                require(sha(path) == commit["sha256"], "Owner commit changed")
+                if latest_only:
+                    require(evidence.retention_commit(run_dir, dict(plan, checkpoint=checkpoint),
+                            commit["step"]) == commit, "Owner commit changed")
+                else:
+                    path = run_dir / f'step-{commit["step"]:06d}' / "COMPLETE.json"
+                    validate_commit(path, plan, checkpoint, parent)
+                    require(sha(path) == commit["sha256"], "Owner commit changed")
             else:
                 require(index >= 0 and cache[index] == commit, "Owner commit digest mismatch")
     if proof_step is not None:
@@ -631,8 +642,9 @@ def observe_phase(plan, checkpoint, state, cli, cache):
             return
     if final:
         require(len(cache) == plan["target_count"] - plan["start_cursor"], "Missing phase commits")
-        for commit in cache:
-            require(sha(run_dir / f'step-{commit["step"]:06d}' / "COMPLETE.json") == commit["sha256"], "Commit ledger mutated")
+        if not latest_only:
+            for commit in cache:
+                require(sha(run_dir / f'step-{commit["step"]:06d}' / "COMPLETE.json") == commit["sha256"], "Commit ledger mutated")
         for result in results:
             events = result["events"]
             require(events["completed"] and events["verified"] == list(range(plan["start_cursor"], plan["target_count"]))

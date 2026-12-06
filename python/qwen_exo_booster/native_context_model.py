@@ -37,6 +37,9 @@ from qwen_exo_booster.native_ple_training_backend import (
 from qwen_exo_booster.native_attention_lora_geometry import (
     ATTENTION_LORA_SCHEMA, attention_projection_shapes,
 )
+from qwen_exo_booster.native_routed_lora_geometry import (
+    ROUTED_BLOCK_SCHEMA, ROUTED_BLOCK_WIDTH, routed_block_count, split_routed_target,
+)
 
 
 _SELECTIVE_CACHE_LIMIT = 512 * 1024 * 1024
@@ -403,13 +406,13 @@ def _ple_halo_context(reference, layout):
 
 
 def _context_adapter_shapes(config, text):
-    """Canonical v6 coverage for explicit four-layer-block recovery ranges."""
+    """Canonical v6/v7 coverage for explicit four-layer-block recovery ranges."""
     config.validate(48)
     if (config.first_layer != 16 or config.last_layer not in (31, 35, 39, 43, 47)
             or config.rank != 32 or config.alpha != 16.0
             or config.target_modules != _SHARED_PROJECTIONS
-            or config.routed_rank != 4 or config.attention_rank != 16):
-        raise ValueError("context_requires_complete_layers16_to_31_35_39_43_47_v6_adapter")
+            or config.routed_rank not in (4, 8, 16) or config.attention_rank != 16):
+        raise ValueError("context_requires_complete_layers16_to_31_35_39_43_47_v6_v7_adapter")
     if (text.get("num_hidden_layers"), text.get("hidden_size"), text.get("hc_count"),
             text.get("num_experts")) != (48, 2560, 4, 512):
         raise ValueError("context_requires_48_layer_2560_hidden_hc4_512_expert_model")
@@ -423,21 +426,27 @@ def _context_adapter_shapes(config, text):
             outputs, inputs = attention[target]
             rank = config.attention_rank
         else:
-            routed = ".mlp.experts." in target
+            routed_target = split_routed_target(target)
+            routed = routed_target is not None
+            physical_target = routed_target[0] if routed else target
             width = text["moe_intermediate_size" if routed else "shared_expert_intermediate_size"]
-            inputs, outputs = ((width, text["hidden_size"]) if target.endswith(".down_proj")
+            inputs, outputs = ((width, text["hidden_size"]) if physical_target.endswith(".down_proj")
                                else (text["hidden_size"], width))
-            rank = config.routed_rank if routed else config.rank
+            rank = ROUTED_BLOCK_WIDTH if routed else config.rank
         shapes[target + ".lora_A"] = (rank, inputs)
         shapes[target + ".lora_B"] = (outputs, rank)
-    if len(shapes) != ((config.last_layer - 15) // 4) * 12350:
+    layer_count = config.last_layer - config.first_layer + 1
+    expected_count = 2 * (layer_count * len(config.target_modules)
+                          * (1 + text["num_experts"] * routed_block_count(config.routed_rank))
+                          + len(attention))
+    if len(shapes) != expected_count or len(attention) != (layer_count // 4) * 19:
         raise ValueError("context_adapter_canonical_shape_count_mismatch")
     return shapes
 
 
 
 class NativeContextModel(nn.Module):
-    """Full frozen model and full v6 adapter, executing local token partitions."""
+    """Full frozen model and full v6/v7 adapter, executing local token partitions."""
 
     def __init__(self, reference, suffix, layout, *, dtype, query_chunk_size,
                  offload_checkpoints, fp32_linear_accumulation,
@@ -707,7 +716,8 @@ def load_context_model(profile, adapter_path, layout, device="cuda:0", *, cfg=No
         config = MidLoraConfig(**values)
         expected = _context_adapter_shapes(config, text)
         targets = [name.removesuffix(".lora_A") for name in expected if name.endswith(".lora_A")]
-        if (metadata.get("schema") != ATTENTION_LORA_SCHEMA
+        expected_schema = ROUTED_BLOCK_SCHEMA if config.routed_rank > 4 else ATTENTION_LORA_SCHEMA
+        if (metadata.get("schema") != expected_schema
                 or metadata.get("targets") != targets
                 or metadata.get("shapes") != {name: list(shape) for name, shape in expected.items()}
                 or metadata.get("adapter_dtype") != "torch.float32"

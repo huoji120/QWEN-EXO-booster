@@ -1906,10 +1906,18 @@ async def v1_systemone_request(raw_request: Request):
     evaluator = getattr(raw_request.app.state, "qwen_exo_system_one", None)
     if evaluator is None:
         tokenizer_manager = _global_state.tokenizer_manager
+        # Option scoring appends one sentinel; tokenizer admission is strict (<).
+        max_prompt_tokens = (
+            tokenizer_manager.context_len - tokenizer_manager.num_reserved_tokens - 2
+        )
+        if tokenizer_manager.max_req_input_len is not None:
+            max_prompt_tokens = min(
+                max_prompt_tokens, tokenizer_manager.max_req_input_len - 2
+            )
         evaluator = SystemOneEvaluator(
             qwen_exo_runtime.internal_jobs,
             tokenizer_manager.tokenizer,
-            max_prompt_tokens=min(32768, tokenizer_manager.context_len - 1),
+            max_prompt_tokens=max_prompt_tokens,
         )
         raw_request.app.state.qwen_exo_system_one = evaluator
     try:

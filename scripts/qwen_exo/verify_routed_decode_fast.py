@@ -114,7 +114,7 @@ def extra_cases(adapter, args, baseline_forward, candidate_forward):
 
 
 def synthetic_storage_cases(adapter, args, baseline_forward, candidate_forward):
-    """Keep real rank-four A/B; replace only isolated cloned raw weight storage."""
+    """Keep every real rank-four A/B block; replace only cloned raw weight storage."""
     synthetic = copy.copy(adapter)
     codes = torch.arange(256, dtype=torch.int32, device=adapter.w13.device).to(torch.uint8)
     for name in ("w13", "w2"):
@@ -219,7 +219,8 @@ def run(args, report):
         report["stage"] = {"operation": "load_layer", "layer": layer_id}
         layer, tensors, provenance = reference.load_layer(args.base_profile, args.adapter, layer_id)
         report["layers"].append(provenance)
-        baseline = baseline_module.RoutedLoRA(layer, tensors, rank=4, alpha=8., layer_id=layer_id,
+        baseline = baseline_module.RoutedLoRA(layer, tensors, rank=provenance["routed_rank"],
+                                             alpha=provenance["routed_alpha"], layer_id=layer_id,
                                              projection_variant="auto", projection_bn=8)
         baseline.finalize()
         oracle = SimpleNamespace(forward_gpu=lambda h, ids, w: baseline_forward(baseline, h, ids, w))

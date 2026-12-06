@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import torch
 
-from .native_routed_lora_serving import _kernels, _projection_kernels
+from .native_routed_lora_serving import _kernels, _projection_kernels, _rank_block_kernels
 from .sm121_candidates import (
     native_routed_finish_fusion_enabled,
     native_routed_input_reuse_enabled,
@@ -26,7 +26,8 @@ def eligible(adapter, hidden, ids, weights):
         adapter.ready
         and not torch.is_grad_enabled()
         and (adapter.experts, adapter.hidden, adapter.intermediate,
-             adapter.top_k, adapter.rank) == (512, 2560, 640, 10, 4)
+             adapter.top_k) == (512, 2560, 640, 10)
+        and adapter.rank in (4, 8, 16) and adapter.scale == 2.0
         and adapter.projection_warps == 4
         and hidden.ndim == 2 and 1 <= hidden.shape[0] <= 40
         and hidden.shape[1] == adapter.hidden
@@ -45,6 +46,7 @@ def eligible(adapter, hidden, ids, weights):
 def _gate_up_kernels():
     import triton
     import triton.language as tl
+    project_a_block, residual = _rank_block_kernels()
 
     @triton.jit
     def project_a_pair(X, IDS, WEIGHTS, GA, UA, Z,
@@ -60,27 +62,17 @@ def _gate_up_kernels():
             tl.device_assert((weight >= 0) & (weight < float("inf")), "invalid routed weight")
         expert = tl.maximum(raw_expert, 0)
         a_ptr = tl.where(part == 0, GA, UA)
-        rr = tl.arange(0, R)
-        kk = tl.arange(0, BK)
-        total = tl.full((R,), 0, tl.float32)
-        for start in range(tl.cdiv(K, BK)):
-            k = start * BK + kk
-            x = tl.load(X + (route // TOP) * K + k, k < K, 0).to(tl.float32)
-            a = tl.load(a_ptr + (expert * R + rr[:, None]) * K + k[None, :],
-                        k[None, :] < K, 0)
-            total += tl.sum(a * x[None, :], 1)
-        tl.store(Z + (part * COUNT + route) * R + rr, total)
+        for block in tl.static_range(R // 4):
+            total = project_a_block(X, a_ptr, expert, route // TOP, block, K, R, BK)
+            rr = block * 4 + tl.arange(0, 4)
+            tl.store(Z + (part * COUNT + route) * R + rr, total)
 
     @triton.jit
     def finish_pair(acc, GB, UB, Z, Y, expert, route, n, part,
                     N: tl.constexpr, R: tl.constexpr, COUNT: tl.constexpr,
                     SCALE: tl.constexpr):
-        rr = tl.arange(0, R)
         b_ptr = tl.where(part == 0, GB, UB)
-        b = tl.load(b_ptr + (expert * N + n[:, None]) * R + rr[None, :],
-                    n[:, None] < N, 0)
-        z = tl.load(Z + (part * COUNT + route) * R + rr)
-        delta = tl.sum(b * z[None, :], 1).to(tl.bfloat16).to(tl.float32)
+        delta = residual(b_ptr, Z, expert, part * COUNT + route, n, N, R).to(tl.bfloat16).to(tl.float32)
         delta = (delta * SCALE).to(tl.bfloat16).to(tl.float32)
         result = acc.to(tl.bfloat16).to(tl.float32) + delta
         tl.store(Y + ((part * COUNT + route) * N) + n, result.to(tl.bfloat16), n < N)
@@ -171,17 +163,13 @@ def _finish_split_activation_kernel():
     import triton
     import triton.language as tl
     from triton.language.extra.cuda import libdevice
+    _, residual = _rank_block_kernels()
 
     @triton.jit
     def finish(acc, B, Z, expert, route, n, part,
                N: tl.constexpr, R: tl.constexpr, COUNT: tl.constexpr,
                SCALE: tl.constexpr):
-        # Same [BN, R] four-warp reduction and casts as finish_pair.
-        rr = tl.arange(0, R)
-        b = tl.load(B + (expert * N + n[:, None]) * R + rr[None, :],
-                    n[:, None] < N, 0)
-        z = tl.load(Z + (part * COUNT + route) * R + rr)
-        delta = tl.sum(b * z[None, :], 1).to(tl.bfloat16).to(tl.float32)
+        delta = residual(B, Z, expert, part * COUNT + route, n, N, R).to(tl.bfloat16).to(tl.float32)
         delta = (delta * SCALE).to(tl.bfloat16).to(tl.float32)
         result = acc.to(tl.bfloat16).to(tl.float32) + delta
         return result.to(tl.bfloat16).to(tl.float32)
@@ -214,7 +202,7 @@ def _finish_split_activation_kernel():
 def forward(adapter, hidden, ids, weights):
     """Return BF16 [M,H]; ineligible calls raise, never recursively fall back."""
     if not eligible(adapter, hidden, ids, weights):
-        raise ValueError("decode helper requires finalized resident 7183 rank4 geometry and M=1..40")
+        raise ValueError("decode helper requires finalized resident rank4/8/16 geometry and M=1..40")
     m = hidden.shape[0]
     count, h, i, r = m * adapter.top_k, adapter.hidden, adapter.intermediate, adapter.rank
     split, bn = (True, 16) if m <= 4 else (False, 8)

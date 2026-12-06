@@ -18,6 +18,8 @@ Heldout self-Think samples Think and answer in one continuous native decode.
 Attention/GDN expansion is explicit: --rank 32 --target-modules gate_proj up_proj
 down_proj --routed-rank 4 --attention-rank 16; all other native weights stay frozen.
 The v6 adapter retains the existing MLP target order and appends attention targets.
+For v7 independent rank-four blocks, explicitly use --routed-rank 8 --routed-alpha 16
+or --routed-rank 16 --routed-alpha 32 with the same shared32 and attention16 settings.
 """
 from __future__ import annotations
 
@@ -72,11 +74,12 @@ def build_parser():
     parser.add_argument("--last-layer", type=int, default=31)
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--alpha", type=float, default=16.)
-    parser.add_argument("--routed-rank", type=int, default=0, choices=(0, 4),
-                        help="4 adds gate/up/down LoRA to every routed expert in the selected layers; router stays frozen")
-    parser.add_argument("--routed-alpha", type=float, default=8.)
+    parser.add_argument("--routed-rank", type=int, default=0, choices=(0, 4, 8, 16),
+                        help="Effective routed rank in independent rank4 blocks; rank8/16 requires attention16; router stays frozen")
+    parser.add_argument("--routed-alpha", type=float, default=8.,
+                        help="Must explicitly equal twice routed rank: 4/8, 8/16, 16/32; rank0 retains legacy default8")
     parser.add_argument("--attention-rank", type=int, default=0, choices=(0, 16),
-                        help="16 adds same-layer Attention/GDN projections to full shared32/routed4 LoRA; indexer and GDN state parameters stay frozen")
+                        help="16 adds same-layer Attention/GDN projections to full shared32/routed LoRA; indexer and GDN state parameters stay frozen")
     parser.add_argument("--attention-alpha", type=float, default=16.)
     parser.add_argument("--target-modules", nargs="+", choices=("gate_proj", "up_proj", "down_proj"),
                         default=("down_proj",), help="Canonical gate/up/down order; expanded targets require rank32 block8")

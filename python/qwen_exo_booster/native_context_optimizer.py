@@ -18,9 +18,10 @@ import torch
 import torch.distributed as dist
 
 from qwen_exo_booster.native_pipeline_communication import admit, metadata_all
+from qwen_exo_booster.native_routed_lora_geometry import ROUTED_PARAMETER
 
 _PARAMETER = re.compile(r"^model\.layers\.(\d+)\..+\.lora_[AB]$")
-_ROUTED = re.compile(r"^model\.layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.lora_[AB]$")
+_ROUTED = ROUTED_PARAMETER
 
 
 def _owner(name):

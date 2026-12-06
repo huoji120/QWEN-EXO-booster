@@ -41,6 +41,9 @@ from qwen_exo_booster.sm121_candidates import (
 from qwen_exo_booster.native_attention_lora_geometry import (
     attention_projection_targets, attention_projection_shapes,
 )
+from qwen_exo_booster.native_routed_lora_geometry import (
+    ROUTED_BLOCK_SCHEMA, expand_routed_targets, split_routed_target,
+)
 _FIELD = "qwen_exo_native_mid_lora"
 _MARKER = "_qwen_exo_native_mid_lora"
 _BUFFER_A = "_qwen_exo_native_mid_lora_A"
@@ -58,9 +61,10 @@ _MANIFEST_KEYS = frozenset({"schema", "name", "adapter_path", "adapter_sha256",
 _CONFIG_KEYS = frozenset({"first_layer", "last_layer", "rank", "alpha",
     "gradient_checkpointing", "checkpoint_group_size", "offload_checkpoints"})
 _TARGETS = tuple(f"model.layers.{i}.mlp.shared_expert.down_proj" for i in range(16, 32))
-# Full v6 layers 16..47 contain 98,800 tensors (~2.65 GB with their header).
-_MAX_ADAPTER_BYTES = 3 * 1024 * 1024 * 1024
-_MAX_HEADER_BYTES = 64 * 1024 * 1024
+# Full rank16 v7 contains 393,712 FP32 tensors, bounded below 11 GiB.
+_MAX_ADAPTER_BYTES = 11 * 1024 * 1024 * 1024
+# Match the safetensors reader ceiling; migration preflights actual header size.
+_MAX_HEADER_BYTES = 100_000_000
 _V6_LAST_LAYERS = (31, 35, 39, 43, 47)
 _LOGGER = logging.getLogger(__name__)
 
@@ -168,7 +172,8 @@ class NativeMidLoraManifest:
             "inference_multiplier": self.inference_multiplier,
             "multiplier_application": "fp32_B_copy_before_projection",
             "attention_arithmetic": "two_rank8_blocks_bf16_before_scale" if attention_count else None,
-            "routed_arithmetic": "fp32_rank4_bf16_before_scale" if routed_count else None,
+            "routed_arithmetic": ("ordered_fp32_rank4_blocks_bf16_before_scale"
+                if self.routed_rank > 4 else "fp32_rank4_bf16_before_scale") if routed_count else None,
             "arithmetic": "four_rank8_blocks" if self.rank == 32 else "rank8",
             "startup_only": True}
 
@@ -209,7 +214,7 @@ def _adapter_layer_range(schema, config):
     first, last = config.get("first_layer"), config.get("last_layer")
     if type(first) is not int or first != 16:
         raise ValueError("native_mid_lora_unsupported_adapter_config: first_layer")
-    allowed_last = _V6_LAST_LAYERS if schema == _SCHEMA_ATTENTION else (31,)
+    allowed_last = _V6_LAST_LAYERS if schema in (_SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA) else (31,)
     if type(last) is not int or last not in allowed_last:
         raise ValueError("native_mid_lora_unsupported_adapter_config: last_layer")
     return first, last
@@ -223,10 +228,12 @@ def _adapter_targets(schema, config=None, text=None):
         for i in range(first, last + 1) for projection in _PROJECTIONS)
     if schema == _SCHEMA_SHARED:
         return shared
-    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION):
-        targets = shared + tuple(f"model.layers.{i}.mlp.experts.{expert}.{projection}"
-            for i in range(first, last + 1) for expert in range(512) for projection in _PROJECTIONS)
-        if schema == _SCHEMA_ATTENTION:
+    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA):
+        routed_rank = config.get("routed_rank") if schema == ROUTED_BLOCK_SCHEMA else 4
+        targets = shared + tuple(target
+            for i in range(first, last + 1) for expert in range(512) for projection in _PROJECTIONS
+            for target in expand_routed_targets(f"model.layers.{i}.mlp.experts.{expert}.{projection}", routed_rank))
+        if schema in (_SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA):
             if not isinstance(config, dict) or not isinstance(text, dict):
                 raise ValueError("native_mid_lora_attention_geometry_missing")
             targets += tuple(attention_projection_shapes(config, text))
@@ -252,10 +259,10 @@ def _adapter_header(header, identity, text, data_size):
     targets = _adapter_targets(schema, config, text)
     if metadata["targets"] != list(targets):
         raise ValueError("native_mid_lora_adapter_metadata_mismatch")
-    keys = _CONFIG_KEYS | ({"target_modules"} if schema in (_SCHEMA_SHARED, _SCHEMA_ROUTED, _SCHEMA_ATTENTION) else set())
-    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION):
+    keys = _CONFIG_KEYS | ({"target_modules"} if schema in (_SCHEMA_SHARED, _SCHEMA_ROUTED, _SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA) else set())
+    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA):
         keys |= {"routed_rank", "routed_alpha"}
-    if schema == _SCHEMA_ATTENTION:
+    if schema in (_SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA):
         keys |= {"attention_rank", "attention_alpha"}
     if not isinstance(config, dict) or set(config) != keys:
         raise ValueError("native_mid_lora_adapter_config_invalid")
@@ -270,14 +277,16 @@ def _adapter_header(header, identity, text, data_size):
             or not 1 <= config["checkpoint_group_size"] <= text["num_hidden_layers"]
             or ("target_modules" in config and config["target_modules"] != list(_PROJECTIONS))):
         raise ValueError("native_mid_lora_adapter_config_invalid")
-    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION):
-        if (type(config["routed_rank"]) is not int or config["routed_rank"] != 4
-                or type(config["routed_alpha"]) not in (int, float) or config["routed_alpha"] != 8.0
+    if schema in (_SCHEMA_ROUTED, _SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA):
+        allowed_ranks = (8, 16) if schema == ROUTED_BLOCK_SCHEMA else (4,)
+        if (type(config["routed_rank"]) is not int or config["routed_rank"] not in allowed_ranks
+                or type(config["routed_alpha"]) not in (int, float)
+                or config["routed_alpha"] != 2 * config["routed_rank"]
                 or type(text.get("num_experts")) is not int or text["num_experts"] != 512
                 or type(text.get("moe_intermediate_size")) is not int or text["moe_intermediate_size"] != 640):
             raise ValueError("native_mid_lora_routed_geometry_invalid")
     attention_shapes = {}
-    if schema == _SCHEMA_ATTENTION:
+    if schema in (_SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA):
         if (type(config["attention_rank"]) is not int or config["attention_rank"] != 16
                 or type(config["attention_alpha"]) not in (int, float)
                 or config["attention_alpha"] != 16.0):
@@ -292,7 +301,8 @@ def _adapter_header(header, identity, text, data_size):
         else:
             r = 4 if routed else rank
             width = text["moe_intermediate_size"] if routed else text["shared_expert_intermediate_size"]
-            inputs, outputs = (width, text["hidden_size"]) if name.endswith("down_proj") else (text["hidden_size"], width)
+            base_target = split_routed_target(name)[0] if routed else name
+            inputs, outputs = (width, text["hidden_size"]) if base_target.endswith("down_proj") else (text["hidden_size"], width)
         shapes[name + ".lora_A"] = [r, inputs]
         shapes[name + ".lora_B"] = [outputs, r]
     if not _same_json(metadata["shapes"], shapes) or set(header) != set(shapes) | {"__metadata__"}:
@@ -463,8 +473,10 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
         raise ValueError("native_mid_lora_candidate_native_ple_identity_mismatch")
     tensors, metadata = _adapter(adapter_path, adapter_hash, expected_identity, text)
     for target_name in metadata["targets"]:
-        if "model.language_model." + target_name[len("model."):] + ".weight" not in weight_map:
-            raise ValueError(f"native_mid_lora_base_target_missing: {target_name}")
+        routed_target = split_routed_target(target_name)
+        base_target = routed_target[0] if routed_target is not None else target_name
+        if "model.language_model." + base_target[len("model."):] + ".weight" not in weight_map:
+            raise ValueError(f"native_mid_lora_base_target_missing: {base_target}")
     adapter_config = metadata["config"]
     return NativeMidLoraManifest(name, adapter_path, adapter_hash, root,
         _digest(config_bytes), base, config_hash, index_hash, base_identity.fingerprint(),
@@ -550,10 +562,10 @@ def _gate_up_hook(scale, target, adapter_name, adapter_sha256):
     return apply
 
 
-def _routed_observer(name, sha256, layer_id):
+def _routed_observer(name, sha256, layer_id, rank, alpha):
     def observe(*_args, **_kwargs):
         _LOGGER.info("Native routed LoRA first eager application name=%s sha256=%s "
-            "layer=%s experts=512 rank=4 alpha=8", name, sha256, layer_id)
+            "layer=%s experts=512 rank=%s alpha=%s", name, sha256, layer_id, rank, alpha)
     return observe
 
 
@@ -588,6 +600,21 @@ def _residual_hook(scale, target, adapter_name, adapter_sha256):
     return apply
 
 
+def _routed_layer_tensors(manifest, layer_id):
+    tensors = {}
+    for expert in range(512):
+        projections = {}
+        for projection in _PROJECTIONS:
+            target = f"model.layers.{layer_id}.mlp.experts.{expert}.{projection}"
+            targets = expand_routed_targets(target, manifest.routed_rank)
+            for suffix in ("A", "B"):
+                leaves = tuple(manifest._tensors[name + ".lora_" + suffix] for name in targets)
+                projections[projection.removesuffix("_proj") + "_" + suffix.lower()] = (
+                    leaves[0] if manifest.routed_rank == 4 else leaves)
+        tensors[expert] = projections
+    return tensors
+
+
 def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str, Any] | None:
     """Attach once, transactionally; return identity, never execution evidence.
 
@@ -619,7 +646,7 @@ def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str,
             raise ValueError(f"native_mid_lora_runtime_geometry_mismatch: {key}")
     staged, routed_layers = [], []
     seen = set()
-    full_shared = manifest.schema in (_SCHEMA_SHARED, _SCHEMA_ROUTED, _SCHEMA_ATTENTION)
+    full_shared = manifest.schema in (_SCHEMA_SHARED, _SCHEMA_ROUTED, _SCHEMA_ATTENTION, ROUTED_BLOCK_SCHEMA)
     if manifest.routed_rank:
         for key in ("moe_intermediate_size", "num_experts"):
             if getattr(model_config, key, None) != original[key]:
@@ -688,12 +715,11 @@ def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str,
         if routed_layers:
             from qwen_exo_booster.native_routed_lora_serving import install_routed_lora
             for layer_id, experts in routed_layers:
-                tensors = {expert: {projection.removesuffix("_proj") + "_" + suffix.lower():
-                    manifest._tensors[f"model.layers.{layer_id}.mlp.experts.{expert}.{projection}.lora_{suffix}"]
-                    for projection in _PROJECTIONS for suffix in ("A", "B")} for expert in range(512)}
+                tensors = _routed_layer_tensors(manifest, layer_id)
                 rollbacks.append(install_routed_lora(experts, tensors, rank=manifest.routed_rank,
                     alpha=manifest.routed_alpha, layer_id=layer_id,
-                    on_first_apply=_routed_observer(manifest.name, manifest.adapter_sha256, layer_id)))
+                    on_first_apply=_routed_observer(manifest.name, manifest.adapter_sha256,
+                        layer_id, manifest.routed_rank, manifest.routed_alpha)))
         for projection, buffers, hook in staged:
             attached.append((projection, []))
             for key, tensor in buffers.items():

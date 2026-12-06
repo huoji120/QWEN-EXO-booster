@@ -27,6 +27,7 @@ def validate(adapter, hidden, ids, weights):
     """Host metadata only; route values are checked on the GPU by the planner."""
     validate_prefill(adapter, hidden, ids, weights)
     if (torch.cuda.get_device_capability(hidden.device) != (12, 1)
+            or adapter.rank != 4
             or (adapter.experts, adapter.hidden, adapter.intermediate, adapter.top_k)
             != (512, 2560, 640, 10)
             or not 64 <= hidden.shape[0] <= 1024):

@@ -3,9 +3,9 @@
 Preparation never launches, prunes or changes the parent. Authorization waits
 without a deadline and is restartable only before the durable launch claim.
 The separate --monitor process records real owner/Adam/transfer evidence.
-Retention removes only named committed payloads inside this new run; immutable
-COMPLETE files, the first update, recent ten, hundred-update milestones and the
-final update survive. No fallback, retry, inference restart or model publication.
+Retention is scoped to this new run. Legacy policy preserves full COMPLETE
+metadata, first/recent/milestone/final payloads; explicit latest_only retains two
+full states and compact durable prune/loss receipts. No resume fallback.
 """
 from __future__ import annotations
 
@@ -346,16 +346,114 @@ for shard in expected['shards']:
 print(json.dumps({'removed':removed,'complete_preserved':True}))'''
 
 
+LATEST_RETENTION_CODE = '''import hashlib,json,os,pathlib,sys
+run=pathlib.Path(sys.argv[1]); journal=pathlib.Path(sys.argv[2]); expected=sys.argv[3]; rank=int(sys.argv[4])
+def require(ok,msg):
+ if not ok: raise ValueError(msg)
+def digest(p):
+ with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def load_bounded(p,limit):
+ with p.open('rb') as f:raw=f.read(limit+1)
+ require(len(raw)<=limit, 'oversized metadata')
+ return json.loads(raw)
+require(not run.is_symlink() and run.resolve()==run, 'unsafe run')
+require(journal.parent==run/'retention-prunes' and not journal.parent.is_symlink() and not journal.is_symlink() and digest(journal)==expected, 'unbound intent')
+intent=load_bounded(journal,1048576); step=intent['step']
+require(intent['schema']=='spark-latest-only-prune-v1' and intent['policy']=={'mode':'latest_only','latest':2} and intent['run_id']==run.name and journal.name==f'step-{step:06d}.json', 'invalid intent')
+require(len(intent['protected'])==2 and intent['protected'][1]['step']==intent['protected'][0]['step']+1, 'invalid protected pair')
+for proof in intent['protected']:
+ require(step<proof['step'], 'not older')
+ n=run/f"step-{proof['step']:06d}"; complete=n/'COMPLETE.json'
+ require(not n.is_symlink() and not complete.is_symlink() and digest(complete)==proof['sha256'], 'newer commit changed')
+ manifest=load_bounded(complete,512*1024*1024); owner=manifest['shards'][rank]
+ require(owner['rank']==rank and owner['file']==f'rank-{rank:05d}.pt', 'unsafe newer owner')
+ p=n/owner['file']
+ require(not p.is_symlink() and p.stat().st_size==owner['bytes'] and digest(p)==owner['sha256'], 'newer owner missing')
+p=run/f'step-{step:06d}'; complete=p/'COMPLETE.json'
+require(not p.is_symlink() and p.resolve()==p and not complete.is_symlink(), 'unsafe old checkpoint')
+if complete.exists(): require(digest(complete)==intent['complete_sha256'], 'old commit changed')
+require(len(intent['shards'])==4, 'missing old owners')
+targets=[]
+for i,shard in enumerate(intent['shards']):
+ require(shard['rank']==i and shard['file']==f'rank-{i:05d}.pt', 'unsafe old owner')
+ target=p/shard['file']; require(not target.is_symlink(), 'unsafe shard')
+ if target.exists():
+  require(target.stat().st_size==shard['bytes'] and digest(target)==shard['sha256'], 'old shard changed')
+  targets.append(target)
+for target in targets: target.unlink()
+complete.unlink(missing_ok=True)
+if p.exists():
+ fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY)
+ try: os.fsync(fd)
+ finally: os.close(fd)
+print(json.dumps({'complete_removed':True,'intent_sha256':expected,'rank':rank}))'''
+
+
+def committed_loss(run, plan, step, digest):
+    """Preserve the real committed scalar update, never derive loss from a label."""
+    update = None
+    with (run / "rank-00" / "events.jsonl").open("rb") as stream:
+        while True:
+            raw = stream.readline(evidence.MAX_EVENT + 1)
+            if not raw:
+                break
+            require(len(raw) <= evidence.MAX_EVENT, "Oversized training event")
+            if not raw.endswith(b"\n"):
+                break
+            item = json.loads(raw)
+            if item.get("event") == "step_verified" and item.get("sample_index") == step - plan["base_step"] - 1:
+                update = {k: item[k] for k in ("sample_index", "loss", "gradient_norm_before_clip", "seconds",
+                          "full_backward", "optimizer_update_performed")}
+                update["optimizer_step"] = step
+            if item.get("event") == "checkpoint_committed" and item.get("optimizer_step") == step:
+                require(update is not None and item.get("complete_sha256") == digest,
+                        "Pruned commit lacks matching update event")
+                require(update["full_backward"] is True and update["optimizer_update_performed"] is True,
+                        "Pruned update lacks full backward/Adam proof")
+                return update
+    raise ValueError("Pruned commit missing durable loss/commit events")
+
+
+def first_proof_ready(plan, digest, shards):
+    directory = Path(plan["output"]) / "monitor"
+    paths = [directory / "fix-first-update.json", directory / "first-finite.json"]
+    if not all(path.is_file() for path in paths):
+        return False
+    proof, finite = [evidence.load(path) for path in paths]
+    plan_sha = sha(Path(plan["output"]) / "plan.json")
+    require(proof.get("schema") == "spark-expanded-first-update-v1" and proof.get("run_id") == plan["run_id"],
+            "First-update observer proof mismatch")
+    require(all(item.get("plan_sha256") == plan_sha and item.get("complete_sha256") == digest
+                and len(item.get("owners", [])) == 4 for item in (proof, finite)),
+            "First-update proof lacks plan/commit/all-owner binding")
+    require(all(owner.get("metadata_verified") is True for owner in proof["owners"])
+            and all(owner.get("finite") is True for owner in finite["owners"])
+            and finite.get("discarded_updates") == 0, "First-update finite/metadata proof incomplete")
+    require(all(owner.get("rank") == rank and owner.get("sha256") == shards[rank]["sha256"]
+                and owner.get("bytes") == shards[rank]["bytes"] for rank, owner in enumerate(proof["owners"]))
+            and all(owner.get("sha256") == shards[rank]["sha256"] for rank, owner in enumerate(finite["owners"])),
+            "First-update owner receipts differ from committed shards")
+    return True
+
+
 class Retention:
     def __init__(self, module, plan, checkpoint, validate=validate_commit):
         self.validate = validate
         self.module, self.plan, self.checkpoint = module, plan, checkpoint
         self.parent = load(Path(checkpoint["directory"]) / "COMPLETE.json")
+        require(plan.get("retention", {}).get("mode") in (None, "latest_only"), "Unknown retention policy")
+        if plan.get("retention", {}).get("mode") == "latest_only":
+            require(plan["retention"] == {"mode": "latest_only", "latest": 2}, "Unsafe latest-only policy")
         self.base_step = checkpoint['optimizer_step']
         self.last_step = self.base_step
         self.pruned_through = self.base_step
 
     def tick(self, step):
+        if step <= self.base_step:
+            return
+        if self.plan["retention"].get("mode") == "latest_only":
+            self.latest_only(step)
+            return
         if step <= self.last_step:
             return
         plan, module = self.plan, self.module
@@ -396,6 +494,80 @@ print(json.dumps({'bytes':p.stat().st_size,'sha256':h}))'''
                 event(Path(plan["output"]), "retention_pruned", step=old_step, rank=rank,
                       newer_step=step, newer_complete_sha256=newest_sha, **result)
         self.pruned_through = max(self.pruned_through, cutoff)
+        self.last_step = step
+
+    def latest_only(self, step):
+        plan, module = self.plan, self.module
+        run = Path(plan["root"]) / "runs" / plan["run_id"]
+        require(run.parent == Path(plan["root"]) / "runs" and run.name == plan["run_id"]
+                and run.name not in ("", ".", ".."), "Retention refuses unsafe run identifier")
+        adapted = dict(plan, checkpoint=self.checkpoint)
+        require(type(step) is int and self.base_step < step <= plan["target_step"], "Invalid retention step")
+        records, _ = evidence.retention_records(run, adapted, self.base_step,
+            lambda path: self.validate(path, plan, self.checkpoint, self.parent))
+        by_step = {record["step"]: record for record in records}
+        require(step in by_step, "Retention latest checkpoint missing")
+        if step < self.base_step + 3:
+            return
+        # Validate both full protected states and every owner before publishing
+        # any deletion authority. Missing/corrupt latest is never a prune receipt.
+        protected = [by_step[s] for s in (step - 1, step)]
+        code = '''import hashlib,json,pathlib,sys
+p=pathlib.Path(sys.argv[1])
+if p.is_symlink(): raise ValueError('unsafe owner')
+with p.open('rb') as f:h=hashlib.file_digest(f,'sha256').hexdigest()
+print(json.dumps({'bytes':p.stat().st_size,'sha256':h}))'''
+        for proof in protected:
+            path = run / f'step-{proof["step"]:06d}' / "COMPLETE.json"
+            manifest = self.validate(path, plan, self.checkpoint, self.parent)
+            require(sha(path) == proof["sha256"], "Protected commit changed")
+            for host, shard in zip(plan["options"]["hosts"], manifest["shards"]):
+                require(module.remote_json(host, code, path.parent / shard["file"]) ==
+                        {k: shard[k] for k in ("bytes", "sha256")}, "Retention newer all-owner proof failed")
+            for host in plan["options"]["hosts"]:
+                module.push_named(host, path)
+        journals = run / "retention-prunes"
+        journals.mkdir(exist_ok=True)
+        fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        for old_step in range(self.base_step + 1, step - 1):
+            path = run / f"step-{old_step:06d}" / "COMPLETE.json"
+            journal = journals / f"step-{old_step:06d}.json"
+            done = journal.with_suffix(".done.json")
+            if journal.exists():
+                intent = evidence.prune_intent(journal, run, adapted, self.base_step)
+                if done.exists():
+                    require(not path.exists(), "Completed prune metadata reappeared")
+                    continue
+            else:
+                old = self.validate(path, plan, self.checkpoint, self.parent)
+                digest = sha(path)
+                if old_step == self.base_step + 1 and not first_proof_ready(plan, digest, old["shards"]):
+                    return  # Observer must finish metadata AND finite-owner proof first.
+                intent = {"schema": evidence.PRUNE_SCHEMA, "run_id": run.name,
+                    "parent_complete_sha256": self.checkpoint["complete_sha256"],
+                    "policy": plan["retention"], "step": old_step, "complete_sha256": digest,
+                    "shards": old["shards"], "protected": protected,
+                    "update": committed_loss(run, plan, old_step, digest)}
+                evidence.atomic(journal, intent)
+                evidence.prune_intent(journal, run, adapted, self.base_step)
+            # Pending authority retains its original newer pair. Sequential
+            # completion guarantees neither can have been pruned behind it.
+            for proof in intent["protected"]:
+                newer = run / f'step-{proof["step"]:06d}' / "COMPLETE.json"
+                require(newer.is_file() and sha(newer) == proof["sha256"], "Pending prune protected commit missing")
+            journal_sha = sha(journal)
+            for rank in (1, 2, 3, 0):
+                host = plan["options"]["hosts"][rank]
+                module.push_named(host, journal)
+                result = module.remote_json(host, LATEST_RETENTION_CODE, run, journal, journal_sha, rank)
+                require(result == {"complete_removed": True, "intent_sha256": journal_sha, "rank": rank},
+                        "Incomplete latest-only prune receipt")
+            evidence.atomic(done, {"schema": evidence.PRUNE_SCHEMA, "intent_sha256": journal_sha,
+                                  "step": old_step, "completed": True})
         self.last_step = step
 
 

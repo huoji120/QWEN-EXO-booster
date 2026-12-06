@@ -83,7 +83,8 @@ def synthetic_layer(seed):
         for part, n, k in (("gate", i, h), ("up", i, h), ("down", h, i)):
             tensors[expert][part + "_a"] = torch.randn((r, k), device="cuda", generator=generator) * 0.002
             tensors[expert][part + "_b"] = torch.randn((n, r), device="cuda", generator=generator) * 0.002
-    return layer, tensors, {"synthetic": True, "seed": seed, "experts": e}
+    return layer, tensors, {"synthetic": True, "seed": seed, "experts": e,
+                            "routed_rank": r, "routed_alpha": 2. * r, "routed_blocks": 1}
 
 
 def inputs(size, workload, seed, id_dtype, weight_dtype):
@@ -231,8 +232,8 @@ def main():
                     layer, tensors, provenance = synthetic_layer(args.seed + layer_id)
                 else:
                     layer, tensors, provenance = support.load_layer(args.base_profile, args.adapter, layer_id)
-                adapter = baseline.RoutedLoRA(layer, tensors, rank=4, alpha=8.0,
-                    layer_id=layer_id, projection_variant="auto")
+                adapter = baseline.RoutedLoRA(layer, tensors, rank=provenance["routed_rank"],
+                    alpha=provenance["routed_alpha"], layer_id=layer_id, projection_variant="auto")
                 adapter.finalize()
                 del tensors
                 for size in args.sizes:

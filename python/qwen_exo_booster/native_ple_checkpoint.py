@@ -22,6 +22,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from qwen_exo_booster.native_routed_lora_geometry import (
+    ROUTED_BLOCK_WIDTH, expand_routed_targets, routed_block_count, routed_projection_seed,
+)
+
 
 _DTYPES = {
     "BOOL": torch.bool, "U8": torch.uint8, "I8": torch.int8,
@@ -599,19 +603,43 @@ def validate_cuda_linear_parity(checkpoint, prefix, *, device="cuda", dtype=torc
             "packed_cache": cache}
 
 
+class _RoutedRankBlock(nn.Module):
+    """One new independent Adam leaf pair, initialized without global RNG use."""
+
+    def __init__(self, in_features, out_features, target, *, device):
+        super().__init__()
+        generator = torch.Generator(device="cpu").manual_seed(routed_projection_seed(target))
+        initial = torch.empty(ROUTED_BLOCK_WIDTH, in_features, dtype=torch.float32, device="cpu")
+        nn.init.kaiming_uniform_(initial, a=5 ** 0.5, generator=generator)
+        self.lora_A = nn.Parameter(initial.to(device))
+        self.lora_B = nn.Parameter(torch.zeros(out_features, ROUTED_BLOCK_WIDTH,
+                                               device=device, dtype=torch.float32))
+
+
 class RoutedProjectionLoRA(nn.Module):
     """One expert projection; no batched parameter or dense scatter gradient."""
 
-    def __init__(self, in_features, out_features, rank, alpha, *, device):
+    def __init__(self, in_features, out_features, rank, alpha, *, device, target_name=None):
         super().__init__()
+        count = routed_block_count(rank)
+        if type(alpha) not in (int, float) or alpha != 2 * rank:
+            raise ValueError("mid_lora_routed_requires_alpha_twice_rank")
+        targets = expand_routed_targets(target_name, rank) if count > 1 else ()
         self.scale = float(alpha) / rank
-        self.lora_A = nn.Parameter(torch.empty(rank, in_features, device=device, dtype=torch.float32))
-        self.lora_B = nn.Parameter(torch.zeros(out_features, rank, device=device, dtype=torch.float32))
+        self.lora_A = nn.Parameter(torch.empty(ROUTED_BLOCK_WIDTH, in_features, device=device, dtype=torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros(out_features, ROUTED_BLOCK_WIDTH, device=device, dtype=torch.float32))
         nn.init.kaiming_uniform_(self.lora_A, a=5 ** 0.5)
+        self.rank_blocks = nn.ModuleDict({
+            str(block): _RoutedRankBlock(in_features, out_features, targets[block], device=device)
+            for block in range(1, count)
+        })
 
     def forward(self, inputs, base):
         with torch.autocast(device_type=inputs.device.type, enabled=False):
-            delta = F.linear(F.linear(inputs.float(), self.lora_A), self.lora_B)
+            values = inputs.float()
+            delta = F.linear(F.linear(values, self.lora_A), self.lora_B)
+            for block in self.rank_blocks.values():
+                delta = delta + F.linear(F.linear(values, block.lora_A), block.lora_B)
         return base + delta.to(base.dtype) * self.scale
 
 
@@ -641,13 +669,18 @@ class FrozenCheckpointExperts(nn.Module):
         """Adapt every expert, retaining separate leaves for sparse Adam updates."""
         if self.lora_experts:
             raise ValueError("mid_lora_routed_experts_already_attached")
-        if rank != 4 or alpha != 8.0:
-            raise ValueError("mid_lora_routed_requires_rank4_alpha8")
+        routed_block_count(rank)
+        if type(alpha) not in (int, float) or alpha != 2 * rank:
+            raise ValueError("mid_lora_routed_requires_alpha_twice_rank")
+        prefix = self.prefix.replace("model.language_model.", "model.", 1)
         self.lora_experts.extend(nn.ModuleDict({
-            "gate_proj": RoutedProjectionLoRA(self.hidden_size, self.intermediate_size, rank, alpha, device=device),
-            "up_proj": RoutedProjectionLoRA(self.hidden_size, self.intermediate_size, rank, alpha, device=device),
-            "down_proj": RoutedProjectionLoRA(self.intermediate_size, self.hidden_size, rank, alpha, device=device),
-        }) for _ in range(self.num_experts))
+            name: RoutedProjectionLoRA(inputs, outputs, rank, alpha, device=device,
+                                       target_name=f"{prefix}.{expert}.{name}")
+            for name, inputs, outputs in (
+                ("gate_proj", self.hidden_size, self.intermediate_size),
+                ("up_proj", self.hidden_size, self.intermediate_size),
+                ("down_proj", self.intermediate_size, self.hidden_size))
+        }) for expert in range(self.num_experts))
 
     def _projection(self, inputs, expert, name):
         base = frozen_linear(inputs, self.checkpoint, f"{self.prefix}.{expert}.{name}")

@@ -37,10 +37,9 @@ import uuid
 import zipfile
 
 HEX = re.compile(r"[0-9a-f]{64}")
-# The 98,800-parameter expanded checkpoint has ~35.7 MB COMPLETE metadata;
-# owner responses also contain canonical names/ages and the finite event ledger.
-# Keep an explicit cap for JSON, metadata pickles, and owner probe responses.
-MAX_JSON = 128 * 1024 * 1024
+# Routed rank16 v7 COMPLETE is 169,389,360 bytes. Keep a bounded ceiling for
+# JSON, metadata pickles and owner responses rather than accepting arbitrary input.
+MAX_JSON = 512 * 1024 * 1024
 MAX_EVENT = 1024 * 1024
 AGES = ("parameter_step_offsets", "parameter_birth_steps", "parameter_inactive_steps")
 
@@ -282,6 +281,148 @@ def checkpoint(path, plan, parent):
     return manifest
 
 
+PRUNE_SCHEMA = "spark-latest-only-prune-v1"
+
+
+def prune_intent(path, run, plan, start_step):
+    """Read compact durable authorization, never infer pruning from missing files."""
+    require(plan.get("retention") == {"mode": "latest_only", "latest": 2},
+            "Prune receipts require explicit latest-only policy")
+    require(not path.is_symlink() and not path.parent.is_symlink(), "Unsafe prune journal")
+    item = load(path)
+    step = item.get("step")
+    require(item.get("schema") == PRUNE_SCHEMA and item.get("run_id") == run.name
+            and item.get("parent_complete_sha256") == plan["checkpoint"]["complete_sha256"]
+            and type(step) is int and start_step < step <= plan["target_step"]
+            and path.name == f"step-{step:06d}.json"
+            and item.get("policy") == plan["retention"], "Prune intent lineage mismatch")
+    require(isinstance(item.get("complete_sha256"), str) and HEX.fullmatch(item["complete_sha256"]),
+            "Invalid pruned commit digest")
+    shards = item.get("shards", [])
+    require(len(shards) == 4 and all(s.get("rank") == rank
+            and s.get("file") == f"rank-{rank:05d}.pt" and type(s.get("bytes")) is int
+            and s["bytes"] > 0 and isinstance(s.get("sha256"), str) and HEX.fullmatch(s["sha256"])
+            for rank, s in enumerate(shards)), "Invalid prune owner receipts")
+    protected = item.get("protected", [])
+    require(len(protected) == 2 and all(type(p.get("step")) is int
+            and step < p["step"] <= plan["target_step"]
+            and isinstance(p.get("sha256"), str) and HEX.fullmatch(p["sha256"]) for p in protected)
+            and protected[1]["step"] == protected[0]["step"] + 1,
+            "Prune intent lacks two newer protected commits")
+    update = item.get("update", {})
+    require(update.get("optimizer_step") == step and update.get("full_backward") is True
+            and update.get("optimizer_update_performed") is True
+            and type(update.get("loss")) in (float, int) and math.isfinite(update["loss"]),
+            "Prune intent lacks committed loss evidence")
+    done = path.with_suffix(".done.json")
+    if done.exists():
+        require(not done.is_symlink() and load(done) == {"schema": PRUNE_SCHEMA,
+                "intent_sha256": sha(path), "step": step, "completed": True},
+                "Prune completion receipt changed")
+        require(not (run / f"step-{step:06d}" / "COMPLETE.json").exists(),
+                "Completed prune metadata reappeared")
+    return item
+
+
+def _retention_records(run, plan, start_step, validate, cache=None, final=False):
+    """Return a contiguous commit ledger across full metadata and explicit prunes.
+
+    An intent is durable before deletion; accepting it during the final unlink /
+    done-receipt window is safe only with both newer digests in the same ledger.
+    The newest two always require full metadata, never a receipt or fallback.
+    """
+    cache = {} if cache is None else cache
+    require(not run.is_symlink() and run.resolve() == run, "Unsafe checkpoint root")
+    journals = run / "retention-prunes"
+    require(not journals.is_symlink(), "Unsafe prune journal root")
+    paths = {int(p.parent.name[5:]): p for p in run.glob("step-*/COMPLETE.json")}
+    intents = {}
+    for path in sorted(journals.glob("step-*.json")):
+        if path.name.endswith(".done.json"):
+            require(path.with_name(path.name.replace(".done.json", ".json")).is_file(),
+                    "Orphan prune completion receipt")
+            continue
+        item = prune_intent(path, run, plan, start_step)
+        intents[item["step"]] = item
+    # Include newer publications referenced by journals created after the first
+    # directory snapshot, while retaining old names for unlink-race recovery.
+    paths.update({int(p.parent.name[5:]): p for p in run.glob("step-*/COMPLETE.json")})
+    steps = sorted(set(paths) | set(intents))
+    require(steps == list(range(start_step + 1, start_step + 1 + len(steps)))
+            and (not steps or steps[-1] <= plan["target_step"]), "Durable commits have gaps or exceed plan")
+    require(all(int(p.parent.name[5:]) in steps for p in cache), "Previously durable checkpoint disappeared")
+    if plan.get("retention", {}).get("mode") == "latest_only":
+        require(all(s in paths and s not in intents for s in steps[-2:]),
+                "Protected newest checkpoint missing or marked pruned")
+    digests, latest = [], None
+    for step in steps:
+        path = run / f"step-{step:06d}" / "COMPLETE.json"
+        intent = intents.get(step)
+        if intent is not None:
+            digest = {"step": step, "sha256": intent["complete_sha256"]}
+            require(path not in cache or cache[path][1] == digest, "Pruned immutable digest changed")
+            if path.exists():
+                require(not path.is_symlink() and sha(path) == digest["sha256"], "Pending prune commit changed")
+        else:
+            require(not path.is_symlink() and not path.parent.is_symlink(), "Unsafe checkpoint metadata")
+            stat = path.stat()
+            signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            saved = cache.get(path)
+            require(not saved or signature == saved[0], "Immutable COMPLETE was replaced or modified")
+            if not saved or final or step == steps[-1]:
+                manifest = validate(path)
+                digest = {"step": step, "sha256": sha(path)}
+                require(not saved or saved[1] == digest, "Immutable COMPLETE digest changed")
+                cache[path] = (signature, digest)
+                if step == steps[-1]:
+                    latest = manifest
+            else:
+                digest = saved[1]
+        digests.append(digest)
+    by_step = {d["step"]: d for d in digests}
+    for item in intents.values():
+        require(all(by_step.get(p["step"]) == p for p in item["protected"]),
+                "Prune intent newer commit proof missing or changed")
+    return digests, latest
+
+
+def retention_records(run, plan, start_step, validate, cache=None, final=False):
+    cache = {} if cache is None else cache
+    recovered = {}
+    # Each in-plan commit can vanish at most once; the newest two cannot prune.
+    recovery_limit = max(0, plan["target_step"] - start_step - 2)
+    while True:
+        try:
+            records, latest = _retention_records(run, plan, start_step, validate, cache, final)
+        except FileNotFoundError as error:
+            # Refresh only for this exact vanished COMPLETE with durable authority.
+            # Missing owners/newest metadata and repeated identities fail closed.
+            missing = Path(error.filename) if error.filename else None
+            require(missing is not None and missing.name == "COMPLETE.json"
+                    and missing.parent.parent == run and not missing.exists(),
+                    "Missing checkpoint evidence")
+            journal = run / "retention-prunes" / (missing.parent.name + ".json")
+            intent = prune_intent(journal, run, plan, start_step)
+            step = intent["step"]
+            require(step not in recovered, "Repeated checkpoint disappearance")
+            require(len(recovered) < recovery_limit, "Checkpoint prune recovery bound exceeded")
+            recovered[step] = {"step": step, "sha256": intent["complete_sha256"]}
+            continue
+        by_step = {record["step"]: record for record in records}
+        require(all(by_step.get(step) == digest for step, digest in recovered.items()),
+                "Recovered prune evidence disappeared or changed")
+        return records, latest
+
+
+def retention_commit(run, plan, step):
+    """Resolve a publication-race digest without assuming historical full metadata."""
+    records, _ = retention_records(run, plan, plan["checkpoint"]["optimizer_step"],
+                                   lambda path: load(path))
+    found = next((record for record in records if record["step"] == step), None)
+    require(found is not None, "Published commit metadata missing")
+    return found
+
+
 def verify_owner(result, manifest, rank):
     payload = result["payload"]
     receipt = manifest["shards"][rank]
@@ -332,7 +473,6 @@ def observe(cli, directory, status):
     require(parent["progress"]["optimizer_step"] == cli.start_step
             and parent["progress"]["next_sample_index"] == plan["start_cursor"]
             and parent["training"]["prepared_sha256"] == plan["selection"]["data_sha256"], "Parent cursor/data mismatch")
-    expected_steps = list(range(cli.start_step + 1, cli.target_step + 1))
     status.update(run_id=plan["run_id"], start_step=cli.start_step, target_step=cli.target_step,
                   expected_updates=cli.expected_updates, original_plan_sha256=cli.original_plan_sha256,
                   latest_committed_step=cli.start_step, logical_cursor=plan["start_cursor"])
@@ -382,24 +522,8 @@ def observe(cli, directory, status):
             else:
                 controller_missing_since = None
             final = state.get("status") == "completed"
-            complete_paths = sorted(run.glob("step-*/COMPLETE.json"))
-            require(len(complete_paths) >= len(commit_cache), "Previously durable checkpoint disappeared")
-            digests = []
-            for index, path in enumerate(complete_paths):
-                require(index < len(expected_steps) and path.parent.name == f"step-{expected_steps[index]:06d}",
-                        "Durable commits have gaps or exceed the exact plan")
-                stat = path.stat()
-                signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-                saved = commit_cache.get(path)
-                if saved:
-                    require(signature == saved[0], "Immutable COMPLETE was replaced or modified")
-                if not saved or final:
-                    manifest = checkpoint(path, plan, parent)
-                    digest = {"step": expected_steps[index], "sha256": sha(path)}
-                    require(not saved or digest == saved[1], "Immutable COMPLETE digest changed")
-                    commit_cache[path] = (signature, digest)
-                    latest = manifest
-                digests.append(commit_cache[path][1])
+            digests, latest = retention_records(run, plan, cli.start_step,
+                lambda path: checkpoint(path, plan, parent), commit_cache, final)
             if latest:
                 status.update(latest_committed_step=latest["progress"]["optimizer_step"],
                               logical_cursor=latest["progress"]["next_sample_index"])
@@ -428,9 +552,8 @@ def observe(cli, directory, status):
                     # COMPLETE may publish during the parallel event probes. Re-read
                     # that immutable record instead of reporting a false missing commit.
                     if offset >= len(digests):
-                        path = run / f"step-{commit['step']:06d}" / "COMPLETE.json"
-                        checkpoint(path, plan, parent)
-                        require(sha(path) == commit["sha256"], "Published commit digest mismatch")
+                        require(retention_commit(run, plan, commit["step"]) == commit,
+                                "Published commit digest mismatch")
                     else:
                         require(commit == digests[offset], "Published commit digest mismatch")
                 status["ranks"].append({"rank": rank, "verified_updates": len(events["verified"]),

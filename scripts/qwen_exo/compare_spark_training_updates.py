@@ -130,11 +130,12 @@ def finite_number(value, path, *, positive=False):
 
 
 def checkpoint_module():
-    # Standalone loading avoids inference package initialization/imports.
-    path = Path(__file__).resolve().parents[2] / "python/qwen_exo_booster/native_pipeline_checkpoint.py"
-    spec = importlib.util.spec_from_file_location("_spark_checkpoint_cpu", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # The validator's geometry dependency belongs to this same frozen release.
+    root = Path(__file__).resolve().parents[2] / "python"
+    sys.path.insert(0, str(root))
+    module = importlib.import_module("qwen_exo_booster.native_pipeline_checkpoint")
+    require(Path(module.__file__).samefile(root / "qwen_exo_booster/native_pipeline_checkpoint.py"),
+            "checkpoint_validator_source_mismatch")
     return module
 
 

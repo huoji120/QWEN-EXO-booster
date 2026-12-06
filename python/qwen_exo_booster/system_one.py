@@ -287,7 +287,7 @@ class SystemOneEvaluator:
         *,
         model_name: str = SYSTEM_ONE_MODEL,
         model_fingerprint: str | None = None,
-        max_prompt_tokens: int = 32768,
+        max_prompt_tokens: int,
         max_questions: int = 64,
         timeout_seconds: float = 120.0,
     ):

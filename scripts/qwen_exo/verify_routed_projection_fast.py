@@ -4,6 +4,9 @@
 Requires explicit GPU authorization. Baseline source is a frozen standalone
 native_routed_lora_serving.py; candidate resolves only through PYTHONPATH.
 The strict zero-error gate preserves all existing BF16/FP32 boundaries.
+V5/v6 rank4 and v7 independent-block rank8/16 adapters are read from their
+validated full canonical inventory. Frozen baselines must support the supplied
+schema; expanded adapters are never projected down to block zero.
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from pathlib import Path
 import re
 import statistics
 import sys
+import struct
 from types import SimpleNamespace
 
 import torch
@@ -88,13 +92,71 @@ def require_tensor(tensor, shape, dtype, *, nonzero=False, positive=False):
     return tensor
 
 
-def load_layer(base_profile, adapter_path, layer_id):
-    """Read only selected expert tensors, retaining their original packed scales."""
+def read_adapter_metadata(base_profile, adapter_path):
+    """Validate all canonical leaf headers without loading a multi-GB adapter."""
+    from qwen_exo_booster import native_mid_lora_serving as serving
+    from qwen_exo_booster.native_ple_knowledge import NativePLEIdentity
+
+    root = Path(base_profile).resolve(strict=True)
+    config = serving._json((root / "config.json").read_bytes())
+    text = config.get("text_config", config)
+    if (not isinstance(text, dict)
+            or (text.get("hidden_size"), text.get("moe_intermediate_size"), text.get("num_experts"))
+            != (HIDDEN, INTERMEDIATE, EXPERTS)):
+        raise GateFailure("checkpoint_base_geometry")
+    identity = NativePLEIdentity.from_profile(root).to_dict()
+    with Path(adapter_path).open("rb") as source:
+        source.seek(0, 2)
+        size = source.tell()
+        source.seek(0)
+        if not 10 <= size <= serving._MAX_ADAPTER_BYTES:
+            raise GateFailure("checkpoint_adapter_size")
+        header_size = struct.unpack("<Q", source.read(8))[0]
+        if not 2 <= header_size <= min(serving._MAX_HEADER_BYTES, size - 8):
+            raise GateFailure("checkpoint_adapter_header_size")
+        header = serving._json(source.read(header_size))
+    metadata, _, _ = serving._adapter_header(header, identity, text, size - 8 - header_size)
+    if metadata["config"].get("routed_rank") not in (4, 8, 16):
+        raise GateFailure("checkpoint_routed_adapter_required")
+    return metadata
+
+
+def load_adapter_leaves(adapter, layer_id, rank):
+    """Read every independent rank-four leaf; zero new B is a valid checkpoint."""
+    from qwen_exo_booster.native_routed_lora_geometry import expand_routed_targets
+
+    adapters = {}
+    for expert in range(EXPERTS):
+        projections = {}
+        for projection, n, k in (("gate", INTERMEDIATE, HIDDEN),
+                                  ("up", INTERMEDIATE, HIDDEN), ("down", HIDDEN, INTERMEDIATE)):
+            base = f"model.layers.{layer_id}.mlp.experts.{expert}.{projection}_proj"
+            targets = expand_routed_targets(base, rank)
+            for suffix, shape in (("A", (4, k)), ("B", (n, 4))):
+                leaves = []
+                for block, target in enumerate(targets):
+                    tensor = adapter.get_tensor(target + ".lora_" + suffix)
+                    require_tensor(tensor, shape, torch.float32, nonzero=block == 0)
+                    leaves.append(tensor)
+                projections[projection + "_" + suffix.lower()] = leaves[0] if rank == 4 else tuple(leaves)
+        adapters[expert] = projections
+    return adapters
+
+
+def load_layer(base_profile, adapter_path, layer_id, *, rank4_only=False):
+    """Validate the full adapter, then load one complete routed layer and raw base."""
     from safetensors import safe_open
 
     root = Path(base_profile).resolve(strict=True)
     index_path = root / "model.safetensors.index.json"
     index = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+    metadata = read_adapter_metadata(root, adapter_path)
+    adapter_config = metadata["config"]
+    rank, alpha = adapter_config["routed_rank"], adapter_config["routed_alpha"]
+    if rank4_only and rank != 4:
+        raise GateFailure("experimental_kernel_requires_rank4", routed_rank=rank)
+    if type(layer_id) is not int or not adapter_config["first_layer"] <= layer_id <= adapter_config["last_layer"]:
+        raise GateFailure("checkpoint_layer_outside_adapter", layer=layer_id)
     layer = torch.nn.Module()
     layer.moe_tp_size = layer.moe_ep_size = 1
     layer.num_experts = layer.num_local_experts = EXPERTS
@@ -114,8 +176,10 @@ def load_layer(base_profile, adapter_path, layer_id):
     selected_digest = hashlib.sha256()
     with ExitStack() as stack:
         adapter = stack.enter_context(safe_open(adapter_path, framework="pt", device="cpu"))
+        if set(adapter.keys()) != set(metadata["shapes"]):
+            raise GateFailure("checkpoint_adapter_inventory_changed")
+        adapters = load_adapter_leaves(adapter, layer_id, rank)
         for expert in range(EXPERTS):
-            adapters[expert] = {}
             for projection, n, k, half in (("gate", INTERMEDIATE, HIDDEN, 0),
                                           ("up", INTERMEDIATE, HIDDEN, 1),
                                           ("down", HIDDEN, INTERMEDIATE, None)):
@@ -145,13 +209,11 @@ def load_layer(base_profile, adapter_path, layer_id):
                     target.copy_(loaded[suffix])
                 global_target = layer.w2_weight_scale_2[expert] if half is None else layer.w13_weight_scale_2[expert, half]
                 global_target.copy_(loaded["weight_scale_2"])
-                adapter_prefix = f"model.layers.{layer_id}.mlp.experts.{expert}.{projection}_proj.lora_"
-                for suffix, shape in (("A", (4, k)), ("B", (n, 4))):
-                    tensor = adapter.get_tensor(adapter_prefix + suffix)
-                    require_tensor(tensor, shape, torch.float32, nonzero=True)
-                    adapters[expert][projection + "_" + suffix.lower()] = tensor
     return layer, adapters, {"layer": layer_id, "selected_base_sha256": selected_digest.hexdigest(),
-                             "index_sha256": sha256_file(index_path), "shard_count": len(shards)}
+                             "index_sha256": sha256_file(index_path), "shard_count": len(shards),
+                             "adapter_schema": metadata["schema"], "routed_rank": rank,
+                             "routed_alpha": alpha, "routed_blocks": rank // 4,
+                             "selected_adapter_tensors": EXPERTS * 6 * (rank // 4)}
 
 
 def make_inputs(size, workload, seed, *, device="cuda", amplitude=1.0):
@@ -309,11 +371,13 @@ def run(args, report):
         report["stage"] = {"operation": "load_layer", "layer": layer_id}
         layer, adapters, provenance = load_layer(args.base_profile, args.adapter, layer_id)
         report["layers"].append(provenance)
-        baseline = baseline_module.RoutedLoRA(layer, adapters, rank=4, alpha=8., layer_id=layer_id)
+        baseline = baseline_module.RoutedLoRA(layer, adapters, rank=provenance["routed_rank"],
+                                             alpha=provenance["routed_alpha"], layer_id=layer_id)
         baseline.finalize()
         for variant in args.variants:
             report["stage"] = {"operation": "construct_candidate", "layer": layer_id, "variant": variant}
-            candidate = candidate_module.RoutedLoRA(layer, adapters, rank=4, alpha=8., layer_id=layer_id,
+            candidate = candidate_module.RoutedLoRA(layer, adapters, rank=provenance["routed_rank"],
+                                                    alpha=provenance["routed_alpha"], layer_id=layer_id,
                                                     **parse_variant(variant))
             candidate.finalize()
             for size in args.sizes:
@@ -339,7 +403,7 @@ def parser():
     result.add_argument("--base-profile", required=True)
     result.add_argument("--adapter", required=True)
     result.add_argument("--output", required=True)
-    result.add_argument("--layers", nargs="+", type=int, choices=range(16, 32), default=[16])
+    result.add_argument("--layers", nargs="+", type=int, choices=range(16, 48), default=[16])
     result.add_argument("--sizes", nargs="+", type=int, default=list(SIZES))
     result.add_argument("--variants", nargs="+", default=list(VARIANTS))
     result.add_argument("--workloads", nargs="+", choices=("uniform", "skewed", "padding"), default=["uniform", "skewed"])

@@ -106,7 +106,7 @@ class ControlledTokenizerManager(FakeTokenizerManager):
             self.stopped.put_nowait(request)
 
 
-def evaluator(max_fanout=4, **kwargs):
+def evaluator(max_fanout=4, max_prompt_tokens=65536, **kwargs):
     manager = FakeTokenizerManager()
     runner = InternalJobRunner(
         manager,
@@ -114,7 +114,9 @@ def evaluator(max_fanout=4, **kwargs):
         max_tokens_per_parent=64,
         request_factory=lambda **kw: SimpleNamespace(**kw),
     )
-    return SystemOneEvaluator(runner, FakeTokenizer(), **kwargs), manager, runner
+    return SystemOneEvaluator(
+        runner, FakeTokenizer(), max_prompt_tokens=max_prompt_tokens, **kwargs
+    ), manager, runner
 
 
 def run(coro):

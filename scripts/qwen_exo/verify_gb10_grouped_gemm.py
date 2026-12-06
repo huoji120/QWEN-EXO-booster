@@ -266,8 +266,10 @@ def run(args, report):
     all_exact = True
     for layer_id in args.layers:
         report["stage"] = {"operation": "load_layer", "layer": layer_id}
-        layer, tensors, provenance = reference.load_layer(args.base_profile, args.adapter, layer_id)
-        adapter = serving.RoutedLoRA(layer, tensors, rank=4, alpha=8., layer_id=layer_id,
+        layer, tensors, provenance = reference.load_layer(args.base_profile, args.adapter, layer_id,
+                                                          rank4_only=True)
+        adapter = serving.RoutedLoRA(layer, tensors, rank=provenance["routed_rank"],
+                                     alpha=provenance["routed_alpha"], layer_id=layer_id,
                                      projection_variant="auto", projection_bn=8)
         adapter.finalize()
         before = immutable_snapshot(adapter)
@@ -327,7 +329,7 @@ def main():
     parser.add_argument("--base-profile", required=True)
     parser.add_argument("--adapter", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--layers", nargs="+", type=int, choices=range(16, 32), default=[16, 31])
+    parser.add_argument("--layers", nargs="+", type=int, choices=range(16, 48), default=[16, 31])
     parser.add_argument("--sizes", nargs="+", type=int, default=[4, 16, 64, 256, 1024])
     parser.add_argument("--require-exact", action="store_true")
     parser.add_argument("--warmup", type=int, default=3)
