@@ -433,6 +433,49 @@ class NonHarmonyStreamTestCase(unittest.TestCase):
         self.assertEqual(json.loads(calls[0]["arguments"]), {"command": "ls -la"})
 
 
+class ExactQwenBoundaryTokenizer:
+    """Ordinary UTF-8 bytes and an added control ID have distinct provenance."""
+
+    close_id = 500000
+    eos_id = 500001
+
+    def __init__(self):
+        self.decode_calls = 0
+
+    def get_added_vocab(self):
+        return {"</think>": self.close_id, "<|im_end|>": self.eos_id}
+
+    def convert_tokens_to_ids(self, token):
+        return self.get_added_vocab().get(token)
+
+    def decode(self, ids, **kwargs):
+        self.decode_calls += 1
+        data = bytearray()
+        for token in ids:
+            if token == self.close_id:
+                data.extend(b"</think>")
+            elif token == self.eos_id:
+                data.extend(b"<|im_end|>")
+            else:
+                data.append(token)
+        return data.decode("utf-8", errors="replace")
+
+    def tokens_with_ends(self, text, *, control=True):
+        tokens, ends = [], []
+        index = 0
+        while index < len(text):
+            if control and text.startswith("</think>", index):
+                index += len("</think>")
+                tokens.append(self.close_id)
+                ends.append(index)
+            else:
+                for token in text[index].encode("utf-8"):
+                    tokens.append(token)
+                    ends.append(index + 1)
+                index += 1
+        return tokens, ends
+
+
 class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
     """Replay synthetic raw deltas through both real parser stages."""
 
@@ -492,6 +535,10 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
         self.assertEqual(terminal["type"], "response.completed")
         output = terminal["response"]["output"]
         for items in (output, nonstream):
+            for item in items:
+                if item["type"] == "message":
+                    self.assertFalse("".join(part.get("text", "") for part in item["content"]).strip())
+            items = [item for item in items if item["type"] != "message"]
             self.assertEqual([item["type"] for item in items], ["reasoning", "function_call"])
             self.assertEqual(items[0]["content"][0]["text"].strip(), expected_reasoning.strip())
             self.assertEqual(items[1]["name"], "run_shell")
@@ -519,7 +566,10 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
             and event["item"]["type"] == "reasoning"
         )
         self.assertLess(reasoning_done, payloads.index(added_calls[0]))
-        self.assertFalse(any(event["type"] == "response.output_text.delta" for event in payloads))
+        self.assertFalse("".join(
+            event["delta"] for event in payloads
+            if event["type"] == "response.output_text.delta"
+        ).strip())
 
     def test_split_raw_tags_and_late_think_close_dispatch_once(self):
         for incremental in (False, True):
@@ -635,6 +685,197 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                 else:
                     self.assertFalse(message.tool_calls)
                     self.assertEqual(message.reasoning_content, raw)
+
+
+class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
+    PREFIX = 'A double quote (") needs escaping. 中文\n'
+
+    def _token_replay(self, parts, *, incremental=False, control=True,
+                      mismatch=False, synthetic=False, **overrides):
+        serving = self._serving(incremental)
+        tokenizer = ExactQwenBoundaryTokenizer()
+        serving.tokenizer_manager.tokenizer = tokenizer
+        request = self._request(**overrides)
+        raw = "".join(parts)
+        ids, ends = tokenizer.tokens_with_ends(raw, control=control)
+        if mismatch:
+            ids[0] = ord("Z")
+        chunks, offset, token_offset = [], 0, 0
+        for part in parts:
+            offset += len(part)
+            end = token_offset
+            while end < len(ids) and ends[end] <= offset:
+                end += 1
+            chunk = _engine_chunk(part if incremental else raw[:offset], end)
+            chunk["output_ids"] = ids[token_offset:end] if incremental else ids[:end]
+            if synthetic:
+                chunk["_synthetic_reasoning_boundary"] = True
+            chunks.append(chunk)
+            token_offset = end
+        # EOS is present in generated IDs, absent from detokenized terminal text.
+        terminal = _engine_chunk("" if incremental else raw, len(ids) + 1, finish=True)
+        terminal["output_ids"] = [tokenizer.eos_id] if incremental else ids + [tokenizer.eos_id]
+        chunks.append(terminal)
+        payloads = event_payloads(_StreamFixture(serving, request).run(chunks))
+        nonstream = serving._make_response_output_items(
+            request, raw, tokenizer,
+            output_ids=None if synthetic else ids + [tokenizer.eos_id],
+        )
+        return payloads, [item.model_dump() for item in nonstream]
+
+    def test_verified_control_all_text_splits_and_stream_modes(self):
+        for prefix in (self.PREFIX, "An unmatched ` in prose.\n", "An unmatched ``` fence.\n"):
+            raw = prefix + "</think> \n" + self.CALL
+            for incremental in (False, True):
+                partitions = [[raw[:split], raw[split:]] for split in range(len(raw) + 1)]
+                partitions.append(list(raw))
+                for parts in partitions:
+                    with self.subTest(prefix=prefix, incremental=incremental, sizes=list(map(len, parts))):
+                        events, full = self._token_replay(parts, incremental=incremental)
+                        self._assert_one_call(events, full, prefix)
+
+    def test_ordinary_spelling_mismatch_and_synthetic_ids_do_not_override(self):
+        raw = self.PREFIX + "</think>" + self.CALL
+        for options in ({"control": False}, {"mismatch": True}, {"synthetic": True}):
+            for incremental in (False, True):
+                with self.subTest(options=options, incremental=incremental):
+                    events, full = self._token_replay(list(raw), incremental=incremental, **options)
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    for items in (events[-1]["response"]["output"], full):
+                        self.assertEqual([item["type"] for item in items], ["reasoning"])
+                        self.assertEqual(items[0]["content"][0]["text"], raw)
+
+    def test_verified_override_keeps_admission_and_immediate_boundary(self):
+        cases = [
+            (self.CALL, {"tool_choice": "none"}),
+            (self.CALL, {"tools": []}),
+            (self.CALL.replace("function=run_shell", "function=unknown"), {}),
+            (self.CALL.replace("parameter=command", "parameter=unknown"), {}),
+            ("<tool_call><function=run_shell></function></tool_call>", {}),
+            (self.CALL.removesuffix("</tool_call>"), {}),
+            ("Here is an example:\n" + self.CALL, {}),
+            ("```xml\n" + self.CALL + "\n```", {}),
+        ]
+        for suffix, overrides in cases:
+            raw = self.PREFIX + "</think> \n" + suffix
+            for incremental in (False, True):
+                with self.subTest(suffix=suffix, overrides=overrides, incremental=incremental):
+                    events, full = self._token_replay(list(raw), incremental=incremental, **overrides)
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    for items in (events[-1]["response"]["output"], full):
+                        self.assertEqual([item["type"] for item in items], ["reasoning"])
+                        self.assertEqual(items[0]["content"][0]["text"], raw)
+
+    def test_verified_override_preserves_forced_chat_tool_name(self):
+        from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+        raw = self.PREFIX + "</think>" + self.CALL
+        tokenizer = ExactQwenBoundaryTokenizer()
+        ids, _ = tokenizer.tokens_with_ends(raw)
+        request = ChatCompletionRequest(
+            model="x", messages=[{"role": "user", "content": "synthetic"}],
+            tools=[{"type": "function", "function": {
+                key: value for key, value in self.TOOL.items() if key != "type"
+            }}],
+            tool_choice={"type": "function", "function": {"name": "other_tool"}},
+        )
+        parser = ReasoningParser("qwen3", force_reasoning=True,
+                                 request=request, tokenizer=tokenizer)
+        self.assertEqual(parser.parse_non_stream(raw, output_ids=ids), (raw, ""))
+
+    def test_ids_ahead_of_utf8_text_buffered_reasoning_and_repeated_cumulative(self):
+        from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+        raw = self.PREFIX + "</think>" + self.CALL
+        for incremental in (False, True):
+            tokenizer = ExactQwenBoundaryTokenizer()
+            ids, _ = tokenizer.tokens_with_ends(raw)
+            parser = ReasoningParser("qwen3", stream_reasoning=False, force_reasoning=True,
+                                     request=self._request(), tokenizer=tokenizer)
+            # The first byte of Chinese text is not independently printable.
+            byte_cut = ids.index(0xE4) + 1
+            self.assertEqual(parser.parse_stream_chunk(
+                "", output_ids=ids[:byte_cut], incremental_output_ids=incremental,
+            ), ("", ""))
+            self.assertEqual(parser.parse_stream_chunk(
+                "", output_ids=ids[byte_cut:] if incremental else ids,
+                incremental_output_ids=incremental,
+            ), ("", ""))
+            reasoning, normal = [], []
+            for char in raw:
+                r, n = parser.parse_stream_chunk(
+                    char, output_ids=[] if incremental else ids,
+                    incremental_output_ids=incremental,
+                )
+                reasoning.append(r or "")
+                normal.append(n or "")
+            r, n = parser.parse_stream_end()
+            self.assertEqual("".join(reasoning) + (r or ""), self.PREFIX)
+            self.assertEqual("".join(normal) + (n or ""), self.CALL)
+            self.assertEqual(tokenizer.decode_calls, 2)
+
+    def test_ordinary_quoted_marker_before_true_control_and_missing_ids(self):
+        from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+        reasoning = 'Example: "</think>' + self.CALL + '"\n' + self.PREFIX
+        raw = reasoning + "</think>" + self.CALL
+        tokenizer = ExactQwenBoundaryTokenizer()
+        ids = [*reasoning.encode("utf-8"), tokenizer.close_id, *self.CALL.encode("utf-8")]
+        parser = ReasoningParser("qwen3", force_reasoning=True,
+                                 request=self._request(), tokenizer=tokenizer)
+        self.assertEqual(parser.parse_non_stream(raw, output_ids=ids), (reasoning, self.CALL))
+        for missing in (True, False):
+            parser = ReasoningParser("qwen3", force_reasoning=True,
+                                     request=self._request() if missing else None,
+                                     tokenizer=tokenizer)
+            if missing:
+                parser.parse_stream_chunk("", output_ids=None)
+            first = parser.parse_stream_chunk(raw, output_ids=ids)
+            last = parser.parse_stream_end()
+            self.assertEqual((first[0] or "") + (last[0] or ""), raw)
+            self.assertFalse((first[1] or "") + (last[1] or ""))
+
+    def test_chat_and_memory_rounds_use_actual_generated_ids(self):
+        raw = self.PREFIX + "</think>" + self.CALL
+        for incremental in (False, True):
+            serving = self._serving(incremental)
+            tokenizer = ExactQwenBoundaryTokenizer()
+            serving.tokenizer_manager.tokenizer = tokenizer
+            ids, _ = tokenizer.tokens_with_ends(raw)
+            request = ChatCompletionRequest(
+                model="x", messages=[{"role": "user", "content": "synthetic"}],
+                tools=[{"type": "function", "function": {
+                    key: value for key, value in self.TOOL.items() if key != "type"
+                }}], stream=True, stream_reasoning=True, separate_reasoning=True,
+            )
+            chunk = _engine_chunk(raw, len(ids), finish=True)
+            chunk["output_ids"] = ids
+            chunk["meta_info"]["weight_version"] = "synthetic"
+
+            async def collect():
+                events = []
+                async for event in serving._generate_stream_content(
+                    content=chunk, index=0, request=request, stream_offsets={},
+                    reasoning_parser_dict={}, parser_dict={}, has_tool_calls={},
+                    choice_logprobs=None, finish_reason_type="stop",
+                    continuous_usage_stats=False, prompt_tokens={}, reasoning_tokens={},
+                    completion_tokens={},
+                ):
+                    events.append(event)
+                return event_payloads(events)
+
+            payloads = asyncio.run(collect())
+            deltas = [event["choices"][0]["delta"] for event in payloads]
+            calls = [call for delta in deltas for call in (delta.get("tool_calls") or [])]
+            self.assertEqual([call["function"]["name"] for call in calls if call["function"].get("name")], ["run_shell"])
+            self.assertEqual(json.loads("".join(call["function"].get("arguments") or "" for call in calls)), {"command": "printf safe"})
+            message = serving._build_chat_response(request, [chunk], 0).choices[0].message
+            self.assertEqual(message.reasoning_content, self.PREFIX)
+            self.assertEqual([call.function.name for call in message.tool_calls], ["run_shell"])
+            memory, client = serving._parse_memory_round_calls(self._request(), raw, output_ids=ids)
+            self.assertFalse(memory)
+            self.assertEqual(len(client), 1)
+            self.assertEqual(serving._parse_memory_round_calls(self._request(), raw), ([], []))
 
 
 if __name__ == "__main__":

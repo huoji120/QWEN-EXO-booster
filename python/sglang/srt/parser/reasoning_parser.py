@@ -1,3 +1,4 @@
+import hashlib
 import inspect
 import json
 import re
@@ -357,6 +358,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         return self._scan_backticks(self._reasoning_in_backticks, text[:position])
 
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+        buffer_start = self._input_length - len(self._buffer)
+        self._input_length += len(new_text)
         if not self._recover_tools:
             result = super().parse_streaming_increment(new_text)
             if result.reasoning_text:
@@ -395,9 +398,36 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 return StreamingParseResult(normal_text=text[position:])
             if char != "`":
                 self._finish_tick_run()
-            if text.startswith(self.think_end_token, position) and not (
-                self._quote or self._code_ticks
+            verified_close = buffer_start + position == self._verified_think_end
+            quoted_close = bool(self._quote or self._code_ticks)
+            if text.startswith(self.think_end_token, position) and (
+                not quoted_close or verified_close
             ):
+                if quoted_close:
+                    if self._request is None:
+                        self._verified_think_end = None
+                        continue
+                    # Provenance fixes the lexical ambiguity, not tool
+                    # authorization. Newly recovered calls retain the same
+                    # request/schema gate as implicit recovery.
+                    after_close = text[position + len(self.think_end_token) :].lstrip()
+                    if after_close and (
+                        self.tool_start_token.startswith(after_close)
+                        or after_close.startswith(self.tool_start_token)
+                    ):
+                        self._saw_tool_candidate = True
+                    if not after_close or self.tool_start_token.startswith(after_close):
+                        break
+                    if not after_close.startswith(self.tool_start_token):
+                        self._verified_think_end = None
+                        continue
+                    status, _ = self._complete_tool_call(after_close)
+                    if status == "pending":
+                        break
+                    self._candidate_search_from = 0
+                    if status != "valid":
+                        self._verified_think_end = None
+                        continue
                 self._buffer = ""
                 self._in_reasoning = False
                 return self._recovery_result(
@@ -687,6 +717,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             previous_content=self.previous_content,
             request=self._request,
         )
+        detector._verified_think_end = self._verified_think_end
         first = detector.parse_streaming_increment(text)
         last = detector.finish()
         return StreamingParseResult(
@@ -768,6 +799,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         recover_tools: bool = True,
     ):
         self._reasoning_in_backticks = False
+        self._input_length = 0
+        self._verified_think_end = None
         self._recover_tools = recover_tools and type(self) is Qwen3Detector
         self._request = request
         self._tool_schemas = {}
@@ -1865,6 +1898,95 @@ class CohereCommand4Detector(BaseReasoningFormatDetector):
         return StreamingParseResult()
 
 
+class _QwenThinkEndEvidence:
+    """Align one generated control ID with the exact emitted text prefix.
+
+    IDs may precede printable text (incomplete UTF-8), and terminal IDs may
+    contain a trimmed EOS. Decode only once, through the first control ID;
+    never re-decode/copy the growing prefix on every streaming chunk.
+    """
+
+    marker = "</think>"
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.token_id = None
+        self.ids = []
+        self.token_count = 0
+        self.text_count = 0
+        self.digest = hashlib.sha256()
+        self.expected_end = None
+        self.expected_digest = None
+        self.done = False
+        try:
+            token_id = tokenizer.convert_tokens_to_ids(self.marker)
+            added = tokenizer.get_added_vocab()
+            if (
+                added.get(self.marker) == token_id
+                and tokenizer.decode([token_id], skip_special_tokens=False)
+                == self.marker
+            ):
+                self.token_id = token_id
+        except (AttributeError, TypeError, ValueError, KeyError):
+            pass
+
+    def observe(self, text, output_ids, incremental):
+        if self.done or self.token_id is None:
+            return None
+        if output_ids is None:
+            # Once provenance is missing, later IDs cannot fill that gap.
+            self.done = True
+            self.ids.clear()
+            return None
+        if self.expected_end is None:
+            start = 0 if incremental else self.token_count
+            if start > len(output_ids):
+                self.done = True
+                self.ids.clear()
+                return None
+            self.token_count += len(output_ids) - start
+            for index in range(start, len(output_ids)):
+                token_id = output_ids[index]
+                self.ids.append(token_id)
+                if token_id != self.token_id:
+                    continue
+                try:
+                    prefix = self.tokenizer.decode(
+                        self.ids,
+                        skip_special_tokens=False,
+                        spaces_between_special_tokens=False,
+                    )
+                except (TypeError, ValueError, UnicodeError):
+                    self.done = True
+                    break
+                if not prefix.endswith(self.marker):
+                    self.done = True
+                    break
+                self.expected_end = len(prefix)
+                self.expected_digest = hashlib.sha256(prefix.encode("utf-8")).digest()
+                break
+            if self.done or self.expected_end is not None:
+                self.ids.clear()
+        if self.done:
+            return None
+        if self.expected_end is None:
+            self.digest.update(text.encode("utf-8"))
+            self.text_count += len(text)
+            return None
+        remaining = self.expected_end - self.text_count
+        if remaining < 0:
+            self.done = True
+            return None
+        self.digest.update(text[:remaining].encode("utf-8"))
+        self.text_count += min(len(text), remaining)
+        if self.text_count < self.expected_end:
+            return None
+        self.done = True
+        if self.digest.digest() == self.expected_digest:
+            return self.expected_end - len(self.marker)
+        return None
+
+
 class ReasoningParser:
     """
     Parser that handles both streaming and non-streaming scenarios for extracting
@@ -1959,9 +2081,24 @@ class ReasoningParser:
             kwargs["recover_tools"] = model_type.lower() in {"qwen3", "qwen3-thinking"}
             kwargs["request"] = request
         self.detector = detector_class(**kwargs)
+        self._think_end_evidence = (
+            _QwenThinkEndEvidence(tokenizer)
+            if model_type.lower() in {"qwen3", "qwen3-thinking"}
+            and tokenizer is not None
+            else None
+        )
 
-    def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
-        """Non-streaming call: one-time parsing"""
+    def _observe_output_ids(self, text, output_ids, incremental):
+        if self._think_end_evidence is not None:
+            position = self._think_end_evidence.observe(text, output_ids, incremental)
+            if position is not None:
+                self.detector._verified_think_end = position
+
+    def parse_non_stream(
+        self, full_text: str, *, output_ids=None
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Non-streaming call: one-time parsing with optional generated IDs."""
+        self._observe_output_ids(full_text, output_ids, False)
         ret = self.detector.detect_and_parse(full_text)
         return ret.reasoning_text, ret.normal_text
 
@@ -1979,9 +2116,10 @@ class ReasoningParser:
         return blocks
 
     def parse_stream_chunk(
-        self, chunk_text: str
+        self, chunk_text: str, *, output_ids=None, incremental_output_ids: bool = True
     ) -> Tuple[Optional[str], Optional[str]]:
-        """Streaming call: incremental parsing"""
+        """Parse a text delta; token IDs use the producer's explicit stream mode."""
+        self._observe_output_ids(chunk_text, output_ids, incremental_output_ids)
         ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 

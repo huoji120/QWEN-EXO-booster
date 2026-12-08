@@ -1315,7 +1315,13 @@ class OpenAIServingResponses(OpenAIServingChat):
 
             output = self._memory_round_output_items(
                 request, context, tokenizer
-            ) + self._make_response_output_items(request, final_res["text"], tokenizer)
+            ) + self._make_response_output_items(
+                request, final_res["text"], tokenizer,
+                output_ids=(
+                    None if final_res.get("_synthetic_reasoning_boundary")
+                    else final_res.get("output_ids")
+                ),
+            )
 
             # Calculate usage from actual output
             num_reasoning_tokens = 0
@@ -1473,6 +1479,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         request: ResponsesRequest,
         final_output: Any,
         tokenizer: Any,
+        *,
+        output_ids=None,
     ):
         if self.reasoning_parser:
             # Templates that prefill ``<think>`` only emit the close tag, so
@@ -1484,7 +1492,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
             )
-            reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
+            reasoning_content, content = reasoning_parser.parse_non_stream(
+                final_output, output_ids=output_ids
+            )
         else:
             reasoning_content = None
             content = final_output
@@ -1612,7 +1622,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             items.extend(
                 item
                 for item in self._make_response_output_items(
-                    request, round_record["text"], tokenizer
+                    request, round_record["text"], tokenizer,
+                    output_ids=round_record.get("output_ids"),
                 )
                 # Whitespace the model put before its <tool_call> is not a message.
                 if not (
@@ -3361,14 +3372,19 @@ class OpenAIServingResponses(OpenAIServingChat):
                 else:
                     delta = text[stream_offset:]
                     stream_offset = len(text)
-                if not delta and finish_reason is None:
-                    continue
+                # Token IDs can arrive before printable UTF-8 text. Feed even
+                # empty deltas so the evidence cursor cannot lose those IDs.
 
                 # The reasoning parser owns state transitions. Only its
                 # post-reasoning normal delta may reach the tool parser.
                 if reasoning_parser_obj is not None:
                     reasoning_chunk, delta = reasoning_parser_obj.parse_stream_chunk(
-                        delta
+                        delta,
+                        output_ids=(
+                            None if chunk.get("_synthetic_reasoning_boundary")
+                            else chunk.get("output_ids")
+                        ),
+                        incremental_output_ids=incremental,
                     )
                     if finish_reason and finish_reason.get("type") != "abort":
                         end_reasoning, end_normal = (
@@ -3821,7 +3837,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         return self._copy_sampling_params(sampling_params, max_new_tokens=remaining)
 
     def _parse_memory_round_calls(
-        self, request: ResponsesRequest, text: str
+        self, request: ResponsesRequest, text: str, *, output_ids=None
     ) -> tuple[list[Any], list[Any]]:
         """Parse a finished model turn into (memory calls, client calls)."""
         content = text
@@ -3833,7 +3849,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
             )
-            _reasoning, content = reasoning_parser.parse_non_stream(text)
+            _reasoning, content = reasoning_parser.parse_non_stream(
+                text, output_ids=output_ids
+            )
         if not content:
             return [], []
         tool_parser = FunctionCallParser(
@@ -3949,6 +3967,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         while True:
             pass_ids: list[int] = []
             pass_text = ""
+            pass_has_synthetic_boundary = False
             final_meta: dict[str, Any] = {}
             async for _ in self._generate_with_builtin_tools(
                 request_id,
@@ -3964,6 +3983,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             ):
                 chunk = context.last_output
                 if isinstance(chunk, dict):
+                    pass_has_synthetic_boundary |= bool(
+                        chunk.get("_synthetic_reasoning_boundary")
+                    )
                     ids = [int(token) for token in (chunk.get("output_ids") or ())]
                     text = str(chunk.get("text") or "")
                     if incremental:
@@ -3999,7 +4021,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             if not isinstance(finish, Mapping) or finish.get("type") != "stop":
                 return
             memory_calls, client_calls = self._parse_memory_round_calls(
-                response_request, pass_text
+                response_request, pass_text,
+                output_ids=None if pass_has_synthetic_boundary else pass_ids,
             )
             if not memory_calls:
                 return
@@ -4034,7 +4057,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
             if runtime is not None:
                 await runtime.record_memory_tool_round(request_id, round_index, calls)
-            context.qwen_exo_memory_rounds.append({"text": pass_text, "calls": calls})
+            context.qwen_exo_memory_rounds.append(
+                {
+                    "text": pass_text,
+                    "output_ids": None if pass_has_synthetic_boundary else pass_ids,
+                    "calls": calls,
+                }
+            )
             context.append_output(
                 {
                     "text": "",
@@ -4340,6 +4369,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 combined_prefix_text = f"{phase_output_text}{boundary_text}"
                 combined_prefix_ids = [*phase_output_ids, *boundary_ids]
                 synthetic_result = {
+                    "_synthetic_reasoning_boundary": True,
                     "text": (
                         boundary_text if incremental_logprobs else combined_prefix_text
                     ),
@@ -4462,6 +4492,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     public_result = continuation_result
                     if isinstance(context, SimpleContext):
                         public_result = dict(continuation_result)
+                        public_result["_synthetic_reasoning_boundary"] = True
                         continuation_text = str(continuation_result.get("text") or "")
                         if not incremental_logprobs:
                             public_result["text"] = (

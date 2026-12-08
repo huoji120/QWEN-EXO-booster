@@ -121,6 +121,8 @@ Responses 的 `max_output_tokens` 保留客户端指定的输出预算，包括1
 
 Qwen3解析器支持模型未输出 `</think>` 时的受控工具边界恢复：跨delta缓冲完整Qwen XML／JSON工具块，核对本次请求的工具名、`tool_choice`和参数schema，再交给原工具解析器产生标准调用事件；不会另行执行reasoning文本。标签／函数前缀分块、预填充THINK、引用示例后接真实调用和迟到的结束标签均保持流式／非流式一致。代码围栏、引号、占位／畸形／未闭合调用留在reasoning，截断时不补造参数；schema引用仅本地解析，不访问远程URL。引用过滤是保守的语法边界，不是对模型意图的证明；客户端仍须保留工具授权和副作用确认。该兼容处理不启用THINK抑制、不改变推理预算或模型权重。
 
+对于思考正文中孤立引号／反引号导致的状态歧义，Qwen3恢复路径可使用实际生成token IDs：仅当tokenizer确认真实 `</think>` 控制token，且解码前缀与已输出文本精确对齐时，才允许跨越该引用状态；其后必须紧邻完整、已声明且通过schema校验的工具调用（允许空白）。普通token拼出的同名文本、缺失／不匹配的ID、合成预算边界以及非法调用均不获此权限。Chat与Responses的流式、非流式和内部工具轮均传递真实生成证据；不重新执行思考文本，不改变其他模型解析器。未能恢复的无效候选仍保留原终止语义，不承诺消除所有仅思考响应。
+
 Responses 的思考预算截断独立于 Observer 和外部记忆工具；它限制目标模型实际生成的思考 tokens，因此保留 EAGLE/MTP 也可执行预算截断。未强制自动且显式关闭 THINK 时不进入两阶段路径；截断后用剩余总输出预算继续回答，耗尽总预算仍标记 `incomplete`。思考与回答在同一个调度请求内完成，自问注入（截断自检问题、Think 中途发散自问）已整体移除。思考期间还有两项可配置的 logit 塑形：思考超过 `qwen_exo_think_suppress_after_tokens`（参考启动模板为 512；独立 CLI 默认 1024）后压低 Wait / Hmm / Alternatively / 等等 等反复验证用词；思考用到预算的 `qwen_exo_think_landing_start_ratio`（默认 0.75）后逐步提高 `</think>` 的概率（软着陆），预算用完时仍由硬截断兜底。`reasoning.budget_forced.observed_tokens` 是实际截断位置；API `reasoning_tokens` 还会计入合成边界／截断控制文本，不应直接等同于该生成限额。
 
 未开启强制自动预算时，托管设置 `default_enable_thinking` 控制未显式指定时是否思考，显式请求设置优先；`default_preserve_thinking` 控制模板是否保留历史 assistant 思考。保留历史不会恢复客户端未发送的 THINK，客户端仍须提供历史推理。
