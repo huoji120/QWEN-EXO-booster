@@ -101,6 +101,28 @@ class ResponsesRequestTestCase(unittest.TestCase):
 
 
 class ResponsesSamplingParamsTestCase(unittest.TestCase):
+    def test_output_budget_survives_sampling_validation(self):
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        for requested, cap, expected in (
+            (1, 128, 1), (2, 128, 2), (3, 128, 3), (64, 128, 64),
+            (128, 7, 7), (None, 7, 7), (0, 7, 0),
+        ):
+            with self.subTest(requested=requested, cap=cap):
+                request = ResponsesRequest(
+                    model="x", input="hello", max_output_tokens=requested,
+                )
+                params = request.to_sampling_params(cap)
+                sampling = SamplingParams(**params)
+                sampling.verify(128)
+                self.assertEqual(sampling.max_new_tokens, expected)
+
+    def test_negative_output_budget_rejected_at_request_validation(self):
+        from pydantic import ValidationError
+
+        with self.assertRaises(ValidationError):
+            ResponsesRequest(model="x", input="hello", max_output_tokens=-1)
+
     def test_processed_stop_and_tool_constraint_propagate(self):
         request = ResponsesRequest(model="x", input="call the tool", store=False)
         params = request.to_sampling_params(

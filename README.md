@@ -117,6 +117,8 @@ Score Bias 可以把相关的系统规约、工具轨迹和历史证据提供给
 
 长思考和多轮工具调用最容易出现截断、半个 tool call 或 reasoning 泄漏。QWEN-EXO 将 reasoning、tool call、tool output 和最终 output 分开处理，并对不完整响应提供受控恢复路径。即使模型在预算边界停止，也不会把半截内部思考直接冒充最终答案。
 
+Responses 的 `max_output_tokens` 保留客户端指定的输出预算，包括1-token请求；只受服务端输出上限及实际剩余上下文（扣除完整提示词和推测解码预留位）约束。不再从预算无条件扣除BOS/EOS位置，也不把不足512的剩余空间抬高。负数在请求校验阶段返回4xx；正常耗尽输出预算返回 `incomplete / max_output_tokens`，不会伪装成 `response.failed` 或上游502。
+
 Qwen3解析器支持模型未输出 `</think>` 时的受控工具边界恢复：跨delta缓冲完整Qwen XML／JSON工具块，核对本次请求的工具名、`tool_choice`和参数schema，再交给原工具解析器产生标准调用事件；不会另行执行reasoning文本。标签／函数前缀分块、预填充THINK、引用示例后接真实调用和迟到的结束标签均保持流式／非流式一致。代码围栏、引号、占位／畸形／未闭合调用留在reasoning，截断时不补造参数；schema引用仅本地解析，不访问远程URL。引用过滤是保守的语法边界，不是对模型意图的证明；客户端仍须保留工具授权和副作用确认。该兼容处理不启用THINK抑制、不改变推理预算或模型权重。
 
 Responses 的思考预算截断独立于 Observer 和外部记忆工具；它限制目标模型实际生成的思考 tokens，因此保留 EAGLE/MTP 也可执行预算截断。未强制自动且显式关闭 THINK 时不进入两阶段路径；截断后用剩余总输出预算继续回答，耗尽总预算仍标记 `incomplete`。思考与回答在同一个调度请求内完成，自问注入（截断自检问题、Think 中途发散自问）已整体移除。思考期间还有两项可配置的 logit 塑形：思考超过 `qwen_exo_think_suppress_after_tokens`（参考启动模板为 512；独立 CLI 默认 1024）后压低 Wait / Hmm / Alternatively / 等等 等反复验证用词；思考用到预算的 `qwen_exo_think_landing_start_ratio`（默认 0.75）后逐步提高 `</think>` 的概率（软着陆），预算用完时仍由硬截断兜底。`reasoning.budget_forced.observed_tokens` 是实际截断位置；API `reasoning_tokens` 还会计入合成边界／截断控制文本，不应直接等同于该生成限额。

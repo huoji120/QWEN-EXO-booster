@@ -1477,7 +1477,7 @@ class ResponsesRequest(BaseModel):
     # handles replayed shapes that don't satisfy every openai TypedDict.
     input: Union[str, List[ResponseInputOutputItem], List[Dict[str, Any]]]
     instructions: Optional[str] = None
-    max_output_tokens: Optional[int] = None
+    max_output_tokens: Optional[int] = Field(default=None, ge=0)
     max_tool_calls: Optional[int] = None
     metadata: Optional[Dict[str, Any]] = None
     model: Optional[str] = None  # Made optional to match vLLM
@@ -1610,14 +1610,12 @@ class ResponsesRequest(BaseModel):
         if default_params is None:
             default_params = {}
 
-        # Use max_output_tokens if available, otherwise use max_tokens for backwards compatibility
+        # The caller supplies the remaining context/server cap; preserve smaller
+        # explicit output budgets, including a single generated token.
         if self.max_output_tokens is not None:
             max_tokens = min(self.max_output_tokens, default_max_tokens)
         else:
             max_tokens = default_max_tokens
-
-        # Headroom for BOS/EOS the engine appends on top of prompt+budget.
-        max_tokens -= 2
 
         temperature = self.temperature
         if temperature is None:

@@ -883,9 +883,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             param="input",
                             code=_CONTEXT_LENGTH_ERROR_CODE,
                         )
-                    default_max_tokens = max(
-                        context_len - prompt_length - num_reserved_tokens, 512
-                    )  # Ensure minimum 512 tokens
+                    default_max_tokens = context_len - input_token_count
                     if qwen_exo_runtime is not None:
                         default_max_tokens = min(
                             default_max_tokens,

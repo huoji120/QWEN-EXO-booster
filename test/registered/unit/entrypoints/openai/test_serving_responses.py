@@ -1530,7 +1530,6 @@ class ResponsePromptEncodingRegressionTestCase(CustomTestCase):
         runtime = SimpleNamespace(
             config=SimpleNamespace(memory_enabled=True),
             observer=SimpleNamespace(mode="off"),
-            # Responses reserves two BOS/EOS headroom tokens before generation.
             max_output_tokens=3,
             score_bias_enabled=False,
             reasoning_end_token_id=None,
@@ -1554,6 +1553,28 @@ class ResponsePromptEncodingRegressionTestCase(CustomTestCase):
             )
 
         return serving, tokenizer, tokenized_requests, raw_request
+
+    def test_small_output_budgets_and_speculative_reserves(self):
+        for requested, context_len, reserved, expected in (
+            (1, 64, 0, 1), (2, 64, 0, 2), (3, 64, 0, 3),
+            (64, 8, 3, 2), (None, 8, 3, 2), (64, 7, 3, 1),
+        ):
+            with self.subTest(requested=requested, context=context_len, reserved=reserved):
+                serving, _tokenizer, tokenized, raw_request = self._fixture(
+                    context_len=context_len,
+                )
+                serving.tokenizer_manager.num_reserved_tokens = reserved
+                raw_request().app.state.qwen_exo_runtime.max_output_tokens = 128
+                request = ResponsesRequest(
+                    model="x", instructions="public", input="current",
+                    request_id="resp_budget", max_output_tokens=requested, store=False,
+                )
+                response = asyncio.run(serving.create_responses(request, raw_request()))
+                self.assertEqual(getattr(response, "status", None), "completed",
+                                 getattr(response, "body", b""))
+                self.assertEqual(response.usage.output_tokens, 1)
+                self.assertEqual(tokenized[request.request_id].sampling_params.max_new_tokens,
+                                 expected)
 
     def test_planning_prompt_and_store_share_public_history_across_server_copies(self):
         serving, _tokenizer, _tokenized, raw_request = self._fixture(context_len=128)
