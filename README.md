@@ -123,25 +123,53 @@ Qwen3解析器支持模型未输出 `</think>` 时的受控工具边界恢复：
 
 对于思考正文中孤立引号／反引号导致的状态歧义，Qwen3恢复路径可使用实际生成token IDs：仅当tokenizer确认真实 `</think>` 控制token，且解码前缀与已输出文本精确对齐时，才允许跨越该引用状态；其后必须紧邻完整、已声明且通过schema校验的工具调用（允许空白）。普通token拼出的同名文本、缺失／不匹配的ID、合成预算边界以及非法调用均不获此权限。Chat与Responses的流式、非流式和内部工具轮均传递真实生成证据；不重新执行思考文本，不改变其他模型解析器。未能恢复的无效候选仍保留原终止语义，不承诺消除所有仅思考响应。
 
-Responses 的思考预算截断独立于 Observer 和外部记忆工具；它限制目标模型实际生成的思考 tokens，因此保留 EAGLE/MTP 也可执行预算截断。未强制自动且显式关闭 THINK 时不进入两阶段路径；截断后用剩余总输出预算继续回答，耗尽总预算仍标记 `incomplete`。思考与回答在同一个调度请求内完成，自问注入（截断自检问题、Think 中途发散自问）已整体移除。思考期间还有两项可配置的 logit 塑形：思考超过 `qwen_exo_think_suppress_after_tokens`（参考启动模板为 512；独立 CLI 默认 1024）后压低 Wait / Hmm / Alternatively / 等等 等反复验证用词；思考用到预算的 `qwen_exo_think_landing_start_ratio`（默认 0.75）后逐步提高 `</think>` 的概率（软着陆），预算用完时仍由硬截断兜底。`reasoning.budget_forced.observed_tokens` 是实际截断位置；API `reasoning_tokens` 还会计入合成边界／截断控制文本，不应直接等同于该生成限额。
+服务端达到客户端思考预算时生成的 `</think>` 使用独立内部字符位置标记，不冒充模型生成token证据。流式、非流式和内部工具轮按该准确位置切换到回答，即使截断发生在未闭合引号／反引号中也不会吞掉续答；客户端请求字段不能设置此标记。
+
+Responses 的思考预算截断独立于 Observer 和外部记忆工具，保留 EAGLE/MTP 也可执行。模型自然输出 `</think>` 时在同一调度请求内继续回答；硬预算截断则插入服务端控制边界，并在剩余总输出及上下文预算内发起回答续写，空间耗尽仍标记 `incomplete`。这不会启动自问、检索或反思任务。旧服务端策略仍支持反复思考词抑制和基于有限预算的结束标记软着陆；下述客户端手动档位仅启用固定词汇抑制，不启用软着陆。`reasoning.budget_forced.observed_tokens` 记录实际截断位置；API `reasoning_tokens` 可能计入合成边界／控制文本，不能直接等同于生成思考限额。
 
 未开启强制自动预算时，托管设置 `default_enable_thinking` 控制未显式指定时是否思考，显式请求设置优先；`default_preserve_thinking` 控制模板是否保留历史 assistant 思考。保留历史不会恢复客户端未发送的 THINK，客户端仍须提供历史推理。
 
-`--qwen-exo-reasoning-mode unlimited`（托管设置同名下划线键）关闭外部 Responses 请求的独立 THINK 硬预算、自动选档及预算关联的思考塑形，不向调度器下发 reasoning cutoff。它保留默认/显式 THINK 开关和客户端 effort 的模板语义；自然 `</think>` 仍正常结束思考。请求总输出 token 上限、上下文容量和内部后台任务预算不变，因此不是无限上下文或无限总输出。其他模式下的默认及五档数值预算继续有效；`0` 不作为无限预算哨兵。
+`--qwen-exo-reasoning-mode unlimited`（托管设置同名下划线键）关闭服务端默认的独立THINK硬预算和自动选档，但不覆盖客户端显式设置的上限或手动effort抑制。省略effort和客户端上限时保持原行为；自然 `</think>` 仍结束思考。总输出token、上下文容量和内部任务限制始终有效；`0`不表示无限。
 
-#### 五档思考预算与动态模式
+#### 客户端思考上限、effort抑制与动态模式
 
-`POST /v1/responses` 可用 `reasoning: {"effort": "xhigh"}` 指定档位。参考启动模板默认关闭强制自动选档，尊重客户端的显式 effort（包括 `none`），默认开启 THINK 并保留客户端提供的历史思考。模板五档最大**生成思考 token** 均为 8192；以下不是独立 CLI／配置类的默认值：
+`POST /v1/responses` 的手动 `reasoning.effort` 控制抑制起点，固定强度5，不自动设硬上限，也不启用软着陆。使用模板映射前的客户端原始档位：
 
-| 预算档位 | 预算 | 非自动选档时的 Flash-Next 模板档位 |
+| 手动effort | 开始抑制的思考token数 | Flash-Next模板档位 |
 |---|---:|---|
-| `min`（兼容 `minimal`） | 8192 | `low` |
-| `low` | 8192 | `low` |
-| `medium` | 8192 | `medium` |
+| `minimal`（兼容 `min`） | 512 | `low` |
+| `low` | 1024 | `low` |
+| `medium` | 4096 | `medium` |
 | `high` | 8192 | `xhigh` |
-| `xhigh`（兼容 `max`） | 8192 | `xhigh` |
+| `xhigh`（兼容 `max`） | 不抑制 | `xhigh` |
 
-实际 Qwen3.8-Flash-Next 模板仅支持 `low / medium / xhigh`；模板兼容映射不改变选中档位的预算。关闭强制自动后，`none` 才会关闭思考。五档可在服务端设置 `qwen_exo_reasoning_budget_min/low/medium/high/xhigh`，对应启动环境变量 `QWEN_EXO_REASONING_BUDGET_MIN/LOW/MEDIUM/HIGH/XHIGH`。非强制的固定模式下，未显式指定 effort 及内部任务继续使用 `qwen_exo_max_reasoning_tokens`；该默认预算不钳制显式档位。请求总输出上限和模型上下文限制仍然生效，预算不是必须消耗的 token 数。
+客户端可另外发送 `"qwen_exo":{"max_reasoning_tokens":8192}`，正整数指定本次Responses请求的最大生成思考token数，优先于服务端模式和effort；显式 `null`取消独立上限。拒绝0、负数、字符串、布尔值、小数及未知嵌套字段。手动effort未附上限时不设独立硬预算；未传effort且未指定上限时，服务端fixed/dynamic模式保留原预算，unlimited模式保持无独立上限。`none`或显式关闭THINK优先，不会被自动选档重新开启。上限跨内部工具轮累计模型已接受的THINK，不把合成边界当成新增思考；API用量可能包含合成控制文本，不能直接拿 `reasoning_tokens` 与上限比较。
+
+达到上限后使用剩余 `max_output_tokens` 继续回答，空间耗尽则返回 `incomplete`，不会额外挤出一个生成token。预算不是要求模型必须消耗的数量，不能绕过总输出和上下文限制。以下功能仅接入 `/v1/responses`，不要把它当作Chat Completions已支持的同名字段。
+
+Pi（支持 `samplingParams` 的版本）：在 `~/.pi/agent/models.json` 的现有duckgpt模型条目中合并，保留provider地址、密钥及其他字段：
+
+```json
+{"api":"openai-responses","reasoning":true,"thinkingLevelMap":{"minimal":"minimal","low":"low","medium":"medium","high":"high","xhigh":"xhigh"},"samplingParams":{"qwen_exo":{"max_reasoning_tokens":8192}}}
+```
+
+打开 `/model` 重新加载，再用 `/thinking` 选档。OMP：在当前profile的 `models.yml` 现有模型条目中合并：
+
+```yaml
+api: openai-responses
+reasoning: true
+thinking:
+  mode: effort
+  efforts: [minimal, low, medium, high, xhigh]
+  requiresEffort: false
+compat:
+  supportsReasoningEffort: true
+  extraBody:
+    qwen_exo:
+      max_reasoning_tokens: 8192
+```
+
+重载模型或重启客户端后生效。两者均可将上限设为 `null`；选择xhigh且不设上限即不抑制、不设独立思考上限。客户端总输出预算应大于思考上限以预留回答空间。不要用extraBody固定 `reasoning.effort`，否则会覆盖客户端选档。
 
 自动选档与模板 effort 分离：所有 JEV 自动选择的请求固定使用共享接口 `high`（Flash-Next 渲染为原生默认 `xhigh`），只有硬思考预算随 `min/low/medium/high/xhigh` 改变。这样不会因为预算切换而改写开头的 system 指令，保留相同历史的前缀缓存；不代表历史内容变化、缓存淘汰或重启后也能命中。代价是自动模式不再逐轮切换原生 effort 指令。未经过自动选档的请求保留原有模板映射。服务端私有标记区分自动请求，不接受客户端伪造，也不写入公开 Responses 历史。
 

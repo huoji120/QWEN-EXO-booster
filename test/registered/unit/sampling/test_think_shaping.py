@@ -185,3 +185,39 @@ def test_workspace_repeated_bias_matches_each_logits_dtype_without_touching_othe
             expected[:4, token] += torch.tensor(value, dtype=dtype)
         shaping.apply_repeated(logits, 4)
         torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+
+
+def test_manual_effort_overrides_are_request_local_and_never_enable_landing():
+    from qwen_exo_booster.think_shaping_policy import think_shaping_params
+
+    config = SimpleNamespace(
+        think_suppress_after_tokens=7, think_suppress_strength=2.0,
+        think_landing_bias=8.0, think_landing_start_ratio=0.5,
+    )
+    original = vars(config).copy()
+
+    def policy(effort, cap=10000):
+        return think_shaping_params(
+            config=config, end_token_id=END, suppress_ids=(WAIT,),
+            max_reasoning_tokens=cap, requested_effort=effort,
+        )
+
+    for effort, threshold in (("minimal", 512), ("min", 512), ("low", 1024),
+                              ("medium", 4096), ("high", 8192)):
+        shaped = ThinkShapingConfig.from_params(policy(effort, cap=0))
+        assert shaped.row_bias(threshold - 1) == {}
+        assert shaped.row_bias(threshold) == {WAIT: -5.0}
+        assert shaped.landing_bias == 0
+        capped = ThinkShapingConfig.from_params(policy(effort, cap=16))
+        assert capped.suppress_after == threshold and capped.landing_bias == 0
+    for effort in ("xhigh", "max", "none"):
+        assert policy(effort) is None
+    legacy = ThinkShapingConfig.from_params(policy(None))
+    assert legacy.suppress_after == 7 and legacy.suppress_strength == 2.0
+    assert legacy.landing_bias == 8.0
+    assert vars(config) == original
+
+    # Mixed request rows share no suppression or cap state.
+    minimal = ThinkShapingConfig.from_params(policy("minimal", cap=0))
+    batch = build_think_shaping([_req([1] * 512, minimal), _req([1] * 512, None)], device="cpu")
+    assert batch.bias.tolist() == [[-5.0], [0.0]]

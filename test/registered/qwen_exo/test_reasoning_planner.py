@@ -191,7 +191,7 @@ async def test_dynamic_scoring_failure_returns_service_error_before_generation()
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["fixed", "dynamic"])
 @pytest.mark.parametrize("effort", [None, "none", "min", "minimal", "low", "medium", "high", "xhigh", "max"])
-async def test_forced_auto_overrides_every_effort_and_fixed_mode(mode, effort):
+async def test_forced_auto_preserves_explicit_off_and_client_controls(mode, effort):
     from qwen_exo_booster.runtime import QwenExoRuntime
     from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
     from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingResponses
@@ -212,6 +212,11 @@ async def test_forced_auto_overrides_every_effort_and_fixed_mode(mode, effort):
         input="Decide the next step", reasoning=None if effort is None else {"effort":effort}
     )
     selected = await serving._resolve_reasoning_effort(request, None, runtime)
+    if effort == "none":
+        assert selected is request
+        assert runner.prompts == []
+        return
+    assert selected._qwen_exo_requested_effort == effort
     assert selected.reasoning.effort == "low"
     assert runtime.reasoning_budget_for_effort(selected.reasoning.effort) == 1024
     assert len(runner.prompts) == 1
@@ -220,6 +225,33 @@ async def test_forced_auto_overrides_every_effort_and_fixed_mode(mode, effort):
     if effort is not None or mode == "fixed":
         assert await serving._resolve_reasoning_effort(request, None, runtime) is request
         assert len(runner.prompts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [None, 37])
+async def test_forced_dynamic_selection_keeps_independent_cap(cap):
+    from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
+    from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingResponses
+
+    async def select(*args, **kwargs):
+        return "low"
+
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(reasoning_mode="dynamic", force_auto_reasoning=True),
+        plan_reasoning_effort=select,
+    )
+    serving = object.__new__(OpenAIServingResponses)
+    original = ResponsesRequest(
+        input="task", reasoning={"effort": "high"},
+        qwen_exo={"max_reasoning_tokens": cap},
+    )
+    selected = await serving._resolve_reasoning_effort(original, None, runtime)
+    selected = selected.model_copy(update={"metadata": {"rebuilt": True}})
+    assert selected.reasoning.effort == "low"
+    assert selected._qwen_exo_requested_effort == "high"
+    assert serving._reasoning_budget_for_request(selected, runtime) == (cap or 0)
+    assert original.reasoning.effort == "high"
+
 
 
 def task_runtime(runner, *, once=True, capacity=512):

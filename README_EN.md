@@ -123,25 +123,53 @@ The Qwen3 reasoning parser can recover a guarded implicit tool boundary when the
 
 For quote/backtick ambiguity in reasoning prose, Qwen3 recovery can use actual generated token IDs. An override requires a tokenizer-confirmed `</think>` control ID whose decoded prefix exactly matches emitted text, immediately followed (allowing whitespace) by a complete declared tool call passing schema validation. Ordinary-token spellings, missing/misaligned IDs, synthetic budget boundaries and invalid calls cannot authorize this override. Chat and Responses propagate generated evidence through streaming, non-streaming and internal tool rounds without executing reasoning text or changing other model parsers. Unrecovered invalid candidates retain existing termination semantics; this does not promise to eliminate every reasoning-only response.
 
-Responses enforces the reasoning budget independently of Observer and the external memory tools. The cap applies to target-generated reasoning tokens, including when EAGLE/MTP remain enabled. Without forced auto-budget and with THINK explicitly off, the two-stage path is not entered; after truncation the answer continues on the remaining output budget, and exhausting the total still marks the response `incomplete`. Thinking and answering run in one scheduler request; self-question injection (cutoff self-check questions and mid-think divergent questions) has been removed. Two configurable logit shapers act while thinking: after `qwen_exo_think_suppress_after_tokens` (512 in the reference launcher; standalone CLI default 1024) thinking tokens, re-verification words such as Wait / Hmm / Alternatively / 等等 are biased down; after `qwen_exo_think_landing_start_ratio` (default 0.75) of the budget, `</think>` gets a ramping bias (soft landing), with the hard cutoff still as the final backstop. `reasoning.budget_forced.observed_tokens` is the actual truncation position; the API's `reasoning_tokens` also counts synthetic boundary/truncation control text and should not be equated with that generation limit.
+A server-created budget cutoff carries a separate internal character offset for its synthetic `</think>`, never fabricated generated-token evidence. Streaming, non-streaming and internal tool rounds switch to the answer at that exact marker even when truncation leaves a quote/backtick open. Client request fields cannot set this internal marker.
+
+Responses enforces THINK budgets independently of Observer and memory tools while retaining EAGLE/MTP. A natural `</think>` continues into the answer within the same scheduler request; a forced cutoff inserts a server-owned control boundary and dispatches answer continuation within the remaining output/context budget. Exhaustion yields `incomplete`; no Self-Ask, retrieval or reflection task is started. Legacy server policy retains reconsideration-token suppression and finite-budget soft landing; the manual client tiers below use fixed token suppression only, without soft landing. `reasoning.budget_forced.observed_tokens` records the actual cutoff; API reasoning usage may include synthetic boundary/control text and is not the generated-THINK limit.
 
 When forced automatic budgeting is disabled, managed `default_enable_thinking` controls thinking for unspecified requests, with explicit request settings taking precedence. `default_preserve_thinking` controls historical assistant reasoning in the template. Preservation cannot restore THINK omitted by the client: historical reasoning must still be supplied.
 
-`--qwen-exo-reasoning-mode unlimited` (the corresponding underscore key in managed settings) disables the separate external Responses THINK cap, automatic effort selection and budget-linked thinking shaping; no reasoning cutoff is sent to the scheduler. Default/explicit thinking controls and client effort template semantics remain intact, and natural `</think>` still ends reasoning. Request total-output limits, context capacity and internal background-job budgets remain unchanged: this is not infinite context or infinite total output. Fixed/dynamic modes retain their fallback and tier budgets; zero is not an unlimited-budget sentinel.
+`--qwen-exo-reasoning-mode unlimited` disables the server-default independent THINK cap and automatic tier selection, not explicit client caps or manual-effort suppression. Omitting effort and a client cap preserves the previous behavior. Natural `</think>` ends reasoning; total output, context and internal-job limits always apply. Zero is not an unlimited sentinel.
 
-#### Five reasoning budgets and dynamic selection
+#### Client THINK caps, effort suppression and dynamic selection
 
-Use `reasoning: {"effort": "xhigh"}` with `POST /v1/responses` to request a tier. The reference launcher disables forced automatic selection, respects explicit effort (including `none`), and enables THINK and preservation of client-supplied historical reasoning by default. All five launcher budgets cap **generated reasoning tokens** at 8192; these are not the standalone CLI/configuration-class defaults:
+Manual `reasoning.effort` on `POST /v1/responses` selects suppression onset at fixed strength5, without an implicit hard cap or soft landing. The original client tier is preserved before template normalization:
 
-| Budget tier | Budget | Flash-Next template tier without automatic selection |
+| Manual effort | Suppression onset in THINK tokens | Flash-Next template tier |
 |---|---:|---|
-| `min` (`minimal` alias) | 8192 | `low` |
-| `low` | 8192 | `low` |
-| `medium` | 8192 | `medium` |
+| `minimal` (`min` alias) | 512 | `low` |
+| `low` | 1024 | `low` |
+| `medium` | 4096 | `medium` |
 | `high` | 8192 | `xhigh` |
-| `xhigh` (`max` alias) | 8192 | `xhigh` |
+| `xhigh` (`max` alias) | Disabled | `xhigh` |
 
-The actual Qwen3.8-Flash-Next template supports only `low / medium / xhigh`; template aliases do not change the selected tier's budget. `none` disables thinking only when forced automatic mode is off. Configure `qwen_exo_reasoning_budget_min/low/medium/high/xhigh`, or launcher environment variables `QWEN_EXO_REASONING_BUDGET_MIN/LOW/MEDIUM/HIGH/XHIGH`. In non-forced fixed mode, omitted effort and internal tasks retain `qwen_exo_max_reasoning_tokens`; this fallback does not clamp explicit tiers. Total output and model context limits still apply; a budget is a ceiling, not a required token count.
+Send `"qwen_exo":{"max_reasoning_tokens":8192}` to set a positive-integer request-wide generated-THINK cap, overriding server mode and effort. Explicit null removes the independent cap. Zero, negatives, strings, booleans, fractions and unknown nested keys are rejected. Manual effort without a cap has no independent hard budget; omitted effort/cap retains legacy fixed/dynamic defaults or unlimited behavior. Explicit none/THINK-off takes precedence over automatic selection. Accepted THINK accumulates across internal tool rounds without charging synthetic boundaries as generated reasoning; reported reasoning usage can include synthetic control text and must not be compared directly to the cap.
+
+After cutoff, answering continues within the remaining total output/context budget; no remaining room yields incomplete without an extra generated token. This interface is Responses-only, not a claim of equivalent Chat Completions support.
+
+Pi: merge this into the existing duckgpt model entry in `~/.pi/agent/models.json`, preserving provider credentials and other fields:
+
+```json
+{"api":"openai-responses","reasoning":true,"thinkingLevelMap":{"minimal":"minimal","low":"low","medium":"medium","high":"high","xhigh":"xhigh"},"samplingParams":{"qwen_exo":{"max_reasoning_tokens":8192}}}
+```
+
+Reload through `/model`, then select a tier through `/thinking`. OMP: merge into the active profile's existing model entry in `models.yml`:
+
+```yaml
+api: openai-responses
+reasoning: true
+thinking:
+  mode: effort
+  efforts: [minimal, low, medium, high, xhigh]
+  requiresEffort: false
+compat:
+  supportsReasoningEffort: true
+  extraBody:
+    qwen_exo:
+      max_reasoning_tokens: 8192
+```
+
+Reload/restart the client. Use null for no independent cap; xhigh without a cap disables both suppression and the independent THINK ceiling. Leave enough total output budget for the answer. Do not hardcode reasoning.effort in extraBody, which would override interactive tier selection.
 
 Automatic budgets are separate from template effort: every JEV-selected request uses the stable shared API spelling `high` (rendered as native default `xhigh` on Flash-Next), while only the hard token cap varies across the five budget tiers. Budget changes therefore do not rewrite the leading system instruction and invalidate an otherwise identical history prefix. Changed history, cache eviction, and restarts can still cause misses. The tradeoff is that automatic mode no longer switches native effort instructions each turn. Requests not automatically selected retain their original template mapping. A server-private flag distinguishes automatic requests; clients cannot forge it and it is not serialized into public Responses history.
 

@@ -4,6 +4,9 @@ from array import array
 from pathlib import Path
 from types import SimpleNamespace
 
+from pydantic import ValidationError
+
+from qwen_exo_booster.think_shaping_policy import think_shaping_params
 from qwen_exo_booster.config import QwenExoConfig, QwenExoFeatureFlags
 from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
 
@@ -12,7 +15,7 @@ from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingRespons
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.schedule_batch import FINISH_LENGTH, Req
 from sglang.srt.sampling.sampling_params import QWEN_EXO_REASONING_BUDGET_KEY
-from sglang.srt.sampling.think_shaping import QWEN_EXO_THINK_SHAPING_KEY
+from sglang.srt.sampling.think_shaping import QWEN_EXO_THINK_SHAPING_KEY, ThinkShapingConfig
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -106,8 +109,13 @@ class FakeRuntime:
     def observe_generation_result(self, *_args, **_kwargs):
         pass
 
-    def think_shaping_params(self, max_reasoning_tokens):
-        return {"end_token_id": END, "landing_end": max_reasoning_tokens}
+    def think_shaping_params(self, max_reasoning_tokens, *, requested_effort=None):
+        if requested_effort is None:
+            return {"end_token_id": END, "landing_end": max_reasoning_tokens}
+        return think_shaping_params(
+            config=tier_config(), end_token_id=END, suppress_ids=(3,),
+            max_reasoning_tokens=max_reasoning_tokens, requested_effort=requested_effort,
+        )
 
     def record_forced_reasoning_boundary(self, request_id, **kwargs):
         self.cutoffs.append((request_id, kwargs))
@@ -160,14 +168,15 @@ def tier_config(**overrides):
 
 
 class ReasoningEffortTierTestCase(CustomTestCase):
-    def test_requested_tiers_control_scheduler_budget_without_alias_collapse(self):
-        config = tier_config(reasoning_budget_high=5000)
+    def test_requested_tiers_shape_without_a_default_hard_cap(self):
+        config = tier_config(reasoning_mode="unlimited")
         for effort, expected in (
-            ("min", 512), ("minimal", 512), ("low", 1024), ("medium", 2048),
-            ("high", 5000), ("xhigh", 8192), ("max", 8192),
+            ("min", 512), ("minimal", 512), ("low", 1024), ("medium", 4096),
+            ("high", 8192), ("xhigh", 0), ("max", 0), ("none", 0),
         ):
             with self.subTest(effort=effort):
                 runtime = FakeRuntime()
+                runtime.config = config
                 runtime.reasoning_budget_for_effort = config.reasoning_budget_for_effort
                 request = ResponsesRequest(input="task", reasoning={"effort": effort})
                 serving, _, _, _ = run_generation(
@@ -180,11 +189,17 @@ class ReasoningEffortTierTestCase(CustomTestCase):
                 )
                 params = serving.tokenizer_manager.requests[0].sampling_params
                 self.assertEqual(params["max_new_tokens"], 10000)
-                budget = params["custom_params"][QWEN_EXO_REASONING_BUDGET_KEY]
-                self.assertEqual(budget["max_tokens"], expected)
-                accepted = budget_req([10] * (expected + 2), max_tokens=budget["max_tokens"])
-                self.assertTrue(Req._reasoning_budget_exhausted(accepted))
-                self.assertEqual(accepted.finished_len, expected)
+                custom = params.get("custom_params") or {}
+                self.assertNotIn(QWEN_EXO_REASONING_BUDGET_KEY, custom)
+                if expected:
+                    shaping = ThinkShapingConfig.from_params(custom[QWEN_EXO_THINK_SHAPING_KEY])
+                    self.assertEqual(shaping.suppress_after, expected)
+                    self.assertEqual(shaping.suppress_strength, 5.0)
+                    self.assertEqual(shaping.landing_bias, 0.0)
+                    self.assertEqual(shaping.row_bias(expected - 1), {})
+                    self.assertEqual(shaping.row_bias(expected), {3: -5.0})
+                else:
+                    self.assertNotIn(QWEN_EXO_THINK_SHAPING_KEY, custom)
                 self.assertEqual(request.reasoning.effort, effort)
 
     def test_smaller_request_output_limit_is_not_expanded_by_tier(self):
@@ -201,6 +216,150 @@ class ReasoningEffortTierTestCase(CustomTestCase):
         self.assertEqual(params["max_new_tokens"], 2)
         self.assertNotIn(QWEN_EXO_REASONING_BUDGET_KEY, params.get("custom_params") or {})
         self.assertFalse(runtime.cutoffs)
+
+
+class ClientReasoningControlsTestCase(CustomTestCase):
+    def test_strict_schema_and_explicit_null(self):
+        for invalid in (True, False, 1.0, 1.5, "4", 0, -1, [], {}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                ResponsesRequest(input="task", qwen_exo={"max_reasoning_tokens": invalid})
+        for key in ("strength", "suppress_after_tokens", "unknown"):
+            with self.subTest(key=key), self.assertRaises(ValidationError):
+                ResponsesRequest(input="task", qwen_exo={key: 5})
+        omitted = ResponsesRequest(input="task", qwen_exo={})
+        unlimited = ResponsesRequest(input="task", qwen_exo={"max_reasoning_tokens": None})
+        runtime = FakeRuntime()
+        self.assertEqual(OpenAIServingResponses._reasoning_budget_for_request(omitted, runtime), 4)
+        self.assertEqual(OpenAIServingResponses._reasoning_budget_for_request(unlimited, runtime), 0)
+        runtime.config = SimpleNamespace(reasoning_mode="unlimited")
+        self.assertEqual(OpenAIServingResponses._reasoning_budget_for_request(omitted, runtime), 0)
+        capped = ResponsesRequest(input="task", qwen_exo={"max_reasoning_tokens": 3})
+        self.assertEqual(OpenAIServingResponses._reasoning_budget_for_request(capped, runtime), 3)
+
+    def test_unsupported_runtime_rejects_cap_before_generation(self):
+        serving = object.__new__(OpenAIServingResponses)
+        serving.tokenizer_manager = SimpleNamespace()
+        serving.use_harmony = False
+        serving.reasoning_parser = "qwen3"
+        response = asyncio.run(serving.create_responses(
+            ResponsesRequest(input="task", qwen_exo={"max_reasoning_tokens": 3})
+        ))
+        self.assertEqual(response.status_code, 400)
+
+    def test_client_cap_at_or_above_output_limit_does_not_expand_output(self):
+        for cap in (2, 50):
+            with self.subTest(cap=cap):
+                serving, runtime, _, _ = run_generation(
+                    [{"text": "bounded", "output_ids": [10, 11],
+                      "meta_info": {"finish_reason": {"type": "length", "length": 2}}}],
+                    "resp-total", output_limit=2,
+                    response_request=ResponsesRequest(input="task", qwen_exo={"max_reasoning_tokens": cap}),
+                )
+                self.assertEqual(len(serving.tokenizer_manager.requests), 1)
+                self.assertEqual(serving.tokenizer_manager.requests[0].sampling_params["max_new_tokens"], 2)
+                self.assertFalse(runtime.cutoffs)
+
+    def test_unlimited_client_cap_continues_answer_and_carries_across_rounds(self):
+        runtime = FakeRuntime()
+        runtime.config = SimpleNamespace(reasoning_mode="unlimited")
+        request = ResponsesRequest(
+            input="task", reasoning={"effort": "xhigh"}, qwen_exo={"max_reasoning_tokens": 4}
+        )
+        first = {"text": "bounded", "output_ids": [10, 11, 12, 13],
+                 "meta_info": {"finish_reason": {"type": "length", "length": 4}}}
+        answer = {"text": "answer", "output_ids": [20, 21],
+                  "meta_info": {"finish_reason": {"type": "stop", "matched": 0}}}
+        serving, _, _, snapshots = run_generation(
+            [first, answer], "resp-cap", runtime=runtime, response_request=request
+        )
+        self.assertEqual(len(serving.tokenizer_manager.requests), 2)
+        self.assertEqual(request._qwen_exo_reasoning_tokens_consumed, 4)
+        self.assertTrue(snapshots[1]["_synthetic_reasoning_boundary"])
+        continuation = serving.tokenizer_manager.requests[1]
+        self.assertFalse(continuation.require_reasoning)
+        self.assertEqual(continuation.sampling_params["max_new_tokens"], 5)
+        self.assertNotIn(QWEN_EXO_REASONING_BUDGET_KEY, continuation.sampling_params.get("custom_params") or {})
+        # Same Responses request, next internal memory round: no fresh THINK
+        # allowance and no synthetic control tokens charged to accepted THINK.
+        serving, _, _, _ = run_generation(
+            [answer], "resp-cap", runtime=runtime, response_request=request
+        )
+        self.assertEqual(len(serving.tokenizer_manager.requests), 1)
+        self.assertFalse(serving.tokenizer_manager.requests[0].require_reasoning)
+        self.assertEqual(request._qwen_exo_reasoning_tokens_consumed, 4)
+        fresh = ResponsesRequest(input="task", reasoning={"effort": "xhigh"})
+        serving, _, _, _ = run_generation([answer], "resp-fresh", runtime=runtime, response_request=fresh)
+        custom = serving.tokenizer_manager.requests[0].sampling_params.get("custom_params") or {}
+        self.assertNotIn(QWEN_EXO_REASONING_BUDGET_KEY, custom)
+        self.assertNotIn(QWEN_EXO_THINK_SHAPING_KEY, custom)
+
+    def test_natural_end_only_spends_accepted_think_tokens(self):
+        request = ResponsesRequest(input="task", qwen_exo={"max_reasoning_tokens": 4})
+        output = {"text": "r</think>answer", "output_ids": [10, END, 20],
+                  "meta_info": {"finish_reason": {"type": "stop", "matched": 0}}}
+        run_generation([output], "resp-round", response_request=request)
+        self.assertEqual(request._qwen_exo_reasoning_tokens_consumed, 2)
+        serving, _, _, _ = run_generation([output], "resp-round", response_request=request)
+        custom = serving.tokenizer_manager.requests[0].sampling_params["custom_params"]
+        self.assertEqual(custom[QWEN_EXO_REASONING_BUDGET_KEY]["max_tokens"], 2)
+        self.assertEqual(request._qwen_exo_reasoning_tokens_consumed, 4)
+
+
+    def test_cutoff_consumes_last_output_slot_without_extra_answer(self):
+        request = ResponsesRequest(input="task", qwen_exo={"max_reasoning_tokens": 4})
+        serving, _, _, snapshots = run_generation(
+            [{"text": "bounded", "output_ids": [10, 11, 12, 13],
+              "meta_info": {"finish_reason": {"type": "length", "length": 4}}}],
+            "resp-last-slot", response_request=request, output_limit=5,
+        )
+        self.assertEqual(len(serving.tokenizer_manager.requests), 1)
+        self.assertEqual(request._qwen_exo_reasoning_tokens_consumed, 4)
+        self.assertEqual(snapshots[-1]["meta_info"]["finish_reason"]["type"], "length")
+        self.assertEqual(serving._response_terminal_status(snapshots[-1]["meta_info"]["finish_reason"]),
+                         ("incomplete", {"reason": "max_output_tokens"}))
+
+    def test_explicit_off_beats_cap_and_default_force_reasoning(self):
+        request = ResponsesRequest(input="task", reasoning={"effort": "none"},
+                                   qwen_exo={"max_reasoning_tokens": 1})
+        serving, runtime, _, _ = run_generation(
+            [{"text": "answer", "output_ids": [20, 21],
+              "meta_info": {"finish_reason": {"type": "stop", "matched": 0}}}],
+            "resp-off", response_request=request,
+        )
+        self.assertFalse(runtime.cutoffs)
+        self.assertEqual(request._qwen_exo_reasoning_tokens_consumed, 0)
+        serving.template_manager.force_reasoning = True
+        self.assertFalse(serving._is_thinking_enabled_for_request(request))
+        serving.template_manager.force_reasoning = False
+        serving.default_chat_template_kwargs = {"enable_thinking": False}
+        self.assertFalse(serving._is_thinking_enabled_for_request(ResponsesRequest(input="task")))
+
+
+    def test_cap16_midquote_continuation_keeps_normal_answer(self):
+        from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+        runtime = FakeRuntime()
+        runtime.config = SimpleNamespace(reasoning_mode="unlimited")
+        request = ResponsesRequest(input="task", reasoning={"effort": "xhigh"},
+                                   qwen_exo={"max_reasoning_tokens": 16})
+        serving, _, _, snapshots = run_generation(
+            [{"text": 'Compute "numeric', "output_ids": list(range(10, 26)),
+              "meta_info": {"finish_reason": {"type": "length", "length": 16}}},
+             {"text": "\n1776", "output_ids": [30, 31, 32, 33, 34, 35],
+              "meta_info": {"finish_reason": {"type": "stop", "matched": 0}}}],
+            "resp-midquote", runtime=runtime, response_request=request, output_limit=100,
+        )
+        final = snapshots[-1]
+        position = final["_forced_reasoning_end_position"]
+        self.assertEqual(final["text"][position:position + len("</think>")], "</think>")
+        parser = ReasoningParser("qwen3", force_reasoning=True, request=request)
+        reasoning, normal = parser.parse_non_stream(
+            final["text"], output_ids=None, forced_reasoning_end=position,
+        )
+        self.assertEqual(normal.strip(), "1776")
+        self.assertIn('Compute "numeric', reasoning)
+        self.assertEqual(request._qwen_exo_reasoning_tokens_consumed, 16)
+        self.assertEqual(len(serving.tokenizer_manager.requests), 2)
 
 
 class SinglePhaseReasoningTestCase(CustomTestCase):

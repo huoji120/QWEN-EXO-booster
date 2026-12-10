@@ -399,11 +399,12 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             if char != "`":
                 self._finish_tick_run()
             verified_close = buffer_start + position == self._verified_think_end
+            forced_close = buffer_start + position == self._forced_think_end
             quoted_close = bool(self._quote or self._code_ticks)
             if text.startswith(self.think_end_token, position) and (
-                not quoted_close or verified_close
+                not quoted_close or verified_close or forced_close
             ):
-                if quoted_close:
+                if quoted_close and not forced_close:
                     if self._request is None:
                         self._verified_think_end = None
                         continue
@@ -718,6 +719,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             request=self._request,
         )
         detector._verified_think_end = self._verified_think_end
+        detector._forced_think_end = self._forced_think_end
         first = detector.parse_streaming_increment(text)
         last = detector.finish()
         return StreamingParseResult(
@@ -801,6 +803,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         self._reasoning_in_backticks = False
         self._input_length = 0
         self._verified_think_end = None
+        # Only the serving layer may attest its own injected cutoff boundary.
+        # This is separate from evidence about model-generated token IDs.
+        self._forced_think_end = None
         self._recover_tools = recover_tools and type(self) is Qwen3Detector
         self._request = request
         self._tool_schemas = {}
@@ -2094,11 +2099,23 @@ class ReasoningParser:
             if position is not None:
                 self.detector._verified_think_end = position
 
+    def _observe_forced_boundary(self, position):
+        if (
+            type(self.detector) is Qwen3Detector
+            and type(position) is int
+            and position >= 0
+            and self.detector._forced_think_end is None
+        ):
+            # The detector additionally requires the exact </think> marker at
+            # this absolute text offset. No request fields enter this channel.
+            self.detector._forced_think_end = position
+
     def parse_non_stream(
-        self, full_text: str, *, output_ids=None
+        self, full_text: str, *, output_ids=None, forced_reasoning_end=None
     ) -> Tuple[Optional[str], Optional[str]]:
         """Non-streaming call: one-time parsing with optional generated IDs."""
         self._observe_output_ids(full_text, output_ids, False)
+        self._observe_forced_boundary(forced_reasoning_end)
         ret = self.detector.detect_and_parse(full_text)
         return ret.reasoning_text, ret.normal_text
 
@@ -2116,10 +2133,12 @@ class ReasoningParser:
         return blocks
 
     def parse_stream_chunk(
-        self, chunk_text: str, *, output_ids=None, incremental_output_ids: bool = True
+        self, chunk_text: str, *, output_ids=None, incremental_output_ids: bool = True,
+        forced_reasoning_end=None,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Parse a text delta; token IDs use the producer's explicit stream mode."""
         self._observe_output_ids(chunk_text, output_ids, incremental_output_ids)
+        self._observe_forced_boundary(forced_reasoning_end)
         ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 

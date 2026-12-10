@@ -4734,7 +4734,9 @@ class QwenExoRuntime:
     def reasoning_budget_for_effort(self, effort: str | None) -> int:
         return self.config.reasoning_budget_for_effort(effort)
 
-    def think_shaping_params(self, max_reasoning_tokens: int) -> dict[str, Any] | None:
+    def think_shaping_params(
+        self, max_reasoning_tokens: int, *, requested_effort: str | None = None
+    ) -> dict[str, Any] | None:
         """Thinking-time bias for one request (suppression + soft landing)."""
         if self._reasoning_end_token_id is None:
             return None
@@ -4743,6 +4745,7 @@ class QwenExoRuntime:
             end_token_id=self._reasoning_end_token_id,
             suppress_ids=self._think_suppress_ids,
             max_reasoning_tokens=max_reasoning_tokens,
+            requested_effort=requested_effort,
         )
 
     def _forget_reasoning_task(

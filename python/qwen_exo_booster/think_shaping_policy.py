@@ -25,6 +25,11 @@ SUPPRESS_WORDS = (
     "等一下",
 )
 
+EFFORT_SUPPRESS_AFTER = {
+    "min": 512, "minimal": 512, "low": 1024, "medium": 4096,
+    "high": 8192, "xhigh": 0, "max": 0, "none": 0,
+}
+
 
 def suppress_token_ids(tokenizer: Any) -> tuple[int, ...]:
     """Single-token ids of SUPPRESS_WORDS, with and without a leading space."""
@@ -43,19 +48,35 @@ def think_shaping_params(
     end_token_id: int,
     suppress_ids: tuple[int, ...],
     max_reasoning_tokens: int,
+    requested_effort: str | None = None,
 ) -> dict[str, Any] | None:
     """The scheduler payload for one request, or ``None`` when both knobs are off."""
-    suppress_on = config.think_suppress_after_tokens > 0 and config.think_suppress_strength > 0
-    landing_on = config.think_landing_bias > 0 and config.think_landing_start_ratio < 1
+    if requested_effort == "none":
+        return None
+    manual_effort = requested_effort in EFFORT_SUPPRESS_AFTER
+    suppress_after = (
+        EFFORT_SUPPRESS_AFTER[requested_effort]
+        if manual_effort else config.think_suppress_after_tokens
+    )
+    suppress_strength = 5.0 if manual_effort else config.think_suppress_strength
+    suppress_on = suppress_after > 0 and suppress_strength > 0
+    # Manual effort only suppresses reconsideration tokens, never soft landing.
+    # Legacy landing still requires a finite hard cap.
+    landing_on = (
+        not manual_effort
+        and max_reasoning_tokens > 0
+        and config.think_landing_bias > 0
+        and config.think_landing_start_ratio < 1
+    )
     if not (suppress_on or landing_on):
         return None
     return ThinkShapingConfig(
         end_token_id=int(end_token_id),
-        suppress_after=config.think_suppress_after_tokens if suppress_on else 0,
+        suppress_after=suppress_after if suppress_on else 0,
         suppress_token_ids=suppress_ids if suppress_on else (),
-        suppress_strength=float(config.think_suppress_strength),
-        landing_start=int(max_reasoning_tokens * config.think_landing_start_ratio),
-        landing_end=int(max_reasoning_tokens),
+        suppress_strength=float(suppress_strength),
+        landing_start=int(max_reasoning_tokens * config.think_landing_start_ratio) if landing_on else 0,
+        landing_end=int(max_reasoning_tokens) if landing_on else 0,
         landing_bias=float(config.think_landing_bias) if landing_on else 0.0,
     ).to_params()
 

@@ -1456,6 +1456,13 @@ ResponseInputOutputItem: TypeAlias = Union[
 ]
 
 
+class QwenExoReasoningControls(BaseModel):
+    """Request-local THINK cap, independent of total output and effort shaping."""
+
+    model_config = ConfigDict(extra="forbid")
+    max_reasoning_tokens: Optional[Annotated[int, Field(strict=True, gt=0)]] = None
+
+
 class ResponsesRequest(BaseModel):
     """Request body for v1/responses endpoint."""
 
@@ -1485,6 +1492,7 @@ class ResponsesRequest(BaseModel):
     previous_response_id: Optional[str] = None
     prompt_cache_key: Optional[str] = None
     reasoning: Optional[ResponseReasoningParam] = None
+    qwen_exo: Optional[QwenExoReasoningControls] = None
     service_tier: Literal["auto", "default", "flex", "scale", "priority"] = "auto"
     store: Optional[bool] = True
     stream: Optional[bool] = False
@@ -1519,6 +1527,10 @@ class ResponsesRequest(BaseModel):
     # Server-only: survives model_copy, never accepts a client override or
     # enters serialized Responses history. Budget selection stays in reasoning.
     _qwen_exo_auto_reasoning: bool = PrivateAttr(default=False)
+    # Preserve the client's tier before dynamic selection/template aliasing.
+    _qwen_exo_requested_effort: Optional[str] = PrivateAttr(default=None)
+    # Accepted model THINK tokens only; synthetic boundaries do not spend this.
+    _qwen_exo_reasoning_tokens_consumed: int = PrivateAttr(default=0)
     # Chat-template kwargs the prompt was rendered with; server-executed memory
     # tool rounds render their tool-result block with the same kwargs.
     _qwen_exo_template_kwargs: Dict[str, Any] = PrivateAttr(default_factory=dict)
@@ -1548,6 +1560,12 @@ class ResponsesRequest(BaseModel):
         "min_p": 0.0,
         "repetition_penalty": 1.0,
     }
+
+    @model_validator(mode="after")
+    def remember_requested_reasoning_effort(self) -> ResponsesRequest:
+        if self.reasoning is not None and "effort" in self.reasoning.model_fields_set:
+            self._qwen_exo_requested_effort = self.reasoning.effort
+        return self
 
     @model_validator(mode="before")
     @classmethod

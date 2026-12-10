@@ -1,6 +1,7 @@
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from utils import (
@@ -691,7 +692,7 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
     PREFIX = 'A double quote (") needs escaping. 中文\n'
 
     def _token_replay(self, parts, *, incremental=False, control=True,
-                      mismatch=False, synthetic=False, **overrides):
+                      mismatch=False, synthetic=False, forced_position=None, **overrides):
         serving = self._serving(incremental)
         tokenizer = ExactQwenBoundaryTokenizer()
         serving.tokenizer_manager.tokenizer = tokenizer
@@ -710,16 +711,23 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
             chunk["output_ids"] = ids[token_offset:end] if incremental else ids[:end]
             if synthetic:
                 chunk["_synthetic_reasoning_boundary"] = True
+            if forced_position is not None and offset > forced_position:
+                chunk["_forced_reasoning_end_position"] = forced_position
             chunks.append(chunk)
             token_offset = end
         # EOS is present in generated IDs, absent from detokenized terminal text.
         terminal = _engine_chunk("" if incremental else raw, len(ids) + 1, finish=True)
         terminal["output_ids"] = [tokenizer.eos_id] if incremental else ids + [tokenizer.eos_id]
+        if synthetic:
+            terminal["_synthetic_reasoning_boundary"] = True
+        if forced_position is not None:
+            terminal["_forced_reasoning_end_position"] = forced_position
         chunks.append(terminal)
         payloads = event_payloads(_StreamFixture(serving, request).run(chunks))
         nonstream = serving._make_response_output_items(
             request, raw, tokenizer,
             output_ids=None if synthetic else ids + [tokenizer.eos_id],
+            forced_reasoning_end=forced_position,
         )
         return payloads, [item.model_dump() for item in nonstream]
 
@@ -876,6 +884,61 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
             self.assertFalse(memory)
             self.assertEqual(len(client), 1)
             self.assertEqual(serving._parse_memory_round_calls(self._request(), raw), ([], []))
+
+    def test_server_forced_boundary_midquote_routes_ordinary_answer(self):
+        for prefix in ('Unfinished "quote', "Unfinished `code", "Unfinished ```code"):
+            prefix += "\nlet me do this now stop over thinking\n"
+            raw = prefix + "</think>\n1776"
+            for incremental in (False, True):
+                for split in range(len(raw) + 1):
+                    with self.subTest(prefix=prefix, incremental=incremental, split=split):
+                        events, full = self._token_replay(
+                            [raw[:split], raw[split:]], incremental=incremental,
+                            synthetic=True, forced_position=len(prefix),
+                        )
+                        for items in (events[-1]["response"]["output"], full):
+                            self.assertEqual([item["type"] for item in items], ["reasoning", "message"])
+                            self.assertEqual(items[0]["content"][0]["text"], prefix)
+                            self.assertEqual(items[1]["content"][0]["text"].strip(), "1776")
+
+    def test_forced_boundary_offset_must_match_exact_marker_and_not_request_fields(self):
+        prefix = 'Unfinished "quote\n'
+        raw = prefix + "</think>1776"
+        for position in (-1, True, len(prefix) + 1, len(raw) + 10):
+            with self.subTest(position=position):
+                events, full = self._token_replay(
+                    list(raw), synthetic=True, forced_position=position,
+                )
+                self.assertEqual([item["type"] for item in full], ["reasoning"])
+                self.assertEqual(events[-1]["response"]["output"][0]["content"][0]["text"], raw)
+        _, full = self._token_replay(
+            list(raw), synthetic=True, _forced_reasoning_end_position=len(prefix),
+        )
+        self.assertEqual([item["type"] for item in full], ["reasoning"])
+
+    def test_forced_boundary_retains_tools_and_memory_round_reconstruction(self):
+        prefix = self.PREFIX + "\nlet me do this now stop over thinking\n"
+        raw = prefix + "</think>" + self.CALL
+        for incremental in (False, True):
+            events, full = self._token_replay(
+                list(raw), incremental=incremental, synthetic=True,
+                forced_position=len(prefix),
+            )
+            self._assert_one_call(events, full, prefix)
+        serving = self._serving()
+        serving.tokenizer_manager.tokenizer = ExactQwenBoundaryTokenizer()
+        memory, client = serving._parse_memory_round_calls(
+            self._request(), raw, output_ids=None, forced_reasoning_end=len(prefix),
+        )
+        self.assertFalse(memory)
+        self.assertEqual(len(client), 1)
+        context = SimpleNamespace(qwen_exo_memory_rounds=[{
+            "text": raw, "output_ids": None, "forced_reasoning_end": len(prefix), "calls": [],
+        }])
+        items = serving._memory_round_output_items(
+            self._request(), context, serving.tokenizer_manager.tokenizer,
+        )
+        self.assertEqual([item.type for item in items], ["reasoning", "function_call"])
 
 
 if __name__ == "__main__":

@@ -156,6 +156,7 @@ class ServingChatTestCase(CustomTestCase):
 
     def _qwen_exo_runtime(self, selection, personality=None):
         runtime = SimpleNamespace(
+            config=SimpleNamespace(memory_enabled=True),
             initial_gdn_selection=lambda **_kwargs: selection,
             personality_instructions=lambda: personality,
             activation_editor_request=lambda _spec, **_kwargs: {
@@ -530,6 +531,7 @@ class ServingChatTestCase(CustomTestCase):
                     self.chat._process_messages(request, is_multimodal=False)
                     self.assertEqual(request.reasoning_effort, effort)
                     self.assertEqual(response_request.reasoning.effort, effort)
+                    self.assertEqual(response_request._qwen_exo_requested_effort, effort)
                     if explicit_kwargs:
                         self.assertEqual(
                             request.chat_template_kwargs["reasoning_effort"], effort
@@ -589,7 +591,7 @@ class ServingChatTestCase(CustomTestCase):
         async def exercise():
             for effort in ("min", "low", "medium", "high", "xhigh"):
                 runtime.effort = effort
-                original = ResponsesRequest(model="x", input=history, reasoning={"effort": "none"})
+                original = ResponsesRequest(model="x", input=history)
                 selected = await serving._resolve_reasoning_effort(original, None, runtime)
                 # The same internal state must survive normal request rebuilds.
                 selected = selected.model_copy(update={"metadata": {"rebuilt": True}})
@@ -608,7 +610,23 @@ class ServingChatTestCase(CustomTestCase):
             manual = await serving._resolve_reasoning_effort(forged, None, runtime)
             await serving._make_request(manual, None, self.tm.tokenizer)
             self.assertIn("Reasoning effort is set to low.", rendered[-1])
+            self.assertEqual(manual._qwen_exo_requested_effort, "low")
             self.assertNotEqual(rendered[0], rendered[-1])
+            from qwen_exo_booster.think_shaping_policy import think_shaping_params
+            for effort, threshold in (("minimal", 512), ("high", 8192)):
+                manual = ResponsesRequest(
+                    model="x", input=history, reasoning={"effort": effort},
+                    qwen_exo={"max_reasoning_tokens": 37},
+                ).model_copy(update={"metadata": {"copied": True}})
+                await serving._make_request(manual, None, self.tm.tokenizer)
+                shaping = think_shaping_params(
+                    config=SimpleNamespace(think_landing_bias=0, think_landing_start_ratio=0.5),
+                    end_token_id=99, suppress_ids=(3,), max_reasoning_tokens=37,
+                    requested_effort=manual._qwen_exo_requested_effort,
+                )
+                self.assertEqual(shaping["suppress_after"], threshold)
+                self.assertEqual(serving._reasoning_budget_for_request(manual, runtime), 37)
+                self.assertEqual(manual.reasoning.effort, effort)
 
         get_or_create_event_loop().run_until_complete(exercise())
 
