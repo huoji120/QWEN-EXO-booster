@@ -70,9 +70,11 @@ _BUILT_IN_SAMPLING_BACKENDS = {"flashinfer", "pytorch", "ascend"}
 class Sampler(nn.Module):
     def __init__(self):
         super().__init__()
-        self.tp_sync_group = get_tp_group().device_group
+        tp_sync_group = get_tp_group()
         if is_dp_attention_enabled():
-            self.tp_sync_group = get_parallel().attn_tp_group.device_group
+            tp_sync_group = get_parallel().attn_tp_group
+        self.tp_sync_group = tp_sync_group.device_group
+        self.tp_sync_group_size = tp_sync_group.world_size
 
         self.rl_on_policy_target = get_server_args().rl_on_policy_target
         # In RL on-policy mode, deterministic inference is automatically enabled.
@@ -476,6 +478,11 @@ class Sampler(nn.Module):
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
+        # A single-rank group needs no synchronization, even for grammar sampling.
+        # Avoid initializing a device collective (and its buffers) in this case.
+        if self.tp_sync_group_size == 1:
+            return
+
         if SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars:
             # For performance reasons, SGLang does not sync the final token IDs across TP ranks by default.
             # This saves one all-reduce, but the correctness of this approach depends on the determinism of several operators:

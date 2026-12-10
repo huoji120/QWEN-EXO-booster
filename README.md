@@ -175,6 +175,8 @@ JEV 不再设置独立的 32K 输入上限。评分提示词上限按后端准�
 
 chunked-prefill 准入按实际请求槽位计数：继续执行的 chunk 复用已持有的行，不再挤占另一个空闲行的预算；停放请求仍占用并发额度，普通 prefill、PD prefill 与 DLLM 的候选列表使用相同规则。该修复不扩大 KV、Mamba 或输出 token 预算。
 
+采样token同步只针对实际选中的TP同步组执行；单rank组（包括DP-attention子组）直接跳过collective，即使启用了grammar或 `SYNC_TOKEN_IDS_ACROSS_TP`。这避免单卡结构化输出请求触发无必要的NCCL缓冲分配；多rank仍按原有条件执行MIN归约。默认重复惩罚可由当前模型的 `generation_config.json` 设置 `repetition_penalty`（如1.05，需 `sampling_defaults=model` 并重启加载）；Chat／Responses的客户端显式值优先。切换模型时需确认新profile继承该采样配置，不能假设其他旧profile已同步。
+
 QSA 的 decode／固定宽度 verify metadata 合并 layout 与页表更新；兼容的多步 MTP draft metadata 一次提交，仍为每一步保留独立输出，padding 使用保留槽 0。不兼容的 pool／布局继续逐步刷新。decode indexer 的 CTA 档位按 SM 数与行数选择，再遍历实际压缩上下文；512-block fast-topk 对全部候选必选的短行省略评分，只有不读取省略区域的消费者才能使用未初始化 logits，batch-invariant 模式保留完整评分与初始化。MTP draft decode 已复用 sparse selection 的路径不会重复运行 indexer。
 
 FlashInfer CUTLASS MoE 的调优范围覆盖配置的 prefill buffer × attention-DP 大小，常规调优上限为 8192 行，同时保证不小于本次实际输入；PD decode 保留按当前行数向上取 2 次幂的行为。不改变模型精度、采样或服务容量，代价可能是更长的首次调优。未引入 `autotune_v2` 或升级 FlashInfer；CPU 回归和 kernel 解释器检查不代表真实 CUDA 数值、Graph replay 或端到端加速已经验收。
