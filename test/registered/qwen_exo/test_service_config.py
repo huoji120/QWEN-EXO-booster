@@ -243,7 +243,11 @@ def test_validation_rejects_incompatible_runtime_contract():
 def test_internal_budget_covers_reflection_retries_and_compaction():
     values = default_values()
 
-    assert values["qwen_exo_max_internal_tokens"] == 12288
+    assert values["qwen_exo_max_internal_tokens"] == 16384
+    assert values["qwen_exo_response_compaction_max_history_tokens"] == 262144
+    assert values["qwen_exo_response_compaction_max_output_tokens"] == 16384
+    assert values["qwen_exo_response_compaction_max_dropped_items"] == 65536
+    assert values["qwen_exo_response_compaction_timeout_seconds"] == 1800.0
     assert values["qwen_exo_reflection_memory_max_output_tokens"] == 4096
     assert values["qwen_exo_reflection_memory_max_history_tokens"] == 92160
     values["qwen_exo_max_internal_tokens"] = 8192
@@ -266,6 +270,25 @@ def test_console_trace_default_scope_rejects_unknown_filter():
 
     with pytest.raises(ServiceConfigError, match="必须是以下值之一"):
         validate_values(values)
+
+
+def test_legacy_compaction_budget_migrates_before_atomic_16k_update(tmp_path: Path):
+    path = tmp_path / "service-config.json"
+    store = ServiceConfigStore(path)
+    store.ensure([])
+    document = json.loads(path.read_text("utf-8"))
+    for key in ("qwen_exo_response_compaction_max_history_tokens",
+                "qwen_exo_response_compaction_max_output_tokens",
+                "qwen_exo_response_compaction_max_dropped_items",
+                "qwen_exo_response_compaction_timeout_seconds"):
+        document["values"].pop(key)
+    document["values"]["qwen_exo_max_internal_tokens"] = 12288
+    path.write_text(json.dumps(document), encoding="utf-8")
+    updated = store.update({"qwen_exo_max_internal_tokens": 16384,
+                            "qwen_exo_response_compaction_max_output_tokens": 16384},
+                           expected_revision=document["revision"])
+    assert updated["values"]["qwen_exo_max_internal_tokens"] == 16384
+    assert updated["values"]["qwen_exo_response_compaction_max_output_tokens"] == 16384
 
 
 def test_ensure_backfills_new_settings_for_legacy_documents(tmp_path: Path):

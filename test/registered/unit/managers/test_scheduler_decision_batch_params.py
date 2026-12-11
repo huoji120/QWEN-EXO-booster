@@ -1282,5 +1282,113 @@ class TestDFlashPriorityYield(CustomTestCase):
         self.assertEqual(scheduler.waiting_queue, [victim])
 
 
+class TestCompactionExportOverlapBoundary(CustomTestCase):
+    @staticmethod
+    def _request(source=None):
+        custom = {"qwen_exo_dflash": "target_only"}
+        if source is not None:
+            custom["qwen_exo_session_initial_gdn_export"] = {"source": source}
+        return SimpleNamespace(
+            sampling_params=SimpleNamespace(custom_params=custom),
+            origin_input_ids=[1, 2, 3], output_ids=[4], kv_committed_len=3,
+            done=False,
+        )
+
+    def test_only_compaction_export_drains_pending_results(self):
+        scheduler = object.__new__(Scheduler)
+        for source, expected in (
+            (None, False), ("reflection_generation", False),
+            ("compaction_generation", True),
+        ):
+            with self.subTest(source=source):
+                scheduler.result_queue = deque([
+                    (SimpleNamespace(reqs=[self._request()]), object()),
+                    (SimpleNamespace(reqs=[self._request(source)]), object()),
+                ])
+                self.assertEqual(scheduler._has_pending_compaction_export(), expected)
+        scheduler.result_queue.clear()
+        self.assertFalse(scheduler._has_pending_compaction_export())
+
+    def test_compaction_result_precedes_planning_and_next_forward(self):
+        for mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.DECODE):
+            for outcome in ("continue", "finish", "cancel"):
+                with self.subTest(mode=mode, outcome=outcome):
+                    self._check_boundary(mode, outcome)
+
+    def _check_boundary(self, mode, outcome):
+        scheduler = object.__new__(Scheduler)
+        req = self._request("compaction_generation")
+        other = self._request()
+        # A completed target forward consumed the prompt and sampled token 4.
+        # The CPU result has not yet appended that sample to the request.
+        req.output_ids = []
+        state = {"gdn": 0, "conv": 0, "ple_conv": 0, "ple_context": 0}
+        order = []
+        pending = SimpleNamespace(reqs=[other, req], forward_mode=mode)
+        scheduler.running_batch = pending
+        scheduler.last_batch = pending
+        scheduler.gracefully_exit = False
+        scheduler._engine_paused = False
+        scheduler.enable_unified_memory = False
+        scheduler.is_generation = False
+        scheduler._qwen_exo_lane_rotation_due = lambda *args: False
+        scheduler._supports_target_only_lane = lambda: False
+        scheduler.is_disable_overlap_for_batch = lambda *args, **kwargs: False
+
+        def synchronize():
+            order.append("copy_done")
+            state.update(dict.fromkeys(state, req.kv_committed_len))
+
+        result = SimpleNamespace(copy_done=SimpleNamespace(synchronize=synchronize))
+
+        def receive():
+            scheduler.result_queue.append((pending, result))
+            return []
+
+        def commit(batch, output):
+            self.assertIs(batch, pending)
+            output.copy_done.synchronize()
+            req.output_ids.append(4)
+            req.done = outcome != "continue"
+            self.assertEqual(req.kv_committed_len, 3)
+            self.assertEqual(set(state.values()), {3})
+            order.append("cancel" if outcome == "cancel" else "commit")
+
+        def select(**kwargs):
+            self.assertEqual(order, ["copy_done", "cancel" if outcome == "cancel" else "commit"])
+            self.assertEqual(req.output_ids, [4])
+            order.append("plan")
+            # Model the planner's existing finished-request filter before decode
+            # preparation, including when a surviving decoder shares the batch.
+            live = [item for item in pending.reqs if not item.done]
+            for item in live:
+                item.kv_committed_len += 1
+            batch = SimpleNamespace(reqs=live)
+            batch.copy = lambda: batch
+            return SimpleNamespace(batch_to_run=batch, running_batch=batch)
+
+        def run(batch):
+            self.assertEqual(order[-1], "plan")
+            self.assertEqual(req in batch.reqs, outcome == "continue")
+            self.assertEqual(req.kv_committed_len, 4 if outcome == "continue" else 3)
+            self.assertEqual(set(state.values()), {3})
+            order.append("forward")
+            scheduler.gracefully_exit = True
+            return object()
+
+        scheduler.request_receiver = SimpleNamespace(recv_requests=receive)
+        scheduler.process_input_requests = MagicMock()
+        scheduler.process_batch_result = MagicMock(side_effect=commit)
+        scheduler.get_next_batch_to_run = select
+        scheduler.run_batch = run
+        scheduler._apply_war_barrier = MagicMock()
+        with patch("sglang.srt.managers.scheduler.envs") as envs:
+            envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get.return_value = False
+            inspect.unwrap(Scheduler.event_loop_overlap)(scheduler)
+        scheduler.process_batch_result.assert_called_once_with(pending, result)
+        self.assertEqual(order[-2:], ["plan", "forward"])
+        self.assertEqual(len(scheduler.result_queue), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

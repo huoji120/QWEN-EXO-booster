@@ -1646,6 +1646,7 @@ class Scheduler(
             )
             if self.result_queue and (
                 resident_handoff
+                or self._has_pending_compaction_export()
                 or (
                     self._supports_target_only_lane()
                     and self.enable_priority_preemption
@@ -1714,6 +1715,24 @@ class Scheduler(
 
             if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
                 self.invariant_checker.self_check_during_busy()
+
+    def _has_pending_compaction_export(self) -> bool:
+        # A target-only result leaves its sampled token unconsumed. Drain it
+        # before get_next_batch_to_run can prepare/launch another decode: that
+        # would advance both kv_committed_len and the live GDN/conv/PLE state
+        # past the boundary exported when this result finishes the request.
+        # Result processing waits for copy_done, which follows the full target
+        # forward. Other jobs (including reflection exports) retain overlap.
+        for batch, _ in self.result_queue:
+            for req in batch.reqs:
+                custom = req.sampling_params.custom_params or {}
+                export = custom.get("qwen_exo_session_initial_gdn_export")
+                if (
+                    isinstance(export, dict)
+                    and export.get("source") == "compaction_generation"
+                ):
+                    return True
+        return False
 
     def is_disable_overlap_for_batch(
         self, batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
@@ -3210,6 +3229,9 @@ class Scheduler(
         )
 
     def _release_qwen_exo_hybrid_state(self, req: Req) -> None:
+        bank = getattr(self, "qwen_exo_native_state_bank", None)
+        if bank is not None:
+            bank.release_session_initial_gdn(req)
         policy = getattr(self, "qwen_exo_hybrid_policy", None)
         state = getattr(req, "qwen_exo_hybrid_state", None)
         if (

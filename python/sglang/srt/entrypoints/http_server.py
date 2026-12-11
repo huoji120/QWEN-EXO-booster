@@ -19,6 +19,7 @@ This file implements HTTP APIs for the inference engine via fastapi.
 
 import asyncio
 import dataclasses
+import hashlib
 import logging
 import os
 import ssl
@@ -94,6 +95,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ScoringRequest,
     TokenizeRequest,
     V1RerankReqInput,
+    split_compaction_trigger,
 )
 from sglang.srt.entrypoints.openai.serving_classify import OpenAIServingClassify
 from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
@@ -1937,6 +1939,14 @@ async def v1_systemone_request(raw_request: Request):
         return ORJSONResponse(error.public_dict(), status_code=error.status_code)
 
 
+def _authenticated_compaction_owner(raw_request: Request) -> str:
+    principal = getattr(raw_request.state, "qwen_exo_api_key", None)
+    if principal is not None:
+        return str(principal["id"])
+    authorization = raw_request.headers.get("authorization", "")
+    return "legacy-" + hashlib.sha256(authorization.encode()).hexdigest() if authorization else "keyless"
+
+
 def _authenticated_memory_key_id(raw_request: Request) -> str | None:
     principal = getattr(raw_request.state, "qwen_exo_api_key", None)
     if principal is None or principal["memory_scope"] == "shared":
@@ -1977,10 +1987,26 @@ async def _response_memory_access_error(
 @app.post("/v1/responses", dependencies=[Depends(validate_json_request)])
 async def v1_responses_request(request: ResponsesRequest, raw_request: Request):
     """Endpoint for the responses API with reasoning support."""
+    try:
+        compact_input, triggered = split_compaction_trigger(request.input)
+    except ValueError as exc:
+        return raw_request.app.state.openai_serving_responses.create_error_response(
+            str(exc), err_type="invalid_request_error", status_code=400, param="input"
+        )
+    if triggered:
+        compact_request = ResponsesCompactRequest(
+            model=request.model, input=compact_input, instructions=request.instructions,
+            previous_response_id=request.previous_response_id,
+            prompt_cache_key=request.prompt_cache_key, request_id=request.request_id,
+        )
+        return await _responses_compaction_request(
+            compact_request, raw_request, response_request=request
+        )
     serving = raw_request.app.state.openai_serving_responses
     qwen_exo_runtime = getattr(raw_request.app.state, "qwen_exo_runtime", None)
     request._qwen_exo_memory_key_id = _authenticated_memory_key_id(raw_request)
     request._qwen_exo_memory_scope = _authenticated_memory_scope(raw_request)
+    request._qwen_exo_compaction_owner = _authenticated_compaction_owner(raw_request)
     for response_id in (request.request_id, request.previous_response_id):
         if response_id:
             error = await _response_memory_access_error(raw_request, response_id)
@@ -2081,9 +2107,19 @@ async def v1_responses_compact_request(
     request: ResponsesCompactRequest, raw_request: Request
 ):
     """Compact a Responses conversation without creating a user generation."""
+    return await _responses_compaction_request(request, raw_request)
+
+
+async def _responses_compaction_request(
+    request: ResponsesCompactRequest, raw_request: Request,
+    *, response_request: ResponsesRequest | None = None,
+):
+    """Share V1 publication/lineage with V2; only the public wire window differs."""
     runtime = getattr(raw_request.app.state, "qwen_exo_runtime", None)
     request._qwen_exo_memory_key_id = _authenticated_memory_key_id(raw_request)
     request._qwen_exo_memory_scope = _authenticated_memory_scope(raw_request)
+    request._qwen_exo_compaction_owner = _authenticated_compaction_owner(raw_request)
+    request._qwen_exo_compaction_history_length = 0
     for response_id in (request.request_id, request.previous_response_id):
         if response_id:
             error = await _response_memory_access_error(raw_request, response_id)
@@ -2102,53 +2138,191 @@ async def v1_responses_compact_request(
             },
         )
     try:
-        result = await runtime.compact_responses(request)
-        user_items, summary = runtime.compaction_replay_payload(result["id"])
-        await (
-            raw_request.app.state.openai_serving_responses.register_compaction_response(
-                response_id=result["id"],
-                model_name=request.model,
-                user_items=user_items,
-                summary=summary,
+        serving = raw_request.app.state.openai_serving_responses
+        try:
+            compact_input, _ = split_compaction_trigger(request.input)
+            request = request.model_copy(update={"input": compact_input})
+            # Reuse supported-item checks, retaining the original history.
+            # Opaque carriers are authenticated by the runtime itself.
+            for item in runtime._compaction_items(request.input):
+                if item.get("type") != "compaction":
+                    serving._normalize_response_items_for_chat(item)
+        except ValueError as exc:
+            from qwen_exo_booster.compaction import ResponseCompactionError
+            raise ResponseCompactionError("compaction_invalid_input", str(exc)) from exc
+        if request.previous_response_id:
+            serving = raw_request.app.state.openai_serving_responses
+            async with serving.response_store_lock:
+                previous = serving.response_store.get(request.previous_response_id)
+                history = serving.msg_store.get(request.previous_response_id)
+                if previous is None or history is None or previous.status != "completed":
+                    return serving._make_not_found_error(request.previous_response_id)
+                if previous._qwen_exo_compaction_owner != request._qwen_exo_compaction_owner:
+                    return serving._make_not_found_error(request.previous_response_id)
+                # msg_store is the complete canonical input history; the parent
+                # output is appended exactly once, just like Responses replay.
+                full_history = [item.model_dump(exclude_none=True) if hasattr(item, "model_dump") else dict(item) for item in history]
+                full_history.extend(item.model_dump(exclude_none=True) if hasattr(item, "model_dump") else dict(item) for item in previous.output)
+            if runtime._compaction_carriers(request.input):
+                from qwen_exo_booster.compaction import ResponseCompactionError
+                raise ResponseCompactionError("compaction_duplicate_history", "Use previous_response_id or an opaque window, not both")
+            request._qwen_exo_compaction_history_length = len(full_history)
+            full_history.extend(runtime._compaction_items(request.input))
+            request = request.model_copy(update={"input": full_history})
+        async def discard_result(result):
+            async with serving.response_store_lock:
+                serving.response_store.pop(result["id"], None)
+                serving.msg_store.pop(result["id"], None)
+            runtime.discard_compaction_response(result["id"])
+
+        published_result = None
+
+        async def compact_and_register():
+            nonlocal published_result
+            published_result = await runtime.compact_responses(request)
+            user_items, summary = runtime.compaction_replay_payload(published_result["id"])
+            await serving.register_compaction_response(
+                response_id=published_result["id"], model_name=request.model,
+                user_items=user_items, summary=summary,
                 memory_key_id=request._qwen_exo_memory_key_id,
                 memory_scope=request._qwen_exo_memory_scope,
+                compaction_owner=request._qwen_exo_compaction_owner,
             )
-        )
-        return result
+            return published_result
+
+        async def finish_work(work, delivered, disconnected=None):
+            async def cleanup():
+                tasks = (work,) if disconnected is None else (work, disconnected)
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if not delivered and published_result is not None:
+                    await discard_result(published_result)
+
+            # Starlette may repeatedly cancel the body task on disconnect.
+            # Join the owned internal job and rollback before releasing it.
+            pending = asyncio.create_task(cleanup())
+            cancelled = False
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    cancelled = True
+            pending.result()
+            if cancelled:
+                raise asyncio.CancelledError
+
+        def response_wire(result):
+            # Installed OpenAI SDKs may predate compaction output items. Keep
+            # the official wire dictionary, never disguise it as reasoning.
+            items = [item for item in result["output"] if item.get("type") == "compaction"]
+            if len(items) != 1:
+                raise RuntimeError("Compaction did not publish exactly one opaque item")
+            return {
+                "id": result["id"], "object": "response", "created_at": result["created_at"],
+                "model": request.model or serving.tokenizer_manager.served_model_name,
+                "status": "completed", "output": items, "usage": result["usage"],
+                "error": None, "incomplete_details": None,
+                "previous_response_id": request.previous_response_id,
+            }
+
+        if response_request is not None and response_request.stream:
+            async def stream_compaction():
+                # Do not create work until the response body has an owner.
+                work = asyncio.create_task(compact_and_register())
+                delivered = False
+                sequence_number = 0
+
+                def event(kind, **payload):
+                    nonlocal sequence_number
+                    data = {"type": kind, "sequence_number": sequence_number, **payload}
+                    sequence_number += 1
+                    return f"event: {kind}\ndata: {orjson.dumps(data).decode('utf-8')}\n\n"
+
+                try:
+                    # No provisional response ID: only comments precede the
+                    # completed native publication and its authoritative ID.
+                    yield ": keep-alive\n\n"
+                    while not work.done():
+                        done, _ = await asyncio.wait((work,), timeout=10)
+                        if not done:
+                            yield ": keep-alive\n\n"
+                    result = await work
+                    wire = response_wire(result)
+                    initial = {**wire, "status": "in_progress", "output": [], "usage": None}
+                    yield event("response.created", response=initial)
+                    yield event("response.in_progress", response=initial)
+                    item = wire["output"][0]
+                    yield event("response.output_item.added", output_index=0, item={
+                        "type": item["type"], "id": item["id"], "encrypted_content": "",
+                    })
+                    yield event("response.output_item.done", output_index=0, item=item)
+                    terminal = event("response.completed", response=wire)
+                    # A client may close immediately upon reading the terminal;
+                    # do not revoke an already handed-off opaque handle then.
+                    delivered = True
+                    yield terminal
+                except Exception as exc:
+                    error = _responses_compaction_error(exc, raw_request)
+                    # No generated result ID exists on a failed internal job.
+                    # The standard error event is terminal, not a fake response.
+                    payload = orjson.loads(error.body)["error"]
+                    yield event("error", code=str(payload.get("code") or "compaction_failed"),
+                                message=payload["message"], param=payload.get("param"))
+                finally:
+                    await finish_work(work, delivered)
+
+            return StreamingResponse(
+                stream_compaction(), media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+            )
+
+        async def wait_for_disconnect():
+            while True:
+                if (await raw_request.receive())["type"] == "http.disconnect":
+                    return
+
+        work = asyncio.create_task(compact_and_register())
+        disconnected = asyncio.create_task(wait_for_disconnect())
+        delivered = False
+        try:
+            done, _ = await asyncio.wait((work, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            if disconnected in done:
+                disconnected.result()
+                return Response(status_code=499)
+            result = await work
+            wire = response_wire(result) if response_request is not None else result
+            delivered = True
+            return wire
+        finally:
+            await finish_work(work, delivered, disconnected)
     except Exception as exc:
-        from qwen_exo_booster.compaction import ResponseCompactionError
-        from qwen_exo_booster.runtime import MemoryScopeError
+        return _responses_compaction_error(exc, raw_request)
 
-        if isinstance(exc, MemoryScopeError):
-            return raw_request.app.state.openai_serving_responses.create_error_response(
-                str(exc), err_type="memory_scope_forbidden", status_code=403
-            )
 
-        if isinstance(exc, ResponseCompactionError):
-            status_code = 409 if exc.code == "compaction_disabled" else 400
-            return JSONResponse(
-                status_code=status_code,
-                content={
-                    "error": {
-                        "message": str(exc),
-                        "type": "invalid_request_error",
-                        "param": None,
-                        "code": exc.code,
-                    }
-                },
-            )
-        logger.exception("Responses compaction failed")
-        return JSONResponse(
-            status_code=500,
-            content={
-                "error": {
-                    "message": "Response compaction failed",
-                    "type": "server_error",
-                    "param": None,
-                    "code": "compaction_failed",
-                }
-            },
+def _responses_compaction_error(exc: Exception, raw_request: Request):
+    from qwen_exo_booster.compaction import ResponseCompactionError
+    from qwen_exo_booster.runtime import MemoryScopeError
+
+    if isinstance(exc, MemoryScopeError):
+        return raw_request.app.state.openai_serving_responses.create_error_response(
+            str(exc), err_type="memory_scope_forbidden", status_code=403
         )
+    if isinstance(exc, ResponseCompactionError):
+        code = exc.code
+        return JSONResponse(
+            status_code=409 if code == "compaction_disabled" else 400,
+            content={"error": {"message": str(exc), "type": "invalid_request_error",
+                               "param": "input", "code": code}},
+        )
+    # Exceptions can contain source history; do not log opaque payloads or text.
+    logger.error("Responses compaction failed (%s)", type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"error": {"message": "Response compaction failed", "type": "server_error",
+                           "param": None, "code": "compaction_failed"}},
+    )
 
 
 @app.get("/v1/responses/{response_id}")

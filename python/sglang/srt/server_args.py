@@ -2965,7 +2965,7 @@ class ServerArgs:
     qwen_exo_max_internal_tokens: A[
         int,
         "Maximum generation tokens reserved for all internal child jobs of one request.",
-    ] = 12288
+    ] = 16384
     qwen_exo_max_output_tokens: A[
         int,
         "Hard per-response output-token budget for QWEN-EXO user requests.",
@@ -3112,24 +3112,28 @@ class ServerArgs:
         str,
         Arg(
             help=(
-                "Enable Responses /compact text summaries with the prior turn's "
-                "DeltaNet state and high-surprisal K/V reuse."
+                "Enable Responses /compact summaries with session-owned GDN/conv/PLE "
+                "seeds from compaction generation; new K/V and QSA are rebuilt."
             ),
             choices=["off", "active"],
         ),
     ] = "active"
     qwen_exo_response_compaction_max_history_tokens: A[
         int,
-        "Maximum private history tokens supplied to response compaction.",
-    ] = 8192
+        "Maximum final rendered compaction prompt tokens, further bounded by output and runtime reserves.",
+    ] = 262144
     qwen_exo_response_compaction_max_dropped_items: A[
         int,
-        "Maximum old tool/reasoning items dropped before compaction fails.",
-    ] = 16
+        "Maximum oldest complete history items dropped; tool calls/results remain atomic.",
+    ] = 65536
     qwen_exo_response_compaction_max_output_tokens: A[
         int,
         "Maximum generated response-compaction summary tokens.",
-    ] = 2048
+    ] = 16384
+    qwen_exo_response_compaction_timeout_seconds: A[
+        float,
+        "Finite response-compaction internal-job deadline in seconds (1-1800).",
+    ] = 1800.0
 
     qwen_exo_score_bias_mode: A[
         str,
@@ -4012,18 +4016,17 @@ class ServerArgs:
                 "--qwen-exo-reflection-memory-max-attempts cannot exceed "
                 "--qwen-exo-max-internal-tokens"
             )
-        if self.qwen_exo_response_compaction_max_history_tokens < 1024:
-            raise ValueError(
-                "--qwen-exo-response-compaction-max-history-tokens must be at least 1024"
-            )
-        if self.qwen_exo_response_compaction_max_dropped_items < 0:
-            raise ValueError(
-                "--qwen-exo-response-compaction-max-dropped-items cannot be negative"
-            )
-        if self.qwen_exo_response_compaction_max_output_tokens < 256:
-            raise ValueError(
-                "--qwen-exo-response-compaction-max-output-tokens must be at least 256"
-            )
+        if not 1024 <= self.qwen_exo_response_compaction_max_history_tokens <= 262144:
+            raise ValueError("--qwen-exo-response-compaction-max-history-tokens must be between 1024 and 262144")
+        if not 0 <= self.qwen_exo_response_compaction_max_dropped_items <= 65536:
+            raise ValueError("--qwen-exo-response-compaction-max-dropped-items must be between 0 and 65536")
+        if not 256 <= self.qwen_exo_response_compaction_max_output_tokens <= 16384:
+            raise ValueError("--qwen-exo-response-compaction-max-output-tokens must be between 256 and 16384")
+        if not 1 <= self.qwen_exo_response_compaction_timeout_seconds <= 1800:
+            raise ValueError("--qwen-exo-response-compaction-timeout-seconds must be between 1 and 1800")
+        if (self.qwen_exo_response_compaction_mode == "active"
+                and self.qwen_exo_response_compaction_max_output_tokens > self.qwen_exo_max_internal_tokens):
+            raise ValueError("Response compaction output budget cannot exceed internal job token budget")
         if self.disaggregation_mode != "null":
             raise ValueError(
                 "QWEN-EXO requires --disaggregation-mode null until hybrid "

@@ -29,6 +29,7 @@ def bind_initial_gdn_request(
     response_id: str | None = None,
     memory_key_id: str | None = None,
     memory_scope: str | None = None,
+    compaction_owner: str = "keyless",
 ) -> tuple[dict[str, Any], str]:
     """Return request custom params and radix key bound to the initial GDN.
 
@@ -51,8 +52,8 @@ def bind_initial_gdn_request(
         raise ValueError("Memory scope does not match authenticated owner")
     params = dict(custom_params)
     disabled = params.pop(DISABLE_INITIAL_GDN_PARAM, None) is True
-    disabled = disabled or scope == "private_only" or not runtime.config.memory_enabled
     params.pop(INITIAL_GDN_PARAM, None)
+    params.pop("qwen_exo_session_initial_gdn_export", None)
     if scope == "private_only" or not runtime.config.memory_enabled:
         params.pop("qwen_exo_latent_transplant", None)
         params.pop("qwen_exo_activation_editor", None)
@@ -60,15 +61,18 @@ def bind_initial_gdn_request(
     selection = runtime.initial_gdn_selection(
         previous_response_id=previous_response_id, response_id=response_id,
         memory_key_id=memory_key_id, memory_scope=scope, disabled=disabled,
+        compaction_owner=compaction_owner,
     )
     if isinstance(selection, dict) and selection.get("cache_namespace"):
         params[INITIAL_GDN_PARAM] = dict(selection)
         namespace = str(selection["cache_namespace"])
-    elif disabled:
+    elif disabled or scope == "private_only" or not runtime.config.memory_enabled:
         namespace = INITIAL_GDN_DISABLED_CACHE_NAMESPACE
     else:
         namespace = INITIAL_GDN_UNAVAILABLE_CACHE_NAMESPACE
     if memory_key_id is not None:
+        if INITIAL_GDN_PARAM in params:
+            params[INITIAL_GDN_PARAM]["cache_namespace"] = f"memory-{scope}:{memory_key_id}|{namespace}"
         namespace = f"memory-{scope}:{memory_key_id}|{namespace}"
     return params, f"{namespace}|{extra_key}" if extra_key else namespace
 

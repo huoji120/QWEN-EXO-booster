@@ -1456,6 +1456,28 @@ ResponseInputOutputItem: TypeAlias = Union[
 ]
 
 
+def split_compaction_trigger(input_value: Any) -> tuple[Any, bool]:
+    """Validate the Responses control item without converting conversation history."""
+    if not isinstance(input_value, list):
+        return input_value, False
+    triggers = []
+    for index, item in enumerate(input_value):
+        item_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+        if item_type == "compaction_trigger":
+            raw = item.model_dump(exclude_none=True) if hasattr(item, "model_dump") else item
+            triggers.append((index, raw))
+    if not triggers:
+        return input_value, False
+    if len(triggers) != 1 or triggers[0][0] != len(input_value) - 1:
+        raise ValueError("Exactly one compaction_trigger is allowed, as the final input item")
+    marker = triggers[0][1]
+    if set(marker) - {"type", "id"}:
+        raise ValueError("compaction_trigger accepts only type and optional id")
+    if marker.get("id") is not None and not isinstance(marker["id"], str):
+        raise ValueError("compaction_trigger id must be a string or null")
+    return input_value[:-1], True
+
+
 class QwenExoReasoningControls(BaseModel):
     """Request-local THINK cap, independent of total output and effort shaping."""
 
@@ -1539,6 +1561,7 @@ class ResponsesRequest(BaseModel):
     # Bound by authenticated middleware; never accepted from request JSON.
     _qwen_exo_memory_key_id: Optional[str] = PrivateAttr(default=None)
     _qwen_exo_memory_scope: str = PrivateAttr(default="shared")
+    _qwen_exo_compaction_owner: str = PrivateAttr(default="keyless")
     # Canonical public chat history, owned by the Responses serving layer.
     # Shallow server model_copy calls retain it; its source identities are
     # checked before reuse, and each create_responses lifecycle resets it.
@@ -1574,6 +1597,8 @@ class ResponsesRequest(BaseModel):
             return values
 
         input_value = values.get("input")
+        # Validate before the SDK union can coerce or discard control fields.
+        split_compaction_trigger(input_value)
         if not isinstance(input_value, list):
             return values
 
@@ -1715,6 +1740,16 @@ class ResponsesCompactRequest(BaseModel):
     request_id: str = Field(default_factory=lambda: f"resp_compact_{uuid.uuid4().hex}")
     _qwen_exo_memory_key_id: Optional[str] = PrivateAttr(default=None)
     _qwen_exo_memory_scope: str = PrivateAttr(default="shared")
+    _qwen_exo_compaction_owner: str = PrivateAttr(default="keyless")
+    # Count of canonical server replay items, never accepted from request JSON.
+    _qwen_exo_compaction_history_length: int = PrivateAttr(default=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_compaction_trigger(cls, values):
+        if isinstance(values, dict):
+            split_compaction_trigger(values.get("input"))
+        return values
 
 
 class ResponsesResponse(BaseModel):
@@ -1757,6 +1792,7 @@ class ResponsesResponse(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
     _qwen_exo_memory_key_id: Optional[str] = PrivateAttr(default=None)
     _qwen_exo_memory_scope: str = PrivateAttr(default="shared")
+    _qwen_exo_compaction_owner: str = PrivateAttr(default="keyless")
 
     @classmethod
     def from_request(
@@ -1869,6 +1905,7 @@ class ResponsesResponse(BaseModel):
         )
         response._qwen_exo_memory_key_id = request._qwen_exo_memory_key_id
         response._qwen_exo_memory_scope = request._qwen_exo_memory_scope
+        response._qwen_exo_compaction_owner = request._qwen_exo_compaction_owner
         return response
 
 

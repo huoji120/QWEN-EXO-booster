@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import threading
 from collections import Counter, OrderedDict
@@ -305,21 +304,6 @@ def test_foreign_lineage_and_request_id_reuse_fail_closed(tmp_path):
     assert _resolve(runtime, _request("new-shared", None)) != _resolve(runtime, _request("new-private", KEY_A))
 
 
-def test_compaction_scope_is_checked_even_without_previous_response_id(tmp_path):
-    runtime = _runtime(tmp_path)
-    payload = dict(schema="qwen-exo-response-compaction-v1", response_id="compact", source_digest="digest", summary="PRIVATE SUMMARY")
-    encoded = "qwen-exo-v1." + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
-    items = [{"type": "compaction", "encrypted_content": encoded}]
-    runtime._compaction_summaries["compact"] = {**payload, "memory_key_id": KEY_A}
-    assert runtime._verified_response_compaction_envelope(items, memory_key_id=KEY_A) == payload
-    for owner in (None, KEY_B):
-        with pytest.raises(MemoryScopeError):
-            runtime._verified_response_compaction_envelope(items, memory_key_id=owner)
-    assert runtime.response_memory_scope("compact") == (True, KEY_A, "private")
-    runtime._compaction_summaries["compact"].pop("memory_key_id")
-    assert runtime._verified_response_compaction_envelope(items) == payload
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["private", "private_only", "super"])
 async def test_private_publication_retrieval_and_regeneration_stay_owned(tmp_path, mode):
@@ -466,20 +450,6 @@ def test_mode_change_isolates_canonical_cache_calls_and_retained_responses(tmp_p
         with pytest.raises(MemoryScopeError):
             _resolve(runtime, _request(previous, KEY_A, mode="private_only"))
     assert _memory_identity_from_conversation(f"memory-private:{KEY_A}:old") == (KEY_A, "private")
-
-
-@pytest.mark.parametrize("previous_mode", ["private", "super"])
-def test_compaction_mode_downgrade_fails_without_explicit_lineage(tmp_path, previous_mode):
-    runtime = _runtime(tmp_path)
-    payload = dict(schema="qwen-exo-response-compaction-v1", response_id="compact", source_digest="digest", summary="SHARED OR OTHER MEMORY")
-    encoded = "qwen-exo-v1." + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
-    items = [{"type": "compaction", "encrypted_content": encoded}]
-    runtime._compaction_summaries["compact"] = {
-        **payload, "memory_key_id": KEY_A, "memory_scope": previous_mode,
-    }
-    assert runtime._verified_response_compaction_envelope(items, memory_key_id=KEY_A, memory_scope=previous_mode) == payload
-    with pytest.raises(MemoryScopeError):
-        runtime._verified_response_compaction_envelope(items, memory_key_id=KEY_A, memory_scope="private_only")
 
 
 def test_private_only_suppresses_shared_native_and_latent_memory(tmp_path):

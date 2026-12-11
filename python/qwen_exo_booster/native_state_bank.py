@@ -41,8 +41,9 @@ def _session_initial_gdn_path(
     )
 
 
-def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_torch_save(payload: dict[str, Any], path: Path, *, create_parents: bool = True) -> None:
+    if create_parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
     try:
         torch.save(payload, temporary)
@@ -213,6 +214,8 @@ def validate_session_initial_gdn_artifacts(
     source_digest: str,
     state_identity: str,
     world_size: int,
+    expected_source: str | None = None,
+    expected_prompt_tokens: int | None = None,
     model_fingerprint: str,
 ) -> dict[str, int]:
     if int(world_size) < 1:
@@ -237,6 +240,17 @@ def validate_session_initial_gdn_artifacts(
                 "session-initial GDN artifact model fingerprint is stale"
             )
         _validate_session_initial_gdn_state(payload)
+        if expected_source is not None:
+            if payload.get("source") != expected_source:
+                raise NativeStateBankError("Compaction state source is invalid")
+            consumed = int(payload.get("consumed_tokens", -1))
+            prompt = int(payload.get("prompt_tokens", -1))
+            completion = int(payload.get("completion_tokens", -1))
+            if (prompt != expected_prompt_tokens or completion < 1
+                    or consumed != prompt + completion - 1
+                    or payload.get("pending_sampled_tokens") != 1
+                    or payload.get("target_only") is not True):
+                raise NativeStateBankError("Compaction state consumed boundary is invalid")
         rank_prompt_tokens = int(payload.get("prompt_tokens", -1))
         rank_completion_tokens = int(payload.get("completion_tokens", -1))
         if rank_prompt_tokens < 1 or rank_completion_tokens < 0:
@@ -322,7 +336,7 @@ def _model_fingerprint(model_config: Any) -> str:
 
 
 def _custom_params(req: Any) -> dict[str, Any]:
-    return dict(getattr(req.sampling_params, "custom_params", None) or {})
+    return dict(getattr(getattr(req, "sampling_params", None), "custom_params", None) or {})
 
 
 @dataclass(slots=True)
@@ -355,6 +369,7 @@ class NativeStateBankManager:
     session_gdn_lock: threading.RLock = field(
         init=False, default_factory=threading.RLock, repr=False
     )
+    session_gdn_leases: dict[str, str] = field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self.root = Path(self.root)
@@ -435,6 +450,24 @@ class NativeStateBankManager:
                 "session-initial GDN export requires a fully flushed ReplaySSM state"
             )
         components = ["conv", "temporal"]
+        source = str(export.get("source") or "reflection_generation")
+        consumed = int(getattr(req, "kv_committed_len", -1))
+        if source == "compaction_generation":
+            if (_custom_params(req).get("qwen_exo_dflash") != "target_only"
+                    or len(req.origin_input_ids) != int(export.get("expected_prompt_tokens", -1))
+                    or len(req.output_ids_through_stop) < 1
+                    or consumed != len(req.origin_input_ids) + len(req.output_ids_through_stop) - 1):
+                raise NativeStateBankError("Compaction export requires the exact target-only consumed boundary")
+            state_bytes = sum(t.numel() * t.element_size() // t.shape[1] for t in (*mamba_pool.mamba_cache.conv, mamba_pool.mamba_cache.temporal))
+            for sibling in getattr(mamba_pool, "_slot_siblings", ()):
+                tensor = getattr(sibling, "conv_state", None)
+                if tensor is not None:
+                    state_bytes += tensor.numel() * tensor.element_size() // tensor.shape[1]
+                else:
+                    tensor = sibling.context
+                    state_bytes += tensor.numel() * tensor.element_size() // tensor.shape[0]
+            if state_bytes > 512 * 1024**2:
+                raise NativeStateBankError("Compaction recurrent snapshot exceeds the 512 MiB host-copy limit")
         if getattr(mamba_pool, "replayssm_cache_base", None) is not None:
             components.append("replayssm_cursors")
         if getattr(mamba_pool, "_slot_siblings", ()):
@@ -448,6 +481,10 @@ class NativeStateBankManager:
             "model_fingerprint": self.model_fingerprint,
             "prompt_tokens": len(req.origin_input_ids),
             "completion_tokens": len(req.output_ids_through_stop),
+            "source": source,
+            "consumed_tokens": consumed,
+            "pending_sampled_tokens": len(req.origin_input_ids) + len(req.output_ids_through_stop) - consumed,
+            "target_only": _custom_params(req).get("qwen_exo_dflash") == "target_only",
             "mamba_state": mamba_pool.get_cpu_copy(physical_mamba),
             "mamba_state_components": tuple(components),
         }
@@ -455,11 +492,12 @@ class NativeStateBankManager:
         _atomic_torch_save(
             payload,
             _session_initial_gdn_path(
-                self.root,
+                self.root / "compaction" if source == "compaction_generation" else self.root,
                 source_digest=source_digest,
                 state_identity=state_identity,
                 rank=self.rank,
             ),
+            create_parents=source != "compaction_generation",
         )
 
     @staticmethod
@@ -584,7 +622,7 @@ class NativeStateBankManager:
         local_error: Exception | None = None
         try:
             payload = _load_session_initial_gdn_payload(
-                self.root,
+                self.root / "compaction" if selection.get("compaction_id") else self.root,
                 source_digest=source_digest,
                 state_identity=state_identity,
                 rank=self.rank,
@@ -630,8 +668,18 @@ class NativeStateBankManager:
         recurrent state when the pool is exhausted. All TP ranks must agree.
         """
         if len(self.session_gdn_sources) >= _SESSION_GDN_MAX_SOURCES:
-            _stale_identity, recycled = self.session_gdn_sources.popitem(last=False)
-            return recycled
+            leased = set(self.session_gdn_leases.values())
+            for identity in tuple(self.session_gdn_sources):
+                if identity not in leased:
+                    recycled = self.session_gdn_sources.pop(identity)
+                    # A finished request may have submitted asynchronous COW on
+                    # another CUDA stream. Fence it before overwriting its source.
+                    storage = self.req_pool.mamba_pool.mamba_cache.temporal
+                    if storage.is_cuda:
+                        torch.cuda.synchronize(storage.device)
+                    return recycled
+            if len(self.session_gdn_sources) >= 32:
+                raise NativeStateBankError("All bounded GDN source slots are leased")
         source_index = mamba_allocator.alloc(1)
         if source_index is None:
             from sglang.srt.mem_cache.base_prefix_cache import EvictParams
@@ -674,11 +722,16 @@ class NativeStateBankManager:
             raise NativeStateBankError(
                 "session-initial GDN cannot replace an unmatched cached prefix state"
             )
+        self.session_gdn_leases[str(req.rid)] = state_identity
         req.mamba_cow_src_index = source_index
         req.mamba_needs_clear = False
         req.qwen_exo_session_initial_gdn_status = "bound"
         self.session_gdn_binds += 1
         return True
+
+    def release_session_initial_gdn(self, req: Any) -> None:
+        with self.session_gdn_lock:
+            self.session_gdn_leases.pop(str(req.rid), None)
 
     def reserved_mamba_slots(self) -> int:
         with self.session_gdn_lock:

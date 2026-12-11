@@ -27,7 +27,7 @@ def _server_args(tmp_path):
         qwen_exo_knowledge_dir=str(tmp_path / "knowledge"),
         qwen_exo_max_internal_fanout=8,
         qwen_exo_internal_mamba_reserve=6,
-        qwen_exo_max_internal_tokens=12288,
+        qwen_exo_max_internal_tokens=16384,
         qwen_exo_observer_mode="active",
         qwen_exo_enable_hybrid_prefix=True,
         qwen_exo_enable_capsule=True,
@@ -82,9 +82,10 @@ def test_disabled_config_normalizes_memory_without_disabling_caching(tmp_path, m
     for name in ("capsule", "observer", "policy_data", "score_bias", "activation_training"):
         assert getattr(enabled.feature_flags, name) is True
         assert getattr(disabled.feature_flags, name) is False
-    for name in ("observer_mode", "reflection_memory_mode", "response_compaction_mode", "score_bias_mode"):
+    for name in ("observer_mode", "reflection_memory_mode", "score_bias_mode"):
         assert getattr(enabled, name) != "off"
         assert getattr(disabled, name) == "off"
+    assert disabled.response_compaction_mode == enabled.response_compaction_mode == "active"
     for name in ("latent_transplant_enabled", "activation_editor_enabled"):
         assert getattr(enabled, name) is True
         assert getattr(disabled, name) is False

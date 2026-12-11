@@ -303,6 +303,18 @@ def test_response_compaction_config_is_bounded_and_public(tmp_path):
         )
 
 
+@pytest.mark.parametrize("field,value", [
+    ("qwen_exo_response_compaction_max_history_tokens", 262145),
+    ("qwen_exo_response_compaction_max_dropped_items", 65537),
+    ("qwen_exo_response_compaction_max_output_tokens", 16385),
+    ("qwen_exo_response_compaction_timeout_seconds", 1801),
+    ("qwen_exo_response_compaction_timeout_seconds", float("nan")),
+])
+def test_response_compaction_rejects_out_of_bounds_settings(tmp_path, field, value):
+    with pytest.raises(ValueError, match="Response compaction"):
+        QwenExoConfig.from_server_args(server_args(tmp_path, **{field: value}))
+
+
 def test_reflection_memory_rejects_shadow(tmp_path):
     with pytest.raises(ValueError, match="reflection_memory_mode"):
         QwenExoConfig.from_server_args(

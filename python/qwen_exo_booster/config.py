@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -70,9 +71,10 @@ class QwenExoConfig:
     reflection_memory_max_output_tokens: int = 4096
     reflection_memory_max_history_tokens: int = 92160
     response_compaction_mode: str = "off"
-    response_compaction_max_history_tokens: int = 8192
-    response_compaction_max_dropped_items: int = 16
-    response_compaction_max_output_tokens: int = 2048
+    response_compaction_max_history_tokens: int = 262144
+    response_compaction_max_dropped_items: int = 65536
+    response_compaction_max_output_tokens: int = 16384
+    response_compaction_timeout_seconds: float = 1800.0
     score_bias_mode: str = "off"
     score_bias_min_relevance: float = 0.01
 
@@ -124,8 +126,7 @@ class QwenExoConfig:
                 self.feature_flags, capsule=False, observer=False,
                 policy_data=False, score_bias=False, activation_training=False,
             ))
-            for name in ("observer_mode", "reflection_memory_mode",
-                         "response_compaction_mode", "score_bias_mode"):
+            for name in ("observer_mode", "reflection_memory_mode", "score_bias_mode"):
                 object.__setattr__(self, name, "off")
             object.__setattr__(self, "latent_transplant_enabled", False)
             object.__setattr__(self, "activation_editor_enabled", False)
@@ -227,14 +228,14 @@ class QwenExoConfig:
             raise ValueError(
                 "Response compaction output budget cannot exceed internal job token budget"
             )
-        if self.response_compaction_max_history_tokens < 1024:
-            raise ValueError("Response compaction history budget must be at least 1024")
-        if self.response_compaction_max_dropped_items < 0:
-            raise ValueError(
-                "Response compaction dropped-item limit cannot be negative"
-            )
-        if self.response_compaction_max_output_tokens < 256:
-            raise ValueError("Response compaction output budget must be at least 256")
+        if not 1024 <= self.response_compaction_max_history_tokens <= 262144:
+            raise ValueError("Response compaction history budget must be between 1024 and 262144")
+        if not 0 <= self.response_compaction_max_dropped_items <= 65536:
+            raise ValueError("Response compaction dropped-item limit must be between 0 and 65536")
+        if not 256 <= self.response_compaction_max_output_tokens <= 16384:
+            raise ValueError("Response compaction output budget must be between 256 and 16384")
+        if not math.isfinite(self.response_compaction_timeout_seconds) or not 1 <= self.response_compaction_timeout_seconds <= 1800:
+            raise ValueError("Response compaction timeout must be between 1 and 1800 seconds")
 
         if self.score_bias_mode not in _SCORE_BIAS_MODES:
             raise ValueError(
@@ -431,18 +432,21 @@ class QwenExoConfig:
             ),
             response_compaction_max_history_tokens=int(
                 getattr(
-                    server_args, "qwen_exo_response_compaction_max_history_tokens", 8192
+                    server_args, "qwen_exo_response_compaction_max_history_tokens", 262144
                 )
             ),
             response_compaction_max_dropped_items=int(
                 getattr(
-                    server_args, "qwen_exo_response_compaction_max_dropped_items", 16
+                    server_args, "qwen_exo_response_compaction_max_dropped_items", 65536
                 )
             ),
             response_compaction_max_output_tokens=int(
                 getattr(
-                    server_args, "qwen_exo_response_compaction_max_output_tokens", 2048
+                    server_args, "qwen_exo_response_compaction_max_output_tokens", 16384
                 )
+            ),
+            response_compaction_timeout_seconds=float(
+                getattr(server_args, "qwen_exo_response_compaction_timeout_seconds", 1800.0)
             ),
             score_bias_mode=score_bias_mode,
             score_bias_min_surprisal=float(
@@ -572,6 +576,7 @@ class QwenExoConfig:
             "response_compaction_max_history_tokens": self.response_compaction_max_history_tokens,
             "response_compaction_max_dropped_items": self.response_compaction_max_dropped_items,
             "response_compaction_max_output_tokens": self.response_compaction_max_output_tokens,
+            "response_compaction_timeout_seconds": self.response_compaction_timeout_seconds,
             "score_bias_mode": self.score_bias_mode,
             "score_bias_min_relevance": self.score_bias_min_relevance,
             "score_bias_relevance_margin": self.score_bias_relevance_margin,

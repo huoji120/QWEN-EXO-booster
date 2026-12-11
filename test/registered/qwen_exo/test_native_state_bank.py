@@ -402,6 +402,7 @@ def test_session_initial_gdn_refresh_keeps_previous_identity_bindable(tmp_path, 
 
     def selection(identity):
         return SimpleNamespace(
+            rid="request-" + identity[1],
             sampling_params=SimpleNamespace(
                 custom_params={
                     "qwen_exo_session_initial_gdn": {
@@ -439,8 +440,9 @@ def test_session_initial_gdn_refresh_keeps_previous_identity_bindable(tmp_path, 
     assert torch.all(mamba_pool.mamba_cache.temporal[:, 3] == 7)
     assert allocator.allocations == 2
 
-    # A third identity recycles the least recently used slot (the first one)
-    # instead of growing the reserve; the evicted identity reloads on demand.
+    # Completed copies release source ownership; only then may LRU recycle.
+    manager.release_session_initial_gdn(queued_request)
+    manager.release_session_initial_gdn(second_request)
     third_identity = ("e" * 64, "f" * 64)
     export(third_identity, 9)
     third_request = selection(third_identity)
@@ -449,6 +451,7 @@ def test_session_initial_gdn_refresh_keeps_previous_identity_bindable(tmp_path, 
     assert torch.all(mamba_pool.mamba_cache.temporal[:, 2] == 9)
     assert allocator.allocations == 2
     assert manager.reserved_mamba_slots() == 2
+    manager.release_session_initial_gdn(third_request)
 
     revived_request = selection(first_identity)
     assert manager.bind_session_initial_gdn(revived_request) is True
@@ -565,3 +568,118 @@ def test_session_initial_gdn_export_rejects_nonfinite_state_before_saving(tmp_pa
         tmp_path, source_digest="a" * 64, state_identity="b" * 64, rank=0,
     ).exists()
 
+
+def test_compaction_boundary_requires_target_consumed_length(tmp_path):
+    payload = _session_artifact(_session_state_layout(replay=False, ple=True))
+    payload.update(source="compaction_generation", consumed_tokens=9,
+                   pending_sampled_tokens=1, target_only=True)
+    path = _session_initial_gdn_path(tmp_path, source_digest="a" * 64, state_identity="b" * 64, rank=0)
+    _atomic_torch_save(payload, path)
+    kwargs = dict(source_digest="a" * 64, state_identity="b" * 64, world_size=1,
+                  model_fingerprint="session-model", expected_source="compaction_generation",
+                  expected_prompt_tokens=7)
+    assert validate_session_initial_gdn_artifacts(tmp_path, **kwargs)["completion_tokens"] == 3
+    payload["consumed_tokens"] = 10
+    _atomic_torch_save(payload, path)
+    with pytest.raises(NativeStateBankError):
+        validate_session_initial_gdn_artifacts(tmp_path, **kwargs)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_compaction_export_preserves_exact_recurrent_and_ple_boundary(tmp_path, rank):
+    manager = _session_validator_manager(replay=False, ple=True)
+    manager.root = tmp_path
+    manager.rank = rank
+    manager.world_size = 2
+    manager.exports = 0
+    votes = []
+    manager.consensus = lambda valid: votes.append(valid) or valid
+    manager.req_pool.translate_mamba_indices = lambda indices: indices
+    pool = manager.req_pool.mamba_pool
+    pool.mamba_cache.conv[0][:, 1].fill_(3)
+    pool.mamba_cache.temporal[:, 1].fill_(5)
+    pool._slot_siblings[0].conv_state[:, 1].fill_(7)
+    pool._slot_siblings[1].context[1].fill_(11)
+    export = {
+        "source_digest": "a" * 64, "state_identity": "b" * 64,
+        "source": "compaction_generation", "expected_prompt_tokens": 7,
+    }
+    req = SimpleNamespace(
+        sampling_params=SimpleNamespace(custom_params={
+            "qwen_exo_dflash": "target_only",
+            "qwen_exo_session_initial_gdn_export": export,
+        }),
+        mamba_pool_idx=torch.tensor(1), origin_input_ids=list(range(7)),
+        output_ids_through_stop=[8, 9, 10], kv_committed_len=9,
+    )
+    path = _session_initial_gdn_path(
+        tmp_path / "compaction", source_digest="a" * 64,
+        state_identity="b" * 64, rank=rank,
+    )
+    path.parent.mkdir(parents=True)
+    assert manager.maybe_export(req)
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    assert payload["rank"] == rank and payload["world_size"] == 2
+    assert payload["consumed_tokens"] == 9
+    assert payload["pending_sampled_tokens"] == 1
+    assert payload["target_only"] is True
+    conv, temporal, siblings = payload["mamba_state"]
+    assert torch.all(conv[0] == 3)
+    assert torch.all(temporal == 5)
+    assert torch.all(siblings[0] == 7)
+    assert torch.all(siblings[1] == 11)
+    assert votes == [True]
+    assert manager.exports == 1
+
+
+@pytest.mark.parametrize("consumed", [8, 10])
+def test_compaction_export_rejects_unexecuted_or_overlapped_boundary(tmp_path, consumed):
+    manager = _session_validator_manager(replay=False, ple=True)
+    manager.root = tmp_path
+    manager.rank = 0
+    manager.req_pool.translate_mamba_indices = lambda indices: indices
+    req = SimpleNamespace(
+        sampling_params=SimpleNamespace(custom_params={"qwen_exo_dflash": "target_only"}),
+        mamba_pool_idx=torch.tensor(1), origin_input_ids=list(range(7)),
+        output_ids_through_stop=[8, 9, 10], kv_committed_len=consumed,
+    )
+    with pytest.raises(NativeStateBankError, match="exact target-only consumed boundary"):
+        manager._export_session_initial_gdn(req, {
+            "source_digest": "a" * 64, "state_identity": "b" * 64,
+            "source": "compaction_generation", "expected_prompt_tokens": 7,
+        })
+    assert req.kv_committed_len == consumed
+    assert not (tmp_path / "compaction").exists()
+
+
+def test_cancelled_compaction_export_cannot_recreate_artifact_directory(tmp_path):
+    path = tmp_path / "deleted-owner" / "rank-0000.pt"
+    with pytest.raises((RuntimeError, OSError)):
+        _atomic_torch_save({"state": torch.zeros(1)}, path, create_parents=False)
+    assert not path.parent.exists()
+
+
+def test_leased_source_is_not_recycled_before_deferred_copy():
+    from collections import OrderedDict
+    source_a = torch.tensor([2], dtype=torch.int32)
+    source_b = torch.tensor([3], dtype=torch.int32)
+    manager = SimpleNamespace(session_gdn_sources=OrderedDict(a=source_a, b=source_b),
+        session_gdn_leases={"pending-a": "a", "pending-b": "b"},
+        consensus=lambda value: value)
+    allocator = SimpleNamespace(alloc=lambda count: torch.tensor([4], dtype=torch.int32))
+    allocated = NativeStateBankManager._reserve_session_initial_gdn_slot(manager, allocator)
+    assert allocated.tolist() == [4]
+    assert manager.session_gdn_sources["a"] is source_a
+    assert manager.session_gdn_sources["b"] is source_b
+
+
+def test_compaction_seed_cannot_overwrite_an_unmatched_prefill():
+    selection = {"source_digest": "a" * 64, "state_identity": "b" * 64,
+                 "cache_namespace": "owned"}
+    manager = SimpleNamespace(_session_initial_gdn_selection=lambda req: selection,
+        _ensure_session_initial_gdn_source=lambda req: True,
+        _session_initial_gdn_identity=lambda value: (value["source_digest"], value["state_identity"]),
+        session_gdn_sources={"b" * 64: torch.tensor([2])})
+    req = SimpleNamespace(extra_key="owned", prefix_indices=[1], mamba_cow_src_index=None)
+    with pytest.raises(NativeStateBankError, match="unmatched cached prefix"):
+        NativeStateBankManager._bind_session_initial_gdn(manager, req)

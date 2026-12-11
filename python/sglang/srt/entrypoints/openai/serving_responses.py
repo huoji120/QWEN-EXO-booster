@@ -439,6 +439,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         summary: str,
         memory_key_id: str | None = None,
         memory_scope: str = "shared",
+        compaction_owner: str = "keyless",
     ) -> ResponsesResponse:
         summary = str(summary).strip()
         if not summary:
@@ -471,6 +472,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         response._qwen_exo_memory_key_id = memory_key_id
         response._qwen_exo_memory_scope = memory_scope
+        response._qwen_exo_compaction_owner = compaction_owner
         async with self.response_store_lock:
             self.msg_store[response.id] = public_messages
             self.response_store[response.id] = response
@@ -944,6 +946,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             response_id=request.request_id,
                             memory_key_id=request._qwen_exo_memory_key_id,
                             memory_scope=request._qwen_exo_memory_scope,
+                            compaction_owner=request._qwen_exo_compaction_owner,
                         )
                         # Radix matching is exact-token, so shared heads (system
                         # prompt, tools, a forked subagent's inherited context)

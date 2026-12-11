@@ -323,7 +323,26 @@ DGX 改动同步到 SM120 时保留现有单卡优化，仅移植可移植的 pr
 
 `QWEN_EXO_NATIVE_LORA_MULTIPLIER` 控制原生 LoRA 的统一推理倍率，默认 `1.0`，只接受有限的 `0 < s <= 2`。主模型安装适配器前，将所有 Shared、Routed、QSA/GDN 的 FP32 B 张量复制并乘以 s；A、原始 adapter 文件和 alpha/r 元数据保持不变，报告中的 `inference_multiplier` 标明实际值。倍率在普通／融合路径及 CUDA Graph 打包前固定，必须重启生效，不能热改或沿用旧 KV/GDN 状态；draft 模型不安装该 adapter。数学上对应 s·(alpha/r)BA，但 FP32 B 缩放发生在 BF16 残差舍入前，不保证与舍入后乘 s 逐位相同。该参数不会自行恢复默认值；效果须另做同检查点对照，健康检查不代表质量提升。
 
-测试模型本身时，可在启动环境设置 `QWEN_EXO_MEMORY_ENABLED=0` 后重启，临时关闭服务端记忆工具、提示／人格／Cognition 注入、记忆 GDN 初始化、自动反思／摘要／dream 和压缩服务。默认 `1`；仅接受 `0`/`1`。该开关不关闭 QWEN-EXO 运行时、固定 LoRA、普通会话历史或正常前缀缓存，客户端工具仍可调用；管理接口和已有记忆文件保留。`/qwen-exo/status` 的 `memory_enabled` 与各服务状态反映实际生效值，持久化服务配置仍保留恢复时的偏好。改回 `1` 并重启即可恢复；开关不是热切换，A/B 测试请新开会话，客户端已发送的旧记忆文本不会被自动删除。
+测试模型本身时，可在启动环境设置 `QWEN_EXO_MEMORY_ENABLED=0` 后重启，临时关闭服务端记忆工具、提示／人格／Cognition注入、全局记忆GDN初始化和自动反思／摘要／dream。按会话显式调用的Responses压缩由独立的 `qwen_exo_response_compaction_mode` 控制，不随全局记忆开关关闭；其会话GDN种子不得访问其他会话的全局记忆。环境开关默认 `1`，仅接受 `0`/`1`；不关闭QWEN-EXO运行时、固定LoRA、普通历史、前缀缓存或客户端工具。管理接口和已有记忆文件保留，`/qwen-exo/status`报告实际状态；这不是热切换。
+
+#### OpenAI兼容压缩与会话GDN关联
+
+`POST /v1/responses/compact` 接收 `model`、`input`、可选 `instructions` 和 `previous_response_id`，返回标准 `id`、整数 `created_at`、`object: "response.compaction"`、`output` 和 `usage`。`output`保留裁剪窗口中的system/developer/user消息，末尾追加一个 `type: "compaction"`、含 `id` 与 `encrypted_content` 的不透明状态项。客户端不得解码、改写该载荷；它是服务端随机句柄，不是将张量或明文摘要塞入客户端。
+
+V2入口为普通 `POST /v1/responses`：在 `input` 最后一项添加 `{"type":"compaction_trigger"}`（可选字符串或null的 `id`）。只允许一个末尾触发项；它在普通推理分发前进入同一压缩流程，不作为模型历史、不被静默忽略。V2返回 `object: "response"`，`output`仅含一个真实压缩项；`stream: true` 时等待期间发送SSE保活注释，发布后按created/in_progress、output_item.added/done、completed发送事件，所有响应快照使用同一压缩ID。失败发送error事件，不伪造完成；取消会回收尚未交付的状态。客户端将保留的真实user窗口、原样压缩项及新消息组成续聊输入，不重发整份旧历史。V1接口及其完整替换窗口保持不变。
+
+256K配置使用历史预算262144、摘要输出上限16384、内部输出预算16384和1800秒任务期限。实际最终模板token IDs只编码一次，并检查提示词、完整输出预留、推测解码预留及调度器边界。放不下时按最早顺序删除完整历史组，保护所有system/developer与第一个user；工具调用和结果成组，未完成调用不伪造结果。受保护内容本身超限时返回明确错误，不隐式字符截断。摘要上限是token上限而非必须输出长度；摘要模型只读取裁剪后保留的历史，被删除的早期正文不会凭空进入新GDN状态。
+
+重复压缩还保护已验证的上一份摘要：不透明项通过调用方／模型／状态校验后，以服务端可信条目位置参与裁剪保护；`previous_response_id` 则只在服务端保存的历史前缀内匹配已验证摘要，兼容字符串和output_text内容列表。客户端追加文本或伪造 `<context_compaction>` 标记不能取得保护资格。摘要自身放不下时明确拒绝，不静默删除；普通续聊的摘要文本及缓存输入不增加包装。
+
+摘要任务通过target-only路径导出真实GDN recurrent、卷积及PLE兄弟状态，验证模型身份、布局、消费token边界和artifact后，才发布压缩项。后续请求在新prefill前继承该种子，摘要对应的KV/QSA重新构建；这是带历史条件的有损续聊，不是完整旧KV／位置状态的精确恢复，也不承诺效果必然提升。状态绑定实际认证调用方、会话、memory scope与模型；全局记忆关闭或private-only请求也可使用自己的压缩状态。
+
+压缩导出要求调度器在规划下一批次前，先处理含 `compaction_generation` 导出任务的待完成结果；结果同步后再判断终止并复制状态，避免重叠解码提前推进计数及GDN/卷积/PLE。普通请求和reflection导出保留原有重叠策略，严格消费边界校验不放宽。Sub4API管理端压缩探测采用上述V2协议，能识别 `response.output_item.done` 中的真实压缩项；其“2xx但没有compaction item”提示也可能源于上游流内错误，不能单凭该文案判定协议不支持。
+
+下一轮建议把返回的完整 `output` 原样作为 `/v1/responses` 的输入窗口并追加新user消息；同一运行进程也可用返回的compact ID作为 `previous_response_id`。不要同时重发旧完整历史和同一压缩项。随机句柄摘要与状态元数据私有持久化，支持同模型重启后的不透明窗口续聊；普通Responses消息存储仍有自己的生命周期。状态使用24小时空闲过期，合法续聊续期，并受16份／4GiB保留上限约束；跨key、模型变化、过期、丢失或篡改均失败关闭。单rank导出上限512MiB，活动源槽具有租约，不能被其他会话提前复用。关闭、取消或发布失败会清理未发布产物。
+
+本轮按操作者要求仅做静态检查与重启后的源码／配置／就绪核验，未运行测试、长历史压缩或GDN恢复生成探针；功能效果由操作者自测。
+
 
 `SGLANG_ENABLE_QSA_COMPACT_PREFILL=1` 启用小 query／长 NVFP4 prefix 的选中 KV 并集 staging；`SGLANG_ENABLE_QSA_DENSE_PREFILL=1` 启用完整因果选集下的 dense FlashAttention。不满足条件时保持原 sparse 路径，开关开启不代表每个请求都命中。当前 SM120 FA4 安装还需要 cp.async kernel 的 `use_tma_O=False`、256 维 Q/K/V 使用不超 99 KiB 的 tile，并关闭不兼容的 packed-GQA ragged epilogue。依赖修复位于安装环境的 `flash_attn/cute/flash_fwd.py` 与 `interface.py`，不在仓库源码树内；重新安装依赖后必须重新验证。GPU 检查应覆盖非单位 NVFP4 scale、host/GPU 混合 KV、prefix 因果边界和 compact scratch 复用；组件通过不等于端到端提速证明。
 

@@ -248,9 +248,9 @@ SERVICE_SETTINGS = (
         "qwen_exo_max_internal_tokens",
         "capacity",
         "内部任务预算",
-        "作用：每个请求允许内部任务消耗的 token 上限。反思记忆启用 Q×K 时先为查询探针预留 1 token，默认最多 3 次生成各使用 4095 token，累计仍不超过 12288。",
+        "作用：每个请求允许内部任务消耗的生成 token 上限，默认 16384，以覆盖一次 16K 压缩摘要；不是历史输入预算。反思记忆的累计重试输出仍须满足此上限。",
         "integer",
-        12288,
+        16384,
         minimum=128,
         maximum=65536,
         step=64,
@@ -757,11 +757,31 @@ SERVICE_SETTINGS = (
         "qwen_exo_response_compaction_mode",
         "compaction",
         "Responses 上下文压缩",
-        "作用：开启后，POST /v1/responses/compact 生成普通文本摘要，并复用上一轮已保存的 DeltaNet 状态与高惊奇度 K/V；关闭后端点拒绝请求。默认启用。",
+        "作用：显式 /v1/responses/compact 读取保留历史并生成摘要，按会话保存该压缩任务的 GDN/conv/PLE 状态，后续新压缩序列在预填充前使用该种子并重建 K/V 与 QSA；不等价于完整历史状态继承。独立于全局记忆开关，关闭时拒绝压缩请求。",
         "string",
         "active",
         choices=("off", "active"),
         choice_labels={"off": "关闭", "active": "开启"},
+    ),
+    _setting(
+        "qwen_exo_response_compaction_max_history_tokens", "compaction", "最终提示词上限",
+        "作用：最终聊天模板提示词的 token 上限，默认 262144；实际可用额度还要扣除完整 16384 输出、EAGLE 保留量与运行中调度限制。超限按最旧完整工具组丢弃，始终保留 system/developer 与首条 user。",
+        "integer", 262144, minimum=1024, maximum=262144, step=1024, unit="tokens",
+    ),
+    _setting(
+        "qwen_exo_response_compaction_max_dropped_items", "compaction", "历史丢弃条目上限",
+        "作用：为最终压缩提示词腾出空间时最多丢弃的旧条目数。调用及非相邻结果作为完整组计数，不拆分；受保护内容仍放不下则明确拒绝。",
+        "integer", 65536, minimum=0, maximum=65536, step=1, unit="items",
+    ),
+    _setting(
+        "qwen_exo_response_compaction_max_output_tokens", "compaction", "摘要输出预算",
+        "作用：一次压缩摘要的生成 token 上限，默认 16384；最终提示词必须预留全部额度，摘要必须正常结束。仅影响压缩，不改变普通回答上限。",
+        "integer", 16384, minimum=256, maximum=16384, step=256, unit="tokens",
+    ),
+    _setting(
+        "qwen_exo_response_compaction_timeout_seconds", "compaction", "压缩任务时限",
+        "作用：压缩内部任务的有限等待、预填充及生成时限，默认 1800 秒；超时或取消不会发布摘要状态。",
+        "number", 1800.0, minimum=1, maximum=1800, step=1, unit="seconds",
     ),
     # Trajectory activation training is experimental and hidden while
     # QWEN_EXO_EXPERIMENTAL_ACTIVATION_TRAINING is off.
@@ -919,6 +939,11 @@ def _migrate_persisted_values(raw_values: object) -> dict[str, Any]:
             "qwen_exo_response_compaction_mode",
         ):
             known[key] = "active"
+    # Older documents did not manage compaction budgets. Preserve their prior
+    # output reservation until an explicit update raises both budgets atomically;
+    # otherwise reading an existing 12288-token parent cap would fail validation.
+    if source and "qwen_exo_response_compaction_max_output_tokens" not in source:
+        known["qwen_exo_response_compaction_max_output_tokens"] = 2048
     return validate_values({**default_values(), **known})
 
 

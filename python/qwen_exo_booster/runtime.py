@@ -10,6 +10,8 @@ import logging
 import math
 import os
 import re
+import secrets
+import shutil
 import threading
 import time
 import zlib
@@ -428,7 +430,10 @@ class QwenExoRuntime:
         self.reasoning_planner: DynamicReasoningPlanner | None = None
         self.compaction_service: ResponseCompactionService | None = None
         self._compaction_summaries: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._max_compaction_summaries = 512
+        self._max_compaction_summaries = 16
+        self._compaction_pending: set[str] = set()
+        self._compaction_state_leases: dict[str, str] = {}
+        self._compaction_artifact_limit_bytes = 4 * 1024**3
         self._document_token_counts: OrderedDict[str, int] = OrderedDict()
         self._max_document_token_counts = 8192
         self._compaction_reflection_queue: asyncio.Queue[
@@ -1381,6 +1386,7 @@ class QwenExoRuntime:
                     and tokenizer is not None
                     and self.model_identity is not None
                 ):
+                    self._restore_compaction_states()
                     self.compaction_service = ResponseCompactionService(
                         self.internal_jobs,
                         tokenizer,
@@ -1389,6 +1395,7 @@ class QwenExoRuntime:
                         max_output_tokens=(
                             self.config.response_compaction_max_output_tokens
                         ),
+                        timeout_seconds=self.config.response_compaction_timeout_seconds,
                     )
                 if run_startup_warmup:
                     await self._run_startup_generation_warmup()
@@ -1553,6 +1560,7 @@ class QwenExoRuntime:
         memory_key_id: str | None = None,
         memory_scope: str | None = None,
         disabled: bool = False,
+        compaction_owner: str = "keyless",
     ) -> dict[str, Any] | None:
         """Return the initial GDN snapshot a request must start from.
 
@@ -1566,6 +1574,14 @@ class QwenExoRuntime:
         scope = _memory_scope_for_owner(memory_key_id, memory_scope)
         self._check_response_memory_scope(previous_response_id, memory_key_id, scope)
         self._check_response_memory_scope(response_id, memory_key_id, scope)
+        compact_selection = self._compaction_state_selection(
+            previous_response_id=previous_response_id, response_id=response_id,
+            memory_key_id=memory_key_id, memory_scope=scope, owner=compaction_owner,
+        )
+        if compact_selection is not None:
+            if disabled:
+                raise ResponseCompactionError("compaction_state_required", "A compacted conversation cannot discard its bound state")
+            return compact_selection
         if not self.config.memory_enabled:
             return None
         with self._session_initial_gdn_value_lock:
@@ -1694,6 +1710,7 @@ class QwenExoRuntime:
         compaction_envelope = self._verified_response_compaction_envelope(
             request.input, memory_key_id=_request_memory_key(request),
             memory_scope=_request_memory_scope(request),
+            owner=getattr(request, "_qwen_exo_compaction_owner", "keyless"),
         )
         compaction_context = (
             str(compaction_envelope["summary"])
@@ -1830,6 +1847,11 @@ class QwenExoRuntime:
         self._raise_if_cancelled(request.request_id)
         if previous_response_id:
             self._parent_response_ids[request.request_id] = str(previous_response_id)
+            self._compaction_state_selection(
+                previous_response_id=str(previous_response_id), response_id=str(request.request_id),
+                memory_key_id=_request_memory_key(request), memory_scope=_request_memory_scope(request),
+                owner=getattr(request, "_qwen_exo_compaction_owner", "keyless"),
+            )
         parent_record = (
             self.capsule_store.get(previous_response_id)
             if previous_response_id and self.capsules is not None
@@ -2173,6 +2195,133 @@ class QwenExoRuntime:
             source_token_count=source_token_count,
         )
 
+    def _compaction_artifact_directory(self, selection: dict[str, Any]) -> Path:
+        source = str(selection["source_digest"])
+        identity = str(selection["state_identity"])
+        if not re.fullmatch(r"[0-9a-f]{64}", source) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+            raise ResponseCompactionError("compaction_state_invalid", "Invalid server state identity")
+        return self.config.model_state_directory / "native-bank" / "compaction" / "session-initial-gdn" / source / identity
+
+    @staticmethod
+    def _remove_compaction_artifact(directory: Path) -> None:
+        shutil.rmtree(directory, ignore_errors=True)
+        try:
+            directory.parent.rmdir()
+        except OSError:
+            pass
+
+    def _persist_compaction_record(self, record: dict[str, Any]) -> None:
+        directory = self._compaction_artifact_directory(record["selection"])
+        directory.chmod(0o700)
+        payload = {key: value for key, value in record.items() if key != "artifacts"}
+        payload["artifacts"] = [(path.name, size, modified) for path, size, modified in record["artifacts"]]
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > 2 * 1024**2:
+            raise ResponseCompactionError("compaction_metadata_overflow", "Compaction metadata exceeds its bound")
+        temporary = directory / "metadata.tmp"
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encoded)
+            os.replace(temporary, directory / "metadata.json")
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _restore_compaction_states(self) -> None:
+        root = self.config.model_state_directory / "native-bank" / "compaction" / "session-initial-gdn"
+        retained_bytes = 0
+        for directory in root.glob("*/*"):
+            if not directory.is_dir():
+                continue
+            try:
+                metadata = directory / "metadata.json"
+                if metadata.stat().st_size > 2 * 1024**2:
+                    raise ValueError("oversized metadata")
+                record = json.loads(metadata.read_text(encoding="utf-8"))
+                selection = record["selection"]
+                if (self._compaction_artifact_directory(selection) != directory
+                        or record["model_fingerprint"] != self.model_identity.fingerprint
+                        or float(record["expires_at"]) <= time.time()
+                        or not re.fullmatch(r"[0-9a-f]{64}", record["opaque_digest"])
+                        or len(self._compaction_summaries) >= self._max_compaction_summaries):
+                    raise ValueError("stale metadata")
+                artifacts = record["artifacts"]
+                if len(artifacts) != self.config.tp_size:
+                    raise ValueError("stale topology")
+                restored = []
+                for rank, (name, size, modified) in enumerate(artifacts):
+                    if name != f"rank-{rank:04d}.pt":
+                        raise ValueError("invalid rank filename")
+                    path = directory / name
+                    stat = path.stat()
+                    if (stat.st_size, stat.st_mtime_ns) != (size, modified):
+                        raise ValueError("changed artifact")
+                    restored.append((path, size, modified))
+                artifact_bytes = sum(row[1] for row in restored)
+                if retained_bytes + artifact_bytes > self._compaction_artifact_limit_bytes:
+                    raise ValueError("artifact limit")
+                record["artifacts"] = restored
+                self._compaction_summaries[selection["compaction_id"]] = record
+                retained_bytes += artifact_bytes
+            except (OSError, ValueError, KeyError, TypeError):
+                self._remove_compaction_artifact(directory)
+
+    def discard_compaction_response(self, response_id: str) -> None:
+        if response_id in self._compaction_state_leases.values():
+            raise RuntimeError("Cannot discard a compaction used by pending work")
+        record = self._compaction_summaries.pop(response_id, None)
+        if record is not None:
+            self._remove_compaction_artifact(self._compaction_artifact_directory(record["selection"]))
+
+    def _prune_compaction_states(self) -> None:
+        leased = set(self._compaction_state_leases.values())
+        now = time.time()
+        for response_id, record in tuple(self._compaction_summaries.items()):
+            if record.get("expires_at", 0) <= now and response_id not in leased:
+                self._compaction_summaries.pop(response_id)
+                self._remove_compaction_artifact(self._compaction_artifact_directory(record["selection"]))
+
+    def _checked_compaction_record(self, response_id: str, memory_key_id: str | None, memory_scope: str, owner: str = "keyless") -> dict[str, Any]:
+        self._prune_compaction_states()
+        record = self._compaction_summaries.get(response_id)
+        if record is None or record.get("expires_at", 0) <= time.time():
+            raise ResponseCompactionError("compaction_state_expired", "Compaction state is missing or expired; resend original history")
+        if (record.get("memory_key_id"), record.get("memory_scope")) != (memory_key_id, memory_scope):
+            raise MemoryScopeError("Compaction belongs to a different memory scope")
+        if record.get("owner") != owner:
+            raise MemoryScopeError("Compaction belongs to another authenticated API key")
+        if record["model_fingerprint"] != str(self.model_identity.fingerprint):
+            raise ResponseCompactionError("compaction_model_mismatch", "Compaction state belongs to another model")
+        for path, size, modified in record["artifacts"]:
+            try:
+                stat = path.stat()
+            except OSError as exc:
+                raise ResponseCompactionError("compaction_state_missing", "Compaction state artifact is unavailable") from exc
+            if (stat.st_size, stat.st_mtime_ns) != (size, modified):
+                raise ResponseCompactionError("compaction_state_changed", "Compaction state artifact changed")
+        record["expires_at"] = time.time() + 24 * 3600
+        self._persist_compaction_record(record)
+        self._compaction_summaries.move_to_end(response_id)
+        return record
+
+    def _compaction_state_selection(self, *, previous_response_id: str | None, response_id: str | None, memory_key_id: str | None, memory_scope: str, owner: str = "keyless") -> dict[str, Any] | None:
+        pins = self._session_initial_gdn_pins
+        pinned = pins.get(str(response_id)) or pins.get(str(previous_response_id)) or {}
+        compact_id = pinned.get("compaction_id")
+        if not compact_id and str(previous_response_id or "").startswith("resp_compact_"):
+            compact_id = str(previous_response_id)
+        if not compact_id:
+            return None
+        record = self._checked_compaction_record(str(compact_id), memory_key_id, memory_scope, owner)
+        selection = dict(record["selection"])
+        if response_id:
+            pins[str(response_id)] = selection
+            pins.move_to_end(str(response_id))
+            while len(pins) > _SESSION_INITIAL_GDN_MAX_PINS:
+                pins.popitem(last=False)
+            self._compaction_state_leases[str(response_id)] = str(compact_id)
+        return selection
+
     def compaction_replay_payload(
         self, response_id: str
     ) -> tuple[list[dict[str, Any]], str]:
@@ -2187,248 +2336,132 @@ class QwenExoRuntime:
     @retained_source_producer
     async def compact_responses(self, request: Any) -> dict[str, Any]:
         if self.config.response_compaction_mode == "off":
-            raise ResponseCompactionError(
-                "compaction_disabled", "QWEN-EXO response compaction is disabled"
-            )
-        if self.compaction_service is None:
-            raise ResponseCompactionError(
-                "compaction_unavailable", "Response compaction service is unavailable"
-            )
-        tokenizer = getattr(self.tokenizer_manager, "tokenizer", None)
-        if tokenizer is None:
-            raise ResponseCompactionError(
-                "compaction_unavailable", "Tokenizer is unavailable for compaction"
-            )
-        compact_id = str(getattr(request, "request_id", "") or "")
-        if not compact_id:
-            compact_id = "resp_compact_" + stable_digest(time.time_ns())[:32]
-        previous_response_id = getattr(request, "previous_response_id", None)
-        original_items = self._compaction_items(getattr(request, "input", None))
+            raise ResponseCompactionError("compaction_disabled", "Response compaction is disabled")
+        service = self.compaction_service
+        if service is None:
+            raise ResponseCompactionError("compaction_unavailable", "Response compaction is unavailable")
         memory_key_id = _request_memory_key(request)
         memory_scope = _request_memory_scope(request)
-        self._check_response_memory_scope(compact_id, memory_key_id, memory_scope)
-        self._check_response_memory_scope(previous_response_id, memory_key_id, memory_scope)
-        previous_envelope = self._verified_response_compaction_envelope(
-            original_items, memory_key_id=memory_key_id, memory_scope=memory_scope
-        )
-        if previous_envelope is not None:
-            original_items = self._compaction_items(
-                self._normalize_response_compaction_input(
-                    original_items, previous_envelope
+        owner = getattr(request, "_qwen_exo_compaction_owner", "keyless")
+        items = self._compaction_items(request.input)
+        envelope = self._verified_response_compaction_envelope(items, memory_key_id=memory_key_id, memory_scope=memory_scope, owner=owner)
+        previous = getattr(request, "previous_response_id", None)
+        protected_item_indices = ()
+        if envelope is not None:
+            if previous and previous != envelope["response_id"]:
+                raise ResponseCompactionError("compaction_lineage_mismatch", "Compaction lineage does not match")
+            previous = envelope["response_id"]
+            protected_item_indices = tuple(
+                index for index, item in enumerate(items)
+                if item.get("type") in {"compaction", "reasoning"}
+                and item.get("encrypted_content") == envelope["opaque"]
+            )
+            items = self._normalize_response_compaction_input(items, envelope)
+        if not items:
+            raise ResponseCompactionError("compaction_invalid_input", "Full retained history is required")
+        # One bounded host tensor export at a time, independently of memory enable.
+        async with self._session_initial_gdn_refresh_lock:
+            self._prune_compaction_states()
+            history_length = getattr(request, "_qwen_exo_compaction_history_length", 0)
+            if history_length:
+                # Only HTTP's authenticated server-owned replay prefix is
+                # eligible; appended client messages cannot claim this status.
+                inherited_history = self._compaction_state_selection(
+                    previous_response_id=previous, response_id=None,
+                    memory_key_id=memory_key_id, memory_scope=memory_scope, owner=owner,
                 )
+                if inherited_history is not None:
+                    summary = self._compaction_summaries[inherited_history["compaction_id"]]["summary"]
+                    protected_item_indices = tuple(
+                        index for index, item in enumerate(items[:history_length])
+                        if item.get("role") == "assistant"
+                        and request_text.response_item_text(item.get("content")) == summary
+                    )
+                    if not protected_item_indices:
+                        raise ResponseCompactionError("compaction_state_invalid", "Verified summary is missing from retained server history")
+            protected = self._session_initial_gdn_pins.get(str(previous), {}).get("compaction_id", previous)
+            reserve_bytes = (513 * 1024**2) * self.config.tp_size
+            while (len(self._compaction_summaries) >= self._max_compaction_summaries or
+                    sum(sum(row[1] for row in record["artifacts"]) for record in self._compaction_summaries.values()) + reserve_bytes > self._compaction_artifact_limit_bytes):
+                evictable = next((key for key in self._compaction_summaries
+                    if key != protected and key not in self._compaction_state_leases.values()), None)
+                if evictable is None:
+                    raise ResponseCompactionError("compaction_capacity", "Compaction state retention is full of leased states")
+                self.discard_compaction_response(evictable)
+            request_id = str(request.request_id)
+            memory = {"source": "compaction_generation_read_retained_history", "inherited_seed": bool(previous and (str(previous).startswith("resp_compact_") or self._session_initial_gdn_pins.get(str(previous), {}).get("compaction_id")))}
+            manager = self.tokenizer_manager
+            prepared = service.prepare_source(
+                items, memory=memory, instructions=getattr(request, "instructions", None),
+                protected_item_indices=protected_item_indices,
+                max_history_tokens=self.config.response_compaction_max_history_tokens,
+                max_dropped_items=self.config.response_compaction_max_dropped_items,
+                context_length=min(self.config.context_length, int(getattr(manager, "context_len", self.config.context_length))),
+                reserved_tokens=int(getattr(manager, "num_reserved_tokens", 0) or 0),
+                max_req_input_len=getattr(manager, "max_req_input_len", None),
+                max_req_len=getattr(manager, "max_req_len", None),
+                max_total_num_tokens=getattr(manager, "max_total_num_tokens", None),
+                page_size=int(getattr(getattr(manager, "server_args", None), "page_size", 1) or 1),
             )
-        if (
-            previous_response_id
-            and previous_envelope is not None
-            and str(previous_response_id) != str(previous_envelope["response_id"])
-        ):
-            raise ResponseCompactionError(
-                "compaction_lineage_mismatch",
-                "previous_response_id does not match verified compaction lineage",
-            )
-        lineage_previous_response_id = previous_response_id or (
-            str(previous_envelope["response_id"])
-            if previous_envelope is not None
-            else None
-        )
-        if not original_items and lineage_previous_response_id:
-            previous_summary = self._compaction_summaries.get(
-                str(lineage_previous_response_id), {}
-            )
-            summary_text = str(previous_summary.get("summary") or "")
-            if not summary_text:
-                summary_text = str(
-                    self._request_outputs.get(str(lineage_previous_response_id), "")
-                ).strip()
-            original_task = str(
-                self._original_tasks.get(str(lineage_previous_response_id), "")
-            ).strip()
-            if summary_text or original_task:
-                original_items = [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": original_task or "Continue the previous task.",
-                    },
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": summary_text,
-                    },
-                ]
-        if not original_items:
-            raise ResponseCompactionError(
-                "compaction_invalid_input", "Response compaction input cannot be empty"
-            )
-        kept_items, dropped_items, source_text = self._prepare_compaction_source(
-            original_items, tokenizer
-        )
-        source_digest = stable_digest(
-            "response-compaction-source-v1",
-            compact_id,
-            memory_key_id or "shared",
-            memory_scope,
-            json.dumps(kept_items, ensure_ascii=False, sort_keys=True, default=str),
-            json.dumps(dropped_items, ensure_ascii=False, sort_keys=True, default=str),
-        )
-        response_id = "resp_compact_" + source_digest[:32]
-        tool_events = self._response_tool_events(original_items)
-        call_ids = tuple(
-            str(tool_call.get("call_id"))
-            for tool_call, _observation in tool_events
-            if tool_call.get("call_id")
-        )
-        canonical_identity = (
-            self._canonical_response_identity(request, input_value=original_items)
-            if lineage_previous_response_id is None
-            else None
-        )
-        conversation_key = self._response_conversation_key(
-            request_id=response_id,
-            previous_response_id=(
-                str(lineage_previous_response_id)
-                if lineage_previous_response_id
-                else None
-            ),
-            request=request,
-            canonical_identity=canonical_identity,
-            call_ids=call_ids,
-        )
-        if lineage_previous_response_id:
-            finalization = getattr(self, "_finalize_tasks", {}).get(
-                str(lineage_previous_response_id)
-            )
-            if finalization is not None:
-                await asyncio.shield(finalization)
-        compaction_original_task = str(
-            getattr(self, "_original_tasks", {}).get(
-                str(lineage_previous_response_id), ""
-            )
-            if lineage_previous_response_id
-            else getattr(self, "_original_tasks_by_association", {}).get(
-                conversation_key, ""
-            )
-        ).strip()
-        if not compaction_original_task:
-            compaction_original_task = (
-                canonical_identity.original_task
-                if canonical_identity is not None
-                else request_text.first_user_text(original_items)
-                or request_text.latest_user_text(original_items)
-            )
-        if canonical_identity is not None:
-            associated_tasks = getattr(self, "_original_tasks_by_association", None)
-            if associated_tasks is None:
-                associated_tasks = OrderedDict()
-                self._original_tasks_by_association = associated_tasks
-            associated_tasks[conversation_key] = canonical_identity.original_task
-            associated_tasks.move_to_end(conversation_key)
-            max_records = int(
-                getattr(getattr(self, "capsule_store", None), "max_records", 512)
-            )
-            while len(associated_tasks) > max_records:
-                associated_tasks.popitem(last=False)
-        checkpoint = self._build_compaction_reflection_checkpoint(
-            response_id=response_id,
-            previous_response_id=(
-                str(lineage_previous_response_id)
-                if lineage_previous_response_id
-                else None
-            ),
-            conversation_key=conversation_key,
-            original_items=original_items,
-            tokenizer=tokenizer,
-        )
-        memory_payload = self._compaction_memory_payload()
-        summary = await self.compaction_service.summarize(
-            parent_request_id=compact_id,
-            source_digest=source_digest,
-            source_text=source_text,
-            memory=memory_payload,
-            dropped_items=dropped_items,
-        )
-        encrypted_content = summary.encrypted_content(
-            response_id=response_id,
-            memory=memory_payload,
-            model_fingerprint=getattr(
-                self.compaction_service, "model_fingerprint", None
-            ),
-        )
-        user_items = self._compaction_user_items(original_items)
-        output_items = [
-            *user_items,
-            {
-                "id": "cmp_" + source_digest[:24],
-                "type": "compaction",
-                "encrypted_content": encrypted_content,
-            },
-        ]
-        self._compaction_summaries[response_id] = {
-            "memory_key_id": memory_key_id,
-            "memory_scope": memory_scope,
-            "summary": summary.summary,
-            "source_digest": source_digest,
-            "memory": memory_payload,
-            "dropped_items": len(dropped_items),
-            "user_items": [dict(item) for item in user_items],
-            "model_fingerprint": getattr(
-                self.compaction_service, "model_fingerprint", None
-            ),
-        }
-        self._compaction_summaries.move_to_end(response_id)
-        while len(self._compaction_summaries) > self._max_compaction_summaries:
-            self._compaction_summaries.popitem(last=False)
-        if compaction_original_task:
-            original_tasks = getattr(self, "_original_tasks", None)
-            if original_tasks is None:
-                original_tasks = OrderedDict()
-                self._original_tasks = original_tasks
-            original_tasks[response_id] = compaction_original_task
-            original_tasks.move_to_end(response_id)
-            max_original_tasks = int(
-                getattr(getattr(self, "capsule_store", None), "max_records", 512)
-            )
-            while len(original_tasks) > max_original_tasks:
-                original_tasks.popitem(last=False)
-        checkpoint_queued = await self._enqueue_compaction_reflection_checkpoint(
-            checkpoint
-        )
-        self.telemetry.emit(
-            compact_id,
-            "response_compaction.published",
-            {
-                "model_fingerprint": getattr(
-                    self.compaction_service, "model_fingerprint", None
-                ),
-                "response_id": response_id,
-                "source_digest": source_digest,
-                "native_state_source": "unavailable",
-                "summary_digest": stable_digest(summary.summary),
-                "input_tokens": summary.input_tokens,
-                "output_tokens": summary.output_tokens,
-                "reasoning_tokens": summary.reasoning_tokens,
-                "dropped_item_count": len(dropped_items),
-                "native_state_active": bool(
-                    (memory_payload.get("native_prefix_restore") or {}).get("active")
-                ),
-                "reflection_checkpoint_queued": checkpoint_queued,
-                "hot_updated": self.config.response_compaction_mode == "active",
-                "restart_required": False,
-            },
-        )
-        return {
-            "id": response_id,
-            "object": "response.compaction",
-            "created_at": int(time.time()),
-            "output": output_items,
-            "usage": {
-                "input_tokens": summary.input_tokens,
-                "input_tokens_details": {"cached_tokens": 0},
-                "output_tokens": summary.output_tokens,
-                "output_tokens_details": {"reasoning_tokens": summary.reasoning_tokens},
-                "total_tokens": summary.input_tokens + summary.output_tokens,
-            },
-        }
+            source_digest = prepared.source_digest
+            state_identity = stable_digest("compaction-state-v1", source_digest, owner, memory_scope, self.model_identity.fingerprint, secrets.token_hex(16))
+            response_id = "resp_compact_" + state_identity[:32]
+            selection = self._session_initial_gdn_selection_for({"source_digest": source_digest, "state_identity": state_identity})
+            selection.update(scope="conversation", compaction_id=response_id, memory_key_id=memory_key_id, memory_scope=memory_scope, owner=owner)
+            artifact_directory = self._compaction_artifact_directory(selection)
+            self._compaction_pending.add(response_id)
+            published = False
+            try:
+                artifact_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+                inherited = self._compaction_state_selection(previous_response_id=previous, response_id=request_id, memory_key_id=memory_key_id, memory_scope=memory_scope, owner=owner)
+                custom = {"qwen_exo_dflash": "target_only", "qwen_exo_dflash_think_phase": False,
+                    "qwen_exo_session_initial_gdn_export": {"source_digest": source_digest, "state_identity": state_identity,
+                        "source": "compaction_generation", "expected_prompt_tokens": len(prepared.prompt_token_ids)}}
+                job_namespace = "qwen-exo:v1:response-compaction:" + state_identity
+                if inherited is not None:
+                    custom["qwen_exo_session_initial_gdn"] = {**inherited, "cache_namespace": job_namespace}
+                summary = await service.summarize(parent_request_id=request_id, prepared=prepared, memory=memory,
+                    native_export_custom_params=custom, native_export_extra_key=job_namespace)
+                from qwen_exo_booster.native_state_bank import validate_session_initial_gdn_artifacts
+                stats = validate_session_initial_gdn_artifacts(self.config.model_state_directory / "native-bank" / "compaction",
+                    source_digest=source_digest, state_identity=state_identity, world_size=self.config.tp_size,
+                    model_fingerprint=self.model_identity.fingerprint, expected_source="compaction_generation",
+                    expected_prompt_tokens=len(prepared.prompt_token_ids))
+                artifacts = []
+                for rank in range(self.config.tp_size):
+                    path = artifact_directory / f"rank-{rank:04d}.pt"
+                    stat = path.stat()
+                    artifacts.append((path, stat.st_size, stat.st_mtime_ns))
+                retained_bytes = sum(sum(row[1] for row in record["artifacts"]) for record in self._compaction_summaries.values())
+                if retained_bytes + sum(row[1] for row in artifacts) > self._compaction_artifact_limit_bytes:
+                    raise ResponseCompactionError("compaction_capacity", "Compaction artifact byte limit exceeded")
+                replay_items = service.output_items(prepared, summary.summary)
+                opaque = "qwen-exo-state-v2." + secrets.token_urlsafe(32)
+                output = [*replay_items, {"type": "compaction", "id": "cmp_" + state_identity[:24], "encrypted_content": opaque}]
+                record = {
+                    "memory_key_id": memory_key_id, "memory_scope": memory_scope, "owner": owner,
+                    "summary": summary.summary, "source_digest": source_digest, "selection": selection,
+                    "user_items": replay_items, "model_fingerprint": self.model_identity.fingerprint,
+                    "opaque_digest": hashlib.sha256(opaque.encode("ascii")).hexdigest(), "expires_at": time.time() + 24 * 3600, "artifacts": artifacts,
+                    "source": memory["source"], "boundary": stats}
+                self._persist_compaction_record(record)
+                self._compaction_summaries[response_id] = record
+                published = True
+                self.telemetry.emit(request_id, "response_compaction.published", {
+                    "response_id": response_id, "source_digest": source_digest, "native_state_source": memory["source"],
+                    "native_state_active": True, "restoration": "recurrent_conv_ple_seed_before_new_prefill",
+                    "input_tokens": summary.input_tokens, "output_tokens": summary.output_tokens,
+                    "dropped_item_count": len(prepared.dropped_items)})
+                return {"id": response_id, "object": "response.compaction", "created_at": int(time.time()), "output": output,
+                    "usage": {"input_tokens": summary.input_tokens, "input_tokens_details": {"cached_tokens": 0},
+                        "output_tokens": summary.output_tokens, "output_tokens_details": {"reasoning_tokens": summary.reasoning_tokens},
+                        "total_tokens": summary.input_tokens + summary.output_tokens}}
+            finally:
+                self._compaction_pending.discard(response_id)
+                self._compaction_state_leases.pop(request_id, None)
+                self._session_initial_gdn_pins.pop(request_id, None)
+                if not published:
+                    self._remove_compaction_artifact(artifact_directory)
 
     @staticmethod
     def _compaction_items(value: Any) -> list[dict[str, Any]]:
@@ -2446,101 +2479,6 @@ class QwenExoRuntime:
             if isinstance(raw, dict):
                 rows.append(dict(raw))
         return rows
-
-    @staticmethod
-    def _compaction_user_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        users = []
-        for item in items:
-            if str(item.get("role") or "") == "user":
-                users.append(dict(item))
-            elif (
-                str(item.get("type") or "") == "message"
-                and str(item.get("role") or "") == "user"
-            ):
-                users.append(dict(item))
-        return users
-
-    def _prepare_compaction_source(
-        self, items: list[dict[str, Any]], tokenizer: Any
-    ) -> tuple[list[dict[str, Any]], tuple[dict[str, Any], ...], str]:
-        kept = [dict(item) for item in items]
-        dropped: list[dict[str, Any]] = []
-        max_tokens = self.config.response_compaction_max_history_tokens
-        max_dropped = self.config.response_compaction_max_dropped_items
-        while True:
-            source_text = request_text.trajectory_context(
-                kept, max_chars=max_tokens * 4
-            )
-            if not source_text:
-                source_text = json.dumps(
-                    kept, ensure_ascii=False, default=str, separators=(",", ":")
-                )
-            token_count = len(tokenizer.encode(source_text, add_special_tokens=False))
-            if token_count <= max_tokens:
-                return kept, tuple(dropped), source_text
-            if len(dropped) >= max_dropped:
-                raise ResponseCompactionError(
-                    "compaction_context_overflow",
-                    "Response compaction could not fit the history after dropping "
-                    f"{len(dropped)} items; increase the history budget or drop limit.",
-                )
-            index = next(
-                (
-                    index
-                    for index, item in enumerate(kept)
-                    if self._compaction_droppable(item)
-                ),
-                None,
-            )
-            if index is None:
-                raise ResponseCompactionError(
-                    "compaction_context_overflow",
-                    "Response compaction has no safe tool/reasoning item left to drop.",
-                )
-            dropped.append(self._bounded_compaction_item(kept.pop(index)))
-
-    @staticmethod
-    def _bounded_compaction_item(item: dict[str, Any]) -> dict[str, Any]:
-        encoded = json.dumps(
-            item, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":")
-        )
-        if len(encoded) <= 2048:
-            return dict(item)
-        return {
-            "type": item.get("type"),
-            "role": item.get("role"),
-            "excerpt": encoded[:2048],
-            "truncated": True,
-            "digest": stable_digest("response-compaction-dropped-item-v1", encoded),
-        }
-
-    @staticmethod
-    def _compaction_droppable(item: dict[str, Any]) -> bool:
-        item_type = str(item.get("type") or "")
-        role = str(item.get("role") or "")
-        return (
-            item_type
-            in {
-                "function_call_output",
-                "computer_call_output",
-                "reasoning",
-                "output_text",
-                "function_call",
-                "computer_call",
-            }
-            or role == "assistant"
-        )
-
-    @staticmethod
-    def _compaction_memory_payload() -> dict[str, Any]:
-        # Retrieved memory no longer rides in the prompt (memory tools serve it).
-        return {
-            "status": "unavailable",
-            "selected_document_ids": [],
-            "selected_lanes": [],
-            "native_prefix_restore": None,
-            "hybrid_restoration_mode": None,
-        }
 
     def _raise_if_cancelled(self, request_id: str) -> None:
         if request_id in self._cancelled_request_ids:
@@ -4010,100 +3948,37 @@ class QwenExoRuntime:
         self.telemetry.emit(request_id, event_type, payload)
 
     @staticmethod
-    def _response_compaction_envelope(value: Any) -> dict[str, Any] | None:
-        if not isinstance(value, list):
+    def _compaction_carriers(value: Any) -> list[dict[str, Any]]:
+        rows = QwenExoRuntime._compaction_items(value)
+        return [row for row in rows if row.get("type") == "compaction" or (
+            row.get("type") == "reasoning" and row.get("encrypted_content"))]
+
+    def _verified_response_compaction_envelope(self, value: Any, *, memory_key_id: str | None = None,
+            memory_scope: str | None = None, owner: str = "keyless") -> dict[str, Any] | None:
+        carriers = self._compaction_carriers(value)
+        if not carriers:
             return None
-        for raw_item in reversed(value):
-            item = (
-                raw_item.model_dump(exclude_none=True)
-                if hasattr(raw_item, "model_dump")
-                else raw_item
-            )
-            if not isinstance(item, dict) or item.get("type") != "compaction":
-                continue
-            encoded = str(item.get("encrypted_content") or "")
-            if not encoded.startswith("qwen-exo-v1."):
-                continue
-            try:
-                payload = json.loads(
-                    base64.urlsafe_b64decode(encoded.split(".", 1)[1]).decode("utf-8")
-                )
-            except (ValueError, TypeError, json.JSONDecodeError, UnicodeError):
-                continue
-            if payload.get("schema") != "qwen-exo-response-compaction-v1":
-                continue
-            if not all(
-                isinstance(payload.get(key), str) and payload[key].strip()
-                for key in ("response_id", "source_digest", "summary")
-            ):
-                continue
-            return payload
-        return None
+        if len(carriers) != 1:
+            raise ResponseCompactionError("compaction_invalid_carrier", "Exactly one compaction carrier is permitted")
+        opaque = carriers[0].get("encrypted_content")
+        if not isinstance(opaque, str) or not re.fullmatch(r"qwen-exo-state-v2\.[A-Za-z0-9_-]{43}", opaque):
+            raise ResponseCompactionError("compaction_invalid_carrier", "Invalid compaction carrier")
+        for response_id, candidate in self._compaction_summaries.items():
+            if secrets.compare_digest(candidate.get("opaque_digest", ""), hashlib.sha256(opaque.encode("ascii")).hexdigest()):
+                record = self._checked_compaction_record(response_id, memory_key_id,
+                    _memory_scope_for_owner(memory_key_id, memory_scope), owner)
+                return {"response_id": response_id, "source_digest": record["source_digest"],
+                    "summary": record["summary"], "opaque": opaque}
+        raise ResponseCompactionError("compaction_state_expired", "Compaction carrier is unknown, expired, or tampered")
 
     @classmethod
-    def _response_compaction_context(cls, value: Any) -> str:
-        payload = cls._response_compaction_envelope(value)
-        return str(payload.get("summary") or "").strip() if payload else ""
-
-    def _verified_response_compaction_envelope(
-        self, value: Any, *, memory_key_id: str | None = None,
-        memory_scope: str | None = None,
-    ) -> dict[str, Any] | None:
-        payload = self._response_compaction_envelope(value)
-        if payload is None:
-            return None
-        record = self._compaction_summaries.get(str(payload["response_id"]))
-        if record is None:
-            return None
-        scope = _memory_scope_for_owner(memory_key_id, memory_scope)
-        owner = record.get("memory_key_id")
-        retained_scope = _memory_scope_for_owner(owner, record.get("memory_scope"))
-        if (owner, retained_scope) != (memory_key_id, scope):
-            raise MemoryScopeError("Compaction belongs to a different memory scope")
-        if (
-            str(record.get("source_digest") or "") != payload["source_digest"]
-            or str(record.get("summary") or "") != payload["summary"]
-        ):
-            return None
-        expected_fingerprint = str(record.get("model_fingerprint") or "")
-        payload_fingerprint = str(payload.get("model_fingerprint") or "")
-        if expected_fingerprint and payload_fingerprint != expected_fingerprint:
-            return None
-        return payload
-
-    @classmethod
-    def _normalize_response_compaction_input(
-        cls, value: Any, payload: dict[str, Any]
-    ) -> Any:
-        if not isinstance(value, list):
-            return value
-        normalized: list[Any] = []
-        for raw_item in value:
-            item = (
-                raw_item.model_dump(exclude_none=True)
-                if hasattr(raw_item, "model_dump")
-                else raw_item
-            )
-            if isinstance(item, dict) and item.get("type") == "compaction":
-                candidate = cls._response_compaction_envelope([item])
-                if (
-                    candidate is not None
-                    and candidate["response_id"] == payload["response_id"]
-                    and candidate["source_digest"] == payload["source_digest"]
-                ):
-                    normalized.append(
-                        {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": (
-                                "<context_compaction>\n"
-                                + str(payload["summary"]).strip()
-                                + "\n</context_compaction>"
-                            ),
-                        }
-                    )
-                    continue
-            normalized.append(dict(item) if isinstance(item, dict) else item)
+    def _normalize_response_compaction_input(cls, value: Any, payload: dict[str, Any]) -> Any:
+        normalized = []
+        for item in cls._compaction_items(value):
+            if item.get("encrypted_content") == payload["opaque"] and item.get("type") in {"reasoning", "compaction"}:
+                normalized.append({"type": "message", "role": "assistant", "content": payload["summary"]})
+            else:
+                normalized.append(item)
         return normalized
 
     @staticmethod
@@ -5605,6 +5480,7 @@ class QwenExoRuntime:
                     {"error_type": type(exc).__name__},
                 )
         finally:
+            self._compaction_state_leases.pop(request_id, None)
             self._capsule_tasks.pop(request_id, None)
             self._request_questions.pop(request_id, None)
             self._foreground_last_activity = time.monotonic()
@@ -5654,6 +5530,7 @@ class QwenExoRuntime:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.internal_jobs.finish_parent(request_id)
+        self._compaction_state_leases.pop(request_id, None)
         self._request_questions.pop(request_id, None)
         self._foreground_last_activity = time.monotonic()
         self._request_outputs.pop(request_id, None)
