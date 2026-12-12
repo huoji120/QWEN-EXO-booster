@@ -144,6 +144,9 @@ class TestDFlashPriorityYield(CustomTestCase):
         req.retracted_stain = False
         req.inflight_middle_chunks = 0
         req.req_pool_idx = None
+        req.session = None
+        req.session_id = None
+        req.to_finish = None
         req.needs_host_load_back.return_value = False
 
         def set_extend_range(start, end):
@@ -762,6 +765,327 @@ class TestDFlashPriorityYield(CustomTestCase):
         self.assertEqual(len(scheduler.result_queue), 1)
         scheduler.get_new_batch_prefill.assert_not_called()
 
+    def _single_device_qwen4_scheduler(self, algorithm, *, decoding=False):
+        scheduler, owner, decoder, pool = self._qwen4_chunk_decode_scheduler(
+            decoding=decoding, decode_turns=8
+        )
+        scheduler.spec_algorithm = algorithm
+        scheduler.running_batch.spec_algorithm = algorithm
+        scheduler.ps = SimpleNamespace(
+            tp_size=1, pp_size=1, dp_size=1, attn_cp_size=1,
+            attn_dp_size=1, dcp_size=1,
+        )
+        scheduler.enable_pdmux = False
+        scheduler.decode_offload_manager = None
+        scheduler.schedule_policy = "fcfs"
+        scheduler.prefill_delayer = None
+        scheduler._qwen_exo_active_target_only = (
+            False if algorithm == SpeculativeAlgorithm.EAGLE else None
+        )
+        return scheduler, owner, decoder, pool
+
+    def _warm_request(self, rid, *, tail=256, cached=2048):
+        req = self._request(rid, 0)
+        req.full_untruncated_fill_ids = list(range(cached + tail))
+        req.prefix_indices = torch.arange(cached)
+        req.set_extend_range(cached, cached + tail)
+        return req
+
+    def _warm_prefill(self, scheduler, *, before_add=None):
+        # Keep real PrefillAdder construction, including held-owner/output/KV
+        # reservations and a fresh adder on the denied-probe recursive pass.
+        scheduler.tree_cache.supports_mamba.return_value = False
+        adders = []
+
+        def make_adder(*args, **kwargs):
+            adder = PrefillAdder(*args, **kwargs)
+            adders.append(adder)
+            if before_add is not None:
+                before_add(adder)
+            return adder
+
+        def init_batch(reqs, *args, **kwargs):
+            batch = self._batch(reqs, target_only=args[-1].is_none())
+            batch.spec_algorithm = args[-1]
+            batch.forward_mode = ForwardMode.EXTEND
+            batch.chunked_req = kwargs.get("chunked_req")
+            return batch
+
+        module = "sglang.srt.managers.scheduler."
+        with (
+            patch(module + "PrefillAdder", side_effect=make_adder),
+            patch(module + "ScheduleBatch.init_new", side_effect=init_batch),
+            patch(module + "PrefillStats.from_adder"),
+            patch(module + "set_time_batch"),
+            patch(module + "TEST_RETRACT", False),
+            patch("sglang.srt.managers.schedule_policy.is_dsa_prefill_cp_in_seq_split", return_value=False),
+            patch("sglang.srt.managers.schedule_policy.is_prefill_context_parallel_enabled", return_value=False),
+        ):
+            batch, _ = scheduler._get_new_batch_prefill_raw(
+                None, scheduler.running_batch, scheduler.last_batch
+            )
+        return batch, adders
+
+    def test_none_and_eagle_quantum_progress_to_full_owner_completion(self):
+        sequences = []
+        for algorithm in (SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.EAGLE):
+            with self.subTest(algorithm=algorithm):
+                scheduler, owner, decoder, _ = self._single_device_qwen4_scheduler(
+                    algorithm, decoding=True
+                )
+                sequence = []
+                for _ in range(27):
+                    batch = self._select_chunk_turn(scheduler)
+                    self.assertEqual(batch.spec_algorithm, algorithm)
+                    if batch.forward_mode.is_extend():
+                        sequence.append("prefill")
+                        self.assertEqual(batch.reqs, [owner])
+                        owner.inflight_middle_chunks -= int(batch.chunked_req is owner)
+                    else:
+                        sequence.append("decode")
+                        self.assertEqual(batch.reqs, [decoder])
+                    self.assertEqual(owner.req_pool_idx, 7)
+                    self.assertEqual(owner.mamba_pool_idx.item(), 5)
+                    self.assertEqual(owner.retraction_count, 0)
+                    self.assertIsNone(scheduler._qwen_exo_parked_batch)
+                self.assertEqual(sequence, (["decode"] * 8 + ["prefill"]) * 3)
+                self.assertIsNone(scheduler.chunked_req)
+                self.assertEqual(self._select_chunk_turn(scheduler).reqs, [decoder, owner])
+                if algorithm.is_none():
+                    self.assertIsNone(scheduler._qwen_exo_active_target_only)
+                    self.assertFalse(scheduler._supports_qwen4_resident_lanes())
+                    self.assertFalse(scheduler._supports_target_only_lane())
+                sequences.append(sequence)
+        self.assertEqual(*sequences)
+
+    def test_none_and_eagle_warm_credit_reserves_owner_then_requires_progress(self):
+        for algorithm in (SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.EAGLE):
+            with self.subTest(algorithm=algorithm):
+                scheduler, owner, _, _ = self._single_device_qwen4_scheduler(algorithm)
+                first, second = self._warm_request("first"), self._warm_request("second")
+                scheduler.waiting_queue = [first, second]
+                batch, adders = self._warm_prefill(scheduler)
+                self.assertEqual(batch.reqs, [first])
+                self.assertIsNone(batch.chunked_req)
+                self.assertIs(scheduler.chunked_req, owner)
+                self.assertEqual(owner.extend_range.end, 2048)
+                self.assertEqual(owner.inflight_middle_chunks, 0)
+                self.assertEqual(adders[0].parked_requests, (owner,))
+                self.assertEqual(adders[0].rem_total_token_offset,
+                    2048 + 1 + 98 + 256 + 1 + 100)
+                self.assertEqual(scheduler._qwen_exo_warm_prefill_owner_id, owner.rid)
+                self.assertIn(owner, scheduler._qwen_exo_owned_reqs())
+                self.assertIsNone(scheduler._qwen_exo_parked_batch)
+                resumed, _ = self._warm_prefill(scheduler)
+                self.assertEqual(resumed.reqs, [owner])
+                self.assertEqual(owner.extend_range.end, 4096)
+                self.assertIsNone(scheduler._qwen_exo_warm_prefill_owner_id)
+                self.assertEqual(scheduler.waiting_queue, [second])
+                self.assertEqual(owner.req_pool_idx, 7)
+                self.assertEqual(owner.mamba_pool_idx.item(), 5)
+                self.assertEqual(owner.retraction_count, 0)
+
+    def test_none_and_eagle_denied_warm_restores_complete_owner_first_pass(self):
+        for algorithm in (SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.EAGLE):
+            with self.subTest(algorithm=algorithm):
+                scheduler, owner, _, _ = self._single_device_qwen4_scheduler(algorithm)
+                owner.full_untruncated_fill_ids = list(range(2304))
+                cold = self._warm_request("cold", cached=0)
+                scheduler.waiting_queue = [cold]
+                allocator = MagicMock()
+                scheduler.req_to_token_pool.mamba_allocator = allocator
+                scheduler.tree_cache.req_to_token_pool = scheduler.req_to_token_pool
+                cold.mamba_pool_idx = torch.tensor(9)
+                cold.mamba_cow_src_index = 4
+                cold.mamba_needs_clear = True
+                batch, adders = self._warm_prefill(scheduler)
+                self.assertEqual(batch.reqs, [owner, cold])
+                self.assertEqual(len(adders), 2)
+                self.assertEqual(adders[0].can_run_list, [])
+                self.assertEqual(adders[1].parked_requests, ())
+                self.assertIsNone(scheduler.chunked_req)
+                self.assertIsNone(scheduler._qwen_exo_warm_prefill_owner_id)
+                self.assertIsNone(cold.mamba_pool_idx)
+                self.assertIsNone(cold.mamba_cow_src_index)
+                self.assertFalse(cold.mamba_needs_clear)
+                allocator.free.assert_called_once()
+                self.assertEqual(allocator.alloc_group_begin.call_count, 2)
+                self.assertEqual(allocator.alloc_group_end.call_count, 2)
+
+    def test_none_warm_probe_bound_and_complete_page_tail(self):
+        for tail, page_size in ((513, 1), (500, 192)):
+            with self.subTest(tail=tail, page_size=page_size):
+                scheduler, owner, _, _ = self._single_device_qwen4_scheduler(SpeculativeAlgorithm.NONE)
+                scheduler.page_size = page_size
+                probes = [self._warm_request(str(i), tail=tail) for i in range(8)]
+                ninth = self._warm_request("ninth")
+                scheduler.waiting_queue = [*probes, ninth]
+                allocator = MagicMock()
+                scheduler.req_to_token_pool.mamba_allocator = allocator
+                batch, adders = self._warm_prefill(scheduler)
+                self.assertEqual(batch.reqs, [owner])
+                self.assertEqual(len(adders), 2)
+                self.assertEqual(adders[0].can_run_list, [])
+                self.assertTrue(all(req.init_next_round_input.call_count == 2 for req in probes))
+                self.assertEqual(ninth.init_next_round_input.call_count, 1)
+                self.assertEqual(allocator.alloc_group_begin.call_args_list[0].args, (8,))
+                self.assertEqual(allocator.alloc_group_end.call_count, 2)
+
+    def test_none_warm_physical_limits_never_preempt_or_lose_owner(self):
+        for limit in ("row", "kv", "mamba_gap"):
+            with self.subTest(limit=limit):
+                scheduler, owner, _, _ = self._single_device_qwen4_scheduler(SpeculativeAlgorithm.NONE)
+                warm = self._warm_request("warm")
+                scheduler.waiting_queue = [warm]
+                if limit == "row":
+                    scheduler.get_num_allocatable_reqs = lambda running_bs, **kwargs: 1 - running_bs
+                elif limit == "kv":
+                    scheduler.token_to_kv_pool_allocator.available_size.return_value = 2300
+                def reserve_mamba_gap(adder):
+                    if limit == "mamba_gap":
+                        adder._mamba_slot_cost = 10000
+                batch, adders = self._warm_prefill(scheduler, before_add=reserve_mamba_gap)
+                self.assertEqual(batch.reqs, [owner])
+                self.assertEqual(len(adders), 2)
+                self.assertTrue(all(not adder.preempt_list for adder in adders))
+                self.assertIs(scheduler.chunked_req, owner)
+                self.assertEqual(scheduler.waiting_queue, [warm])
+                self.assertEqual(owner.retraction_count, 0)
+
+    def test_none_warm_excludes_sessions_and_priority_mismatch(self):
+        for field, value in (("session", object()), ("session_id", ""), ("priority", 1)):
+            with self.subTest(field=field):
+                scheduler, owner, _, _ = self._single_device_qwen4_scheduler(SpeculativeAlgorithm.NONE)
+                warm = self._warm_request("warm")
+                setattr(warm, field, value)
+                scheduler.waiting_queue = [warm]
+                self.assertFalse(scheduler._can_yield_qwen4_warm_chunk(prefill_delayed=False))
+                batch, adders = self._warm_prefill(scheduler)
+                self.assertEqual(batch.reqs, [owner])
+                self.assertEqual(len(adders), 1)
+                self.assertEqual(adders[0].parked_requests, ())
+
+    def test_none_warm_accepts_disabled_nullable_priorities(self):
+        scheduler, owner, _, _ = self._single_device_qwen4_scheduler(SpeculativeAlgorithm.NONE)
+        warm = self._warm_request("warm")
+        owner.priority = warm.priority = None
+        scheduler.enable_priority_scheduling = False
+        scheduler.waiting_queue = [warm]
+        batch, _ = self._warm_prefill(scheduler)
+        self.assertEqual(batch.reqs, [warm])
+        self.assertIs(scheduler.chunked_req, owner)
+
+    def test_none_capability_rejects_unsupported_modes(self):
+        overrides = (
+            ("server_args.enable_qwen_exo", False),
+            ("model_config.hf_text_config.model_type", "qwen3_5_text"),
+            *(("ps." + dimension, 2) for dimension in
+              ("tp_size", "pp_size", "dp_size", "attn_cp_size", "attn_dp_size", "dcp_size")),
+            ("disaggregation_mode", DisaggregationMode.PREFILL),
+            ("require_mlp_sync", True), ("enable_hisparse", True),
+            ("is_hybrid_swa", True), ("dllm_config", object()),
+            ("is_mixed_chunk", True), ("enable_lora", True),
+            ("enable_pdmux", True), ("decode_offload_manager", object()),
+        )
+        for path, value in overrides:
+            with self.subTest(path=path):
+                scheduler, _, _, _ = self._single_device_qwen4_scheduler(SpeculativeAlgorithm.NONE, decoding=True)
+                scheduler.waiting_queue = [self._warm_request("warm")]
+                target = scheduler
+                *parents, field = path.split(".")
+                for parent in parents:
+                    target = getattr(target, parent)
+                setattr(target, field, value)
+                self.assertFalse(scheduler._supports_qwen4_non_spec_fairness())
+                self.assertFalse(scheduler._should_yield_qwen4_prefill_to_decode(scheduler.running_batch))
+                self.assertFalse(scheduler._can_yield_qwen4_warm_chunk(prefill_delayed=False))
+
+    def test_none_cancel_held_warm_owner_releases_once(self):
+        scheduler, owner, _, _ = self._single_device_qwen4_scheduler(SpeculativeAlgorithm.NONE)
+        scheduler.waiting_queue = [self._warm_request("warm")]
+        batch, _ = self._warm_prefill(scheduler)
+        self.assertNotIn(owner, batch.reqs)
+        scheduler._pending_chunked_abort_req = owner
+        scheduler.ipc_channels = MagicMock()
+        owner.time_stats.trace_ctx = MagicMock()
+        def abort(req, reason):
+            req.finished.return_value = True
+        def release(req, cache, *, is_insert):
+            self.assertEqual(req.inflight_middle_chunks, 0)
+            req.req_pool_idx = req.mamba_pool_idx = None
+        with (
+            patch("sglang.srt.managers.scheduler.prepare_abort", side_effect=abort),
+            patch("sglang.srt.managers.scheduler.release_kv_cache", side_effect=release) as free,
+        ):
+            scheduler.process_pending_chunked_abort()
+            scheduler.process_pending_chunked_abort()
+            free.assert_called_once()
+        self.assertIsNone(scheduler.chunked_req)
+        self.assertNotIn(owner, scheduler._qwen_exo_owned_reqs())
+        scheduler._release_qwen_exo_hybrid_state.assert_called_once_with(owner)
+
+    def test_none_warm_waiter_keeps_decode_quantum_overlap(self):
+        for decoder_location in ("running", "last"):
+            with self.subTest(decoder_location=decoder_location):
+                scheduler, owner, decoder, _ = self._single_device_qwen4_scheduler(
+                    SpeculativeAlgorithm.NONE, decoding=True
+                )
+                scheduler.waiting_queue = [self._warm_request("warm")]
+                pending = self._batch([owner], target_only=True)
+                pending.chunked_req = owner
+                scheduler.last_batch = pending
+                if decoder_location == "last":
+                    scheduler.running_batch.reqs = []
+                    pending.reqs.append(decoder)
+                    pending.forward_mode = ForwardMode.EXTEND
+                scheduler.result_queue.append((pending, object()))
+                self.assertTrue(scheduler._can_yield_qwen4_warm_chunk(prefill_delayed=False))
+                for _ in range(8):
+                    self.assertFalse(scheduler._has_pending_qwen4_non_spec_warm_owner())
+                    scheduler._qwen_exo_prefill_fairness.record_decode()
+                self.assertTrue(scheduler._has_pending_qwen4_non_spec_warm_owner())
+
+    def test_none_overlap_commits_same_warm_owner_before_planning(self):
+        scheduler, owner, _, _ = self._single_device_qwen4_scheduler(SpeculativeAlgorithm.NONE)
+        scheduler.waiting_queue = [self._warm_request("warm")]
+        scheduler.enable_overlap = True
+        scheduler.gracefully_exit = False
+        scheduler._engine_paused = False
+        scheduler.is_generation = False
+        scheduler.is_disable_overlap_for_batch = lambda *args, **kwargs: False
+        pending = self._batch([owner], target_only=True)
+        pending.chunked_req = owner
+        owner.inflight_middle_chunks = 1
+        scheduler.last_batch = pending
+        order = []
+        def receive():
+            scheduler.result_queue.append((pending, object()))
+            return []
+        scheduler.request_receiver = SimpleNamespace(recv_requests=receive)
+        scheduler.process_input_requests = MagicMock()
+        def commit(batch, result):
+            self.assertIs(batch, pending)
+            owner.inflight_middle_chunks -= 1
+            order.append("commit")
+        scheduler.process_batch_result = commit
+        def plan(*args, **kwargs):
+            self.assertEqual(owner.inflight_middle_chunks, 0)
+            self.assertFalse(scheduler.result_queue)
+            order.append("plan")
+            return NextBatchPlan(batch_to_run=pending, running_batch=scheduler.running_batch)
+        scheduler.get_next_batch_to_run = plan
+        def run(batch):
+            order.append("forward")
+            scheduler.gracefully_exit = True
+            return object()
+        scheduler.run_batch = run
+        scheduler._apply_war_barrier = MagicMock()
+        with patch("sglang.srt.managers.scheduler.envs") as envs:
+            envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get.return_value = False
+            inspect.unwrap(Scheduler.event_loop_overlap)(scheduler)
+        self.assertEqual(order, ["commit", "plan", "forward"])
+        self.assertIsNone(scheduler._qwen_exo_parked_batch)
+
     def _resident_lane_scheduler(self, score_tokens=3):
         scheduler, _, generator, pool = self._qwen4_chunk_decode_scheduler()
         scheduler.ps = SimpleNamespace(
@@ -1333,6 +1657,7 @@ class TestCompactionExportOverlapBoundary(CustomTestCase):
         scheduler.is_generation = False
         scheduler._qwen_exo_lane_rotation_due = lambda *args: False
         scheduler._supports_target_only_lane = lambda: False
+        scheduler._has_pending_qwen4_non_spec_warm_owner = lambda: False
         scheduler.is_disable_overlap_for_batch = lambda *args, **kwargs: False
 
         def synchronize():

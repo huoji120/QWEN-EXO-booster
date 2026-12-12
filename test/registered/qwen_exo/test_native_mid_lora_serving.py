@@ -34,6 +34,103 @@ class AdapterValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             serving._execution_base_config(candidate)
 
+    def test_serving_ple_preserves_identity_and_reads_its_own_scalar(self):
+        from copy import deepcopy
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            original = {"architectures": ["Qwen4ExpForConditionalGeneration"],
+                "model_type": "qwen4_exp", "text_config": {"split_ngram_parts": 1},
+                "qwen_exo_native_ple": {"schema": 1, "manifest": "native-ple.json"}}
+            serving_config = {key: value for key, value in original.items() if key != "qwen_exo_native_ple"}
+            (root / "config.json").write_text(json.dumps(serving_config))
+            table = root / "existing.safetensors"
+            prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            scale_name = prefix + ".weight_scale"
+
+            def write_table(scale):
+                header = {prefix + ".shard_0.weight": {
+                    "dtype": "F8_E4M3", "shape": [2, 2], "data_offsets": [0, 4]}}
+                payload = b"\x38" * 4
+                if scale is not None:
+                    header[scale_name] = {"dtype": "BF16", "shape": [1], "data_offsets": [4, 6]}
+                    payload += struct.pack("<H", struct.unpack("<I", struct.pack("<f", scale))[0] >> 16)
+                encoded = json.dumps(header).encode()
+                encoded += b" " * (-len(encoded) % 8)
+                table.write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)
+                return serving._digest(table.read_bytes())
+
+            (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+                prefix + ".shard_0.weight": table.name, scale_name: table.name}}))
+            scale = 0.00019931793212890625
+            binding = {"backend": "nvidia_fp8_global_scale", "model_path": str(root),
+                "file": table.name, "sha256": write_table(scale)}
+            config = {serving._FIELD: {"schema": 2, "serving_ple": binding}}
+            identity = {"num_embeddings": 2, "head_dim": 2, "layer_id": 1, "reader_sha256": "reader"}
+            before = deepcopy(original)
+            with patch.object(serving, "native_reader_sha256", return_value="reader"):
+                actual = serving._validate_serving_ple(config, original, identity)
+                self.assertEqual(actual["global_scale"], scale)
+                self.assertEqual(actual["scale_tensor"], scale_name)
+                self.assertEqual(original, before)
+                binding["sha256"] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "serving_ple_identity_mismatch"):
+                    serving._validate_serving_ple(config, original, identity)
+                for invalid in (None, 0.0, -1.0, float("nan"), float("inf")):
+                    binding["sha256"] = write_table(invalid)
+                    with self.subTest(scale=invalid), self.assertRaisesRegex(ValueError, "global_scale"):
+                        serving._validate_serving_ple(config, original, identity)
+                binding["sha256"] = write_table(scale)
+                (root / "config.json").write_text(json.dumps(dict(serving_config, model_type="other")))
+                with self.assertRaisesRegex(ValueError, "serving_ple_config_mismatch"):
+                    serving._validate_serving_ple(config, original, identity)
+
+    def test_serving_ple_scalar_is_installed_in_place_and_rolled_back(self):
+        from sglang.srt.models.qwen4_ple_nvme import NVMePLEEmbedding, PLESourceIdentity
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            table = root / "table.safetensors"
+            table.write_bytes(b"owned-table-path")
+            embedding = object.__new__(NVMePLEEmbedding)
+            torch.nn.Module.__init__(embedding)
+            embedding.source_identity = PLESourceIdentity.CHECKPOINT_FP8
+            embedding.manifest = SimpleNamespace(shards=[SimpleNamespace(path=table)])
+            embedding.register_buffer("weight_scale", torch.ones(1, dtype=torch.bfloat16))
+            model = torch.nn.Module()
+            model.add_module("model", torch.nn.Module())
+            model.model.add_module("ngram_embedding", embedding)
+            scale = 0.00019931793212890625
+            manifest = SimpleNamespace(adapter_sha256="b" * 64,
+                serving_ple={"model_path": str(root), "file": table.name,
+                    "sha256": "a" * 64, "scale_tensor": "model.language_model.ngram_embedding.weight_scale",
+                    "global_scale": scale})
+            original_buffer = embedding.weight_scale
+            rollback = serving._install_serving_ple_scale(model, manifest)
+            self.assertIs(embedding.weight_scale, original_buffer)
+            self.assertEqual(float(embedding.weight_scale.item()), scale)
+            rollback()
+            self.assertEqual(float(embedding.weight_scale.item()), 1.0)
+            manifest.serving_ple["global_scale"] = 1e-100
+            with self.assertRaisesRegex(ValueError, "not_representable"):
+                serving._install_serving_ple_scale(model, manifest)
+            self.assertEqual(float(embedding.weight_scale.item()), 1.0)
+
+    def test_serving_ple_runtime_path_cannot_be_overridden(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = SimpleNamespace(serving_ple={"model_path": str(Path(directory).resolve())})
+            with patch.object(serving, "load_manifest", return_value=manifest), \
+                    patch.dict(os.environ, {"SGLANG_QWEN4_PLE_NVME_PATH": ""}):
+                with self.assertRaisesRegex(ValueError, "serving_ple_runtime_path_mismatch"):
+                    serving.install(object(), directory, 1, 1)
+
+    def test_unknown_manifest_schema_and_schema1_extra_backend_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for declaration in ({"schema": 3}, {"schema": 2.0}, {"schema": True},
+                                {"schema": 1, "serving_ple": {}}):
+                (root / "config.json").write_text(json.dumps({serving._FIELD: declaration}))
+                with self.assertRaisesRegex(ValueError, "manifest_schema_invalid"):
+                    serving.load_manifest(root)
+
     def fixture(self, root, schema, mutate=None, reduced_routed=False, last_layer=31,
                 header_only=False):
         text = dict(hidden_size=2, shared_expert_intermediate_size=3,

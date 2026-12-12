@@ -6,6 +6,10 @@ The schema-1 ``qwen_exo_native_mid_lora`` config field contains exactly:
 NativePLEIdentity dictionary). Paths are absolute. The candidate config is a
 separate file equal to the training base after removing this field and any
 validated SM120 or SM121 execution marker; indexed shards retain original hardlinks.
+Schema 2 additionally declares ``serving_ple`` for an explicitly selected NVIDIA
+FP8/global-scale backend. Original adapter/base identities remain unchanged;
+only the serving table binding differs, and the recorded training table payload
+is not required locally. Both identities are reported separately.
 
 Call install after the MAIN Qwen4Exp weight loader has finished, before warmup,
 quantization postprocessing and graph capture. Shared projection hooks precede
@@ -33,7 +37,7 @@ import torch
 from torch.nn import functional as F
 
 from qwen_exo_booster.fingerprint import _external_ple_manifest, _file_sha256
-from qwen_exo_booster.native_ple_knowledge import NativePLEIdentity
+from qwen_exo_booster.native_ple_knowledge import NativePLEIdentity, native_reader_sha256
 from qwen_exo_booster.sm121_candidates import (
     sm121_kernel_candidates_enabled, sm121_joint_a_prefill_enabled,
 )
@@ -148,6 +152,7 @@ class NativeMidLoraManifest:
     inference_multiplier: float = 1.0
     first_layer: int = 16
     last_layer: int = 31
+    serving_ple: Mapping[str, Any] | None = None
 
     def report(self) -> dict[str, Any]:
         """Identity evidence only; installation does not claim a forward occurred."""
@@ -157,6 +162,7 @@ class NativeMidLoraManifest:
         return {"name": self.name, "adapter_sha256": self.adapter_sha256,
             "target_count": len(self.targets), "targets": list(self.targets),
             "base_identity_fingerprint": self.base_identity_fingerprint,
+            "serving_ple": dict(self.serving_ple) if self.serving_ple is not None else None,
             "profile_config_sha256": self.profile_config_sha256,
             "rank": self.rank, "alpha": self.alpha,
             "first_layer": self.first_layer, "last_layer": self.last_layer,
@@ -396,6 +402,58 @@ def _execution_base_config(config):
     return candidate
 
 
+def _validate_serving_ple(config, original, identity):
+    """Validate a separately bound existing backend, not a replacement training identity."""
+    from qwen_exo_booster.sm120_profile import native_lora_serving_ple_path
+    from sglang.srt.models.qwen4_ple_nvme import PLEManifest
+
+    binding = config[_FIELD]["serving_ple"]
+    root = Path(native_lora_serving_ple_path(config))
+    serving_config = _json((root / "config.json").read_bytes())
+    expected_config = dict(original)
+    expected_config.pop("qwen_exo_native_ple", None)
+    if (_FIELD in serving_config or "qwen_exo_native_ple" in serving_config
+            or not _same_json(_execution_base_config(serving_config), expected_config)
+            or (root / "native-ple.json").exists()):
+        raise ValueError("native_mid_lora_serving_ple_config_mismatch")
+    table = _inside(root, binding["file"])
+    manifest = PLEManifest.from_snapshot(root, expected_shards=original["text_config"]["split_ngram_parts"])
+    if (manifest.storage != "fp8_e4m3" or manifest.scale_is_per_row
+            or manifest.total_rows != identity["num_embeddings"]
+            or manifest.embedding_dim != identity["head_dim"]
+            or any(not shard.path.samefile(table) for shard in manifest.shards)
+            or _file_sha256(table) != binding["sha256"]
+            or native_reader_sha256(root, identity["layer_id"]) != identity["reader_sha256"]):
+        raise ValueError("native_mid_lora_serving_ple_identity_mismatch")
+    scale_name = manifest.prefix + ".weight_scale"
+    header, data_start, file_size = PLEManifest._read_header(table)
+    record = header.get(scale_name)
+    if not isinstance(record, dict) or record.get("shape") != [1]:
+        raise ValueError("native_mid_lora_serving_ple_global_scale_missing")
+    dtype = record.get("dtype")
+    width = {"BF16": 2, "F16": 2, "F32": 4}.get(dtype)
+    offsets = record.get("data_offsets")
+    if (width is None or not isinstance(offsets, list) or len(offsets) != 2
+            or any(type(value) is not int for value in offsets)
+            or not 0 <= offsets[0] < offsets[1]
+            or offsets[1] - offsets[0] != width
+            or data_start + offsets[1] > file_size):
+        raise ValueError("native_mid_lora_serving_ple_global_scale_invalid")
+    with table.open("rb") as source:
+        source.seek(data_start + offsets[0])
+        encoded = source.read(width)
+    if len(encoded) != width:
+        raise ValueError("native_mid_lora_serving_ple_global_scale_truncated")
+    if dtype == "BF16":
+        scale = struct.unpack("<f", struct.pack("<I", struct.unpack("<H", encoded)[0] << 16))[0]
+    else:
+        scale = struct.unpack("<e" if dtype == "F16" else "<f", encoded)[0]
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("native_mid_lora_serving_ple_global_scale_invalid")
+    return MappingProxyType(dict(binding, model_path=str(root),
+                                 scale_tensor=scale_name, global_scale=scale))
+
+
 def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
     """Validate the original profile and exact adapter entirely on CPU.
 
@@ -410,8 +468,10 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
     if _FIELD not in config:
         return None
     declared = config[_FIELD]
-    if (not isinstance(declared, dict) or set(declared) != _MANIFEST_KEYS
-            or type(declared.get("schema")) is not int or declared["schema"] != 1):
+    schema = declared.get("schema") if isinstance(declared, dict) else None
+    keys = _MANIFEST_KEYS | ({"serving_ple"} if schema == 2 else set())
+    if (not isinstance(declared, dict) or set(declared) != keys
+            or type(schema) is not int or schema not in (1, 2)):
         raise ValueError("native_mid_lora_manifest_schema_invalid")
     name = declared["name"]
     if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name) is None:
@@ -427,8 +487,11 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
     if _digest(original_bytes) != config_hash:
         raise ValueError("native_mid_lora_base_config_sha256_mismatch")
     original = _json(original_bytes)
+    expected_config = dict(original) if isinstance(original, dict) else None
+    if schema == 2 and expected_config is not None:
+        expected_config.pop("qwen_exo_native_ple", None)
     if (not isinstance(original, dict) or _FIELD in original
-            or not _same_json(_execution_base_config(config), original)):
+            or not _same_json(_execution_base_config(config), expected_config)):
         raise ValueError("native_mid_lora_candidate_changed_base_config")
     if (original.get("architectures") != ["Qwen4ExpForConditionalGeneration"]
             or original.get("model_type") != "qwen4_exp"
@@ -455,9 +518,10 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
     for target_name in _TARGETS:
         if "model.language_model." + target_name[len("model."):] + ".weight" not in weight_map:
             raise ValueError(f"native_mid_lora_base_target_missing: {target_name}")
-    # The external PLE validator checks its hash-bound manifest, absolute source
-    # root, shard provenance/size and geometry without hashing the giant table.
-    _external_ple_manifest(base, original)
+    # Schema 2 retains the hash-bound training manifest/reader metadata, while
+    # the explicitly selected serving backend owns the actual table payload.
+    if schema == 1:
+        _external_ple_manifest(base, original)
     _external_ple_manifest(root, config)
     base_identity = NativePLEIdentity.from_profile(base)
     expected_identity = base_identity.to_dict()
@@ -465,12 +529,16 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
             or expected_identity["model_config_sha256"] != config_hash
             or expected_identity["index_sha256"] != index_hash):
         raise ValueError("native_mid_lora_original_identity_mismatch")
-    candidate_identity = NativePLEIdentity.from_profile(root).to_dict()
-    if candidate_identity["model_config_sha256"] != _digest(config_bytes):
-        raise ValueError("native_mid_lora_candidate_config_changed_during_load")
-    candidate_identity["model_config_sha256"] = config_hash
-    if not _same_json(candidate_identity, expected_identity):
-        raise ValueError("native_mid_lora_candidate_native_ple_identity_mismatch")
+    serving_ple = None
+    if schema == 2:
+        serving_ple = _validate_serving_ple(config, original, expected_identity)
+    else:
+        candidate_identity = NativePLEIdentity.from_profile(root).to_dict()
+        if candidate_identity["model_config_sha256"] != _digest(config_bytes):
+            raise ValueError("native_mid_lora_candidate_config_changed_during_load")
+        candidate_identity["model_config_sha256"] = config_hash
+        if not _same_json(candidate_identity, expected_identity):
+            raise ValueError("native_mid_lora_candidate_native_ple_identity_mismatch")
     tensors, metadata = _adapter(adapter_path, adapter_hash, expected_identity, text)
     for target_name in metadata["targets"]:
         routed_target = split_routed_target(target_name)
@@ -484,7 +552,8 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
         adapter_config.get("routed_rank", 0), adapter_config.get("routed_alpha", 0.0),
         json.dumps(original, sort_keys=True, allow_nan=False), tensors,
         adapter_config.get("attention_rank", 0), adapter_config.get("attention_alpha", 16.0),
-        first_layer=adapter_config["first_layer"], last_layer=adapter_config["last_layer"])
+        first_layer=adapter_config["first_layer"], last_layer=adapter_config["last_layer"],
+        serving_ple=serving_ple)
 
 
 def _block_delta(inputs, a, b, blocks):
@@ -615,6 +684,42 @@ def _routed_layer_tensors(manifest, layer_id):
     return tensors
 
 
+def _install_serving_ple_scale(model, manifest):
+    """Bind the selected checkpoint table's scalar before any forward or graph capture."""
+    from sglang.srt.models.qwen4_ple_nvme import NVMePLEEmbedding, PLESourceIdentity
+
+    binding = manifest.serving_ple
+    name = binding["scale_tensor"].replace("model.language_model.", "model.", 1)
+    module = model.get_submodule(name.removesuffix(".weight_scale"))
+    buffer = getattr(module, "weight_scale", None)
+    table = Path(binding["model_path"]) / binding["file"]
+    if (not isinstance(module, NVMePLEEmbedding)
+            or module.source_identity is not PLESourceIdentity.CHECKPOINT_FP8
+            or not isinstance(buffer, torch.Tensor)
+            or tuple(buffer.shape) != (1,) or buffer.dtype != torch.bfloat16
+            or not module.manifest.shards
+            or any(not shard.path.samefile(table) for shard in module.manifest.shards)):
+        raise ValueError("native_mid_lora_serving_ple_scale_buffer_mismatch")
+    previous = buffer.detach().clone()
+
+    def rollback():
+        with torch.no_grad():
+            buffer.copy_(previous)
+
+    try:
+        with torch.no_grad():
+            buffer.fill_(binding["global_scale"])
+        actual = float(buffer.item())
+        if not math.isfinite(actual) or actual <= 0:
+            raise ValueError("native_mid_lora_serving_ple_scale_not_representable")
+    except BaseException:
+        rollback()
+        raise
+    _LOGGER.info("Native existing PLE global scale bound: tensor=%s scale=%s table_sha256=%s adapter_sha256=%s",
+                 name, actual, binding["sha256"], manifest.adapter_sha256)
+    return rollback
+
+
 def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str, Any] | None:
     """Attach once, transactionally; return identity, never execution evidence.
 
@@ -627,6 +732,10 @@ def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str,
     manifest = load_manifest(profile)
     if manifest is None:
         return None
+    if manifest.serving_ple is not None:
+        actual_ple = os.environ.get("SGLANG_QWEN4_PLE_NVME_PATH", "")
+        if (not actual_ple or Path(actual_ple).resolve() != Path(manifest.serving_ple["model_path"])):
+            raise ValueError("native_mid_lora_serving_ple_runtime_path_mismatch")
     if type(tp_size) is not int or type(pp_size) is not int or (tp_size, pp_size) != (1, 1):
         raise ValueError("native_mid_lora_requires_tp1_pp1")
     if (type(model).__name__ != "Qwen4ExpForConditionalGeneration"
@@ -709,6 +818,8 @@ def install(model, profile: str | Path, tp_size: int, pp_size: int) -> dict[str,
     handles, attached, rollbacks = [], [], []
     identity = MappingProxyType(manifest.report())
     try:
+        if manifest.serving_ple is not None:
+            rollbacks.append(_install_serving_ple_scale(model, manifest))
         if manifest.attention_rank:
             from qwen_exo_booster.native_attention_lora_serving import install_attention_lora
             rollbacks.append(install_attention_lora(layers, original, manifest))

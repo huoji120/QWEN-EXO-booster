@@ -187,6 +187,8 @@ Responses 在单次请求内复用同一份已渲染文本、相同编码选项�
 
 同一原生单卡 EAGLE 通道在 FCFS 下，还允许当前长 chunk 的边界插入一个已命中前缀、剩余输入按页取整不超过512 tokens 的前台请求。每次最多探查8个候选；启用优先级时只处理与原 owner 同优先级的前台队列。插入后原 owner 必须先被调度前进，才可再次插入。旧 owner 仍持有 KV/GDN/PLE 和请求槽，短 batch 不把它当成自身 chunk；准入预留其下一 chunk 与剩余输出，内存检查包含该 owner。未找到可接纳的短请求时重试一次原 owner-first 流程，保留尾块剩余空间的普通批处理。显式 session/session_id（含空 ID）、prefill-delayer、层级缓存和不支持的拓扑走原路径；不为短请求撤回其他请求，也不创建第二个未完成 chunk。`QWEN_EXO_WARM_PREFILL_ADMIT` 与 `QWEN_EXO_WARM_PREFILL_RESUME` 仅记录 ID 和长度；后者也可能来自未成功插入后的原流程重试，不能直接把 resume 条数当成成功插入次数。此次上线仅观察真实请求，没有独立测试或固定加速承诺。
 
+关闭MTP的单卡原生Qwen4（`speculative_algorithm=None`）也使用上述8回合解码窗口与512-token短尾／8候选接纳策略；能力判断独立于EAGLE resident lanes，不伪装成推测模式，也不创建停放通道。只有将进入短尾接纳且原chunk仍有未提交结果时，才在规划前提交该owner结果；受保护的decode回合继续保留overlap。原请求的槽位、下一chunk与剩余输出预留、COW清理和一次owner-first回退保持不变。该修复恢复调度能力，不提高GPU算力、不更改并发或缓存预算；真实ADMIT／同owner RESUME与完成记录才是路径运行证据，不能据此承诺固定TTFT或冷预填充加速。
+
 此前单回合交替的一次三轮 64K 冷 prefill 与 512-token 生成重叠实验中，最长流式停顿中位数从 5.56 秒降至 1.46 秒，生成总耗时从 14.92 秒降至 10.50 秒；冷请求耗时从 5.93 秒增至 6.36 秒。该历史数据不是当前 8 回合窗口的测量。两侧均使用相同输入哈希、MTP/Graph 配置和输出上限，冷请求缓存为 0，后续热请求均命中 61440 tokens；测试期间生产流量仍可进入，因此这是该批样本的调度权衡，不是全负载性能保证或 GPU 算子加速倍率。
 
 原生单卡 Flash-Next 的 target-only 打分与 MTP 生成在安全 forward 边界轮转：同优先级的另一通道不必等待长生成结束。切换前提交 overlap 结果并同步 forward stream，停放原 batch 与 KV/GDN/PLE/请求槽；准入仍计算停放请求、剩余输出和下一轮 decode 的内存需求，不以回收长生成状态换取打分执行。资源不足时继续原生成；不混合两种执行模式。此路径不适用于多卡、PP/DP/CP、disaggregation、LoRA、HiSparse、hybrid-SWA、DLLM、PD multiplexing 或 decode offload。
@@ -317,11 +319,17 @@ Flash-Next 原生中层训练检查点使用独立的 `qwen_exo_native_mid_lora`
 
 v6 Attention/GDN 推理支持从第16层到31／35／39／43／47层的完整 adapter；v2–v5 仍保持16–31层范围。加载器按元数据严格验证全量 canonical 名称、shape、连续 offsets、哈希及有限值，最大 adapter 3GiB、header 64MiB；不得只加载中间16层后忽略尾部。16–47层包含98,800个 A/B 张量，推理安装覆盖96个共享投影、全部32层路由专家和152个 QSA/GDN 投影。实际单卡部署检查核对当前 boot 的 adapter SHA 和首次应用记录；GPU kernel 兼容不等于所有训练精度与推理逐位一致。
 
+经操作者明确选择复用现有NVIDIA PLE时，`qwen_exo_native_mid_lora`支持显式schema 2及`serving_ple`绑定（`backend: nvidia_fp8_global_scale`、绝对模型路径、表文件名与SHA256）。原checkpoint的训练base identity、config/index/reader哈希和adapter元数据保持不变；运行时PLE单独核对文件、全局scale格式、几何与实际加载路径，不伪造逐行scale清单或重写adapter身份。此模式无需复制训练记录中的PLE表，仅需其不可变身份元数据；schema 1仍执行原有严格外部表检查。SM120启动参数优先采用该显式PLE路径，不能被新adapter目录覆盖；原PLE文件不会被写入。部署验证与质量评估分别报告，不把结构兼容宣称为数值等价。
+
+schema 2必须从已校验的实际PLE文件读取 `ngram_embedding.weight_scale`，校验标量形状、字节边界及有限正值，并在首次forward／CUDA Graph捕获前原位写入对应buffer。训练用索引可能完全不含PLE tensor，因此不能依赖主权重流补齐它，更不能保留默认 `1.0`。安装失败须回滚buffer；启动日志将实际加载值同时绑定表SHA与adapter SHA。修正错误缩放后使用新的模型指纹／状态目录，避免恢复旧错误状态；不修改PLE表文件。
+
 DGX 改动同步到 SM120 时保留现有单卡优化，仅移植可移植的 prefill 部分：QSA 查询 RoPE 的位置最大值在一次 forward 内复用，复用 batch 时由执行入口重置；packed-varlen PLE 短卷积保留 chunk/radix 状态写回和不支持形状的原路径。必须一起同步相关 producer/consumer，不能混入未验收的 SM121 joint-A、grouped GEMM 或 CUDA MQA decode 改动。单卡验收检查主状态／tracking 状态精确一致、图重放和实际长前缀生成；卷积输出按既有数值容差比较，不据此宣称整模型逐位等价或无对照的速度提升。
 
 原生 adapter 为显式可选：加载后的外层配置没有 `qwen_exo_native_mid_lora` 时，不访问本地 adapter profile，普通 Hugging Face 模型 ID 保持可用；字段存在但格式无效、缺少 QWEN-EXO 隔离或磁盘声明消失时明确拒绝。
 
 `QWEN_EXO_NATIVE_LORA_MULTIPLIER` 控制原生 LoRA 的统一推理倍率，默认 `1.0`，只接受有限的 `0 < s <= 2`。主模型安装适配器前，将所有 Shared、Routed、QSA/GDN 的 FP32 B 张量复制并乘以 s；A、原始 adapter 文件和 alpha/r 元数据保持不变，报告中的 `inference_multiplier` 标明实际值。倍率在普通／融合路径及 CUDA Graph 打包前固定，必须重启生效，不能热改或沿用旧 KV/GDN 状态；draft 模型不安装该 adapter。数学上对应 s·(alpha/r)BA，但 FP32 B 缩放发生在 BF16 残差舍入前，不保证与舍入后乘 s 逐位相同。该参数不会自行恢复默认值；效果须另做同检查点对照，健康检查不代表质量提升。
+
+`QWEN_EXO_SM120_MTP_ENABLED` 控制已标记SM120主模型的MTP，默认 `1`，仅接受 `0`/`1`。设为 `0` 并重启后清除推测解码参数，保留ModelOpt/Marlin、INT8/W4A16、BF16激活及原生LoRA精度配置；仅清空 `QWEN_EXO_SPECULATIVE_ALGORITHM` 不够，默认preset会重新启用EAGLE。关闭可释放草稿模型及推测状态占用，但不会自动提高固定的GPU/Host KV token上限，也不保证decode更快。验收要求算法、draft路径、步数、top-k、draft token数和token map均为空，拒绝采样关闭；draft runner/quantization继承主模型默认值不代表MTP启用。切换必须重启，不热改或沿用进程内缓存。
 
 测试模型本身时，可在启动环境设置 `QWEN_EXO_MEMORY_ENABLED=0` 后重启，临时关闭服务端记忆工具、提示／人格／Cognition注入、全局记忆GDN初始化和自动反思／摘要／dream。按会话显式调用的Responses压缩由独立的 `qwen_exo_response_compaction_mode` 控制，不随全局记忆开关关闭；其会话GDN种子不得访问其他会话的全局记忆。环境开关默认 `1`，仅接受 `0`/`1`；不关闭QWEN-EXO运行时、固定LoRA、普通历史、前缀缓存或客户端工具。管理接口和已有记忆文件保留，`/qwen-exo/status`报告实际状态；这不是热切换。
 
@@ -579,7 +587,7 @@ CUDA 生成与训练现在共用 cache-aware chunked QSA：全量 `[B,1,N,N]` �
 | 调度与状态 | prefill=32768，chunk=1024，Mamba 槽=64 |
 | KV／PLE | FP8 `fp8_e4m3`，GPU-first Host KV 上限=1300032，磁盘 PLE=`mmap` |
 | 执行 | FlashInfer attention／sampling，decode full Graph 默认 batch 1–10（本地候选待验证），prefill eager |
-| 模型数值契约 | 已标记的 **MAIN 模型**派生 SM120、Marlin、EAGLE 3/1/4、exact RS／threshold=1 |
+| 模型数值契约 | 已标记的 **MAIN 模型**派生 SM120、Marlin；MTP默认EAGLE 3/1/4、exact RS／threshold=1，可显式关闭 |
 | 生成 | output=32768，默认 THINK／保留历史开启，默认及五档思考预算=8192；不强制自动选档 |
 | 思考塑形 | suppress=512／strength=5，landing=0.75／bias=8 |
 | 功能 | hybrid-prefix／PolicyData 开启；Observer／Score Bias／Capsule／Reflection／Compaction 关闭 |
@@ -733,7 +741,7 @@ PYTHONPATH=python python scripts/qwen_exo/build_sm120_profile.py \
   --output /path/to/separate-pro6000-fast-profile
 ```
 
-权重硬链接但不改字节；config 和可编辑 metadata 独立复制。新 config 参与模型指纹，必须重建该模型的 KV/GDN 状态。选择该模型后，`service_launcher` 在托管设置之后派生 `--qwen-exo-sm120-fast`、Marlin、原生 EAGLE 3/1/4 与 exact-RS／threshold=1 的耦合参数；不能只给原模型附加一个 fast flag 来绕过指纹隔离。
+权重硬链接但不改字节；config 和可编辑 metadata 独立复制。新 config 参与模型指纹，必须重建该模型的 KV/GDN 状态。选择该模型后，`service_launcher` 在托管设置之后默认派生 `--qwen-exo-sm120-fast`、Marlin、原生 EAGLE 3/1/4 与 exact-RS／threshold=1 的耦合参数；`QWEN_EXO_SM120_MTP_ENABLED=0` 保留目标精度并显式关闭MTP。不能只给原模型附加一个 fast flag 来绕过指纹隔离。
 
 原生 LoRA 的 fast profile 继续绑定原训练基座的 config/index SHA 与完整 adapter SHA；只允许独立、经过校验的 SM120 执行标记作为基座 config 比较的例外，不能借此修改模型结构、权重或 adapter。Marlin 仍是 MoE 后端；不能将 fast 理解为换掉 Marlin，也不能把目标 INT8 数值等同于原精度。LoRA 专家的原有 prefill 路径仍可能成为瓶颈，须分别报告冷 prefill、缓存命中首 token 和持续 decode，不能只凭 fast 标记宣称全链路加速。
 

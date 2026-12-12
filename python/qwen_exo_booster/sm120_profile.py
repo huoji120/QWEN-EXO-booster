@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,29 @@ SM120_PROFILE_MARKER = {
     "precision": "w4a16-int8",
     "sampling": "exact-rs-truncated-v1",
 }
+
+
+def _mtp_enabled() -> bool:
+    value = os.environ.get("QWEN_EXO_SM120_MTP_ENABLED", "1")
+    if value not in {"0", "1"}:
+        raise ValueError("QWEN_EXO_SM120_MTP_ENABLED must be 0 or 1")
+    return value == "1"
+
+
+def _without_speculative_arguments(arguments: list[str]) -> list[str]:
+    result = []
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        if token.startswith(("--speculative-", "--no-speculative-")):
+            index += 1
+            if "=" not in token:
+                while index < len(arguments) and not arguments[index].startswith("--"):
+                    index += 1
+            continue
+        result.append(token)
+        index += 1
+    return result
 
 
 def _value(config: Any, name: str, default=None):
@@ -58,6 +82,26 @@ def _replace_argument(arguments: list[str], option: str, value: str) -> list[str
     return result
 
 
+def native_lora_serving_ple_path(config: dict[str, Any]) -> str | None:
+    """Parse the explicit schema-2 backend without loading adapter/table payloads."""
+    adapter = config.get("qwen_exo_native_mid_lora")
+    if not isinstance(adapter, dict) or adapter.get("schema") != 2:
+        return None
+    binding = adapter.get("serving_ple")
+    if (type(adapter["schema"]) is not int or not isinstance(binding, dict)
+            or set(binding) != {"backend", "model_path", "file", "sha256"}
+            or binding.get("backend") != "nvidia_fp8_global_scale"):
+        raise ValueError("native_mid_lora_serving_ple_binding_invalid")
+    path, filename, digest = (binding.get(key) for key in ("model_path", "file", "sha256"))
+    if (not isinstance(path, str) or not Path(path).is_absolute()
+            or not isinstance(filename, str) or Path(filename).name != filename
+            or filename in {"", ".", ".."} or not filename.endswith(".safetensors")
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)):
+        raise ValueError("native_mid_lora_serving_ple_binding_invalid")
+    return str(Path(path).resolve(strict=True))
+
+
 def configure_sm120_profile_arguments(arguments: list[str]) -> list[str]:
     """Apply a marked model's coupled numerical contract after managed settings."""
     model_path = _argument_value(arguments, "--model-path")
@@ -80,25 +124,32 @@ def configure_sm120_profile_arguments(arguments: list[str]) -> list[str]:
     text = config.get("text_config", config)
     if text.get("tie_word_embeddings", config.get("tie_word_embeddings", False)):
         raise ValueError("SM120 fast INT8 head requires untied embeddings")
-    result = list(arguments)
+    mtp_enabled = _mtp_enabled()
+    result = list(arguments) if mtp_enabled else _without_speculative_arguments(arguments)
     values = {
         "--quantization": "modelopt_mixed",
         "--dtype": "bfloat16",
-        "--qwen4-ple-disk-path": model_path,
+        "--qwen4-ple-disk-path": native_lora_serving_ple_path(config) or model_path,
         "--moe-runner-backend": "marlin",
-        "--speculative-algorithm": "EAGLE",
-        "--speculative-num-steps": "3",
-        "--speculative-eagle-topk": "1",
-        "--speculative-num-draft-tokens": "4",
-        "--speculative-draft-model-path": model_path,
-        "--speculative-draft-model-quantization": "modelopt_mixed",
-        "--speculative-moe-runner-backend": "triton",
-        "--speculative-accept-threshold-single": "1.0",
-        "--speculative-accept-threshold-acc": "1.0",
     }
+    if mtp_enabled:
+        values.update({
+            "--speculative-algorithm": "EAGLE",
+            "--speculative-num-steps": "3",
+            "--speculative-eagle-topk": "1",
+            "--speculative-num-draft-tokens": "4",
+            "--speculative-draft-model-path": model_path,
+            "--speculative-draft-model-quantization": "modelopt_mixed",
+            "--speculative-moe-runner-backend": "triton",
+            "--speculative-accept-threshold-single": "1.0",
+            "--speculative-accept-threshold-acc": "1.0",
+        })
     for option, value in values.items():
         result = _replace_argument(result, option, value)
-    for flag in ("--qwen-exo-sm120-fast", "--speculative-use-rejection-sampling", "--disable-shared-experts-fusion"):
+    flags = ("--qwen-exo-sm120-fast", "--disable-shared-experts-fusion")
+    if mtp_enabled:
+        flags = ("--qwen-exo-sm120-fast", "--speculative-use-rejection-sampling", "--disable-shared-experts-fusion")
+    for flag in flags:
         if flag not in result:
             result.append(flag)
     return result
@@ -137,14 +188,21 @@ def validate_sm120_profile_args(args: Any) -> None:
             raise ValueError(f"SM120 fast profile requires {name}=1")
     if args.quantization != "modelopt_mixed" or args.moe_runner_backend != "marlin":
         raise ValueError("SM120 fast profile requires ModelOpt mixed weights and Marlin experts")
-    if str(args.speculative_algorithm).upper() != "EAGLE":
-        raise ValueError("SM120 fast profile requires native EAGLE MTP")
-    if (args.speculative_num_steps, args.speculative_eagle_topk, args.speculative_num_draft_tokens) != (3, 1, 4):
-        raise ValueError("SM120 fast profile requires EAGLE steps=3, topk=1, verify width=4")
-    if not args.speculative_use_rejection_sampling:
-        raise ValueError("SM120 fast profile requires exact rejection sampling")
-    if (args.speculative_accept_threshold_single, args.speculative_accept_threshold_acc) != (1.0, 1.0):
-        raise ValueError("Exact rejection sampling requires both accept thresholds to be 1")
+    if _mtp_enabled():
+        if str(args.speculative_algorithm).upper() != "EAGLE":
+            raise ValueError("SM120 fast profile requires native EAGLE MTP")
+        if (args.speculative_num_steps, args.speculative_eagle_topk, args.speculative_num_draft_tokens) != (3, 1, 4):
+            raise ValueError("SM120 fast profile requires EAGLE steps=3, topk=1, verify width=4")
+        if not args.speculative_use_rejection_sampling:
+            raise ValueError("SM120 fast profile requires exact rejection sampling")
+        if (args.speculative_accept_threshold_single, args.speculative_accept_threshold_acc) != (1.0, 1.0):
+            raise ValueError("Exact rejection sampling requires both accept thresholds to be 1")
+    else:
+        if any(getattr(args, name, None) is not None for name in (
+            "speculative_algorithm", "speculative_draft_model_path", "speculative_num_steps",
+            "speculative_eagle_topk", "speculative_num_draft_tokens", "speculative_token_map",
+        )) or bool(getattr(args, "speculative_use_rejection_sampling", False)):
+            raise ValueError("SM120 MTP is disabled but speculative decoding arguments remain")
     if bool(getattr(args, "enable_lora", False)):
         raise ValueError("SM120 fast profile does not support runtime LoRA")
     if bool(getattr(args, "qwen_exo_moe_cpu_offload", False)):

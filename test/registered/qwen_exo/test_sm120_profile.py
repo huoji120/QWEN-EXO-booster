@@ -16,6 +16,11 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+@pytest.fixture(autouse=True)
+def isolated_mtp_environment(monkeypatch):
+    monkeypatch.delenv("QWEN_EXO_SM120_MTP_ENABLED", raising=False)
+
+
 def native_config():
     layout = _QWEN_EXO_LAYOUTS["Qwen4ExpForConditionalGeneration"][0]
     text = copy.deepcopy(layout["text_structure"])
@@ -69,6 +74,37 @@ def test_launch_profile_overrides_coupled_precision_without_changing_capacity(tm
     assert original[original.index("--moe-runner-backend") + 1] == "flashinfer_cutlass"
 
 
+def test_schema2_ple_binding_overrides_stale_cli_without_moving_draft(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "fast"
+    write_native(source); build_profile(source, target)
+    config = json.loads((target / "config.json").read_text())
+    config["qwen_exo_native_mid_lora"] = {"schema": 2, "serving_ple": {
+        "backend": "nvidia_fp8_global_scale", "model_path": str(source),
+        "file": "existing.safetensors", "sha256": "a" * 64}}
+    (target / "config.json").write_text(json.dumps(config))
+    result = configure_sm120_profile_arguments(["--enable-qwen-exo", "--model-path", str(target),
+        "--qwen4-ple-disk-path", "stale-backend"])
+    assert result[result.index("--qwen4-ple-disk-path") + 1] == str(source.resolve())
+    assert result[result.index("--speculative-draft-model-path") + 1] == str(target)
+    first = ModelIdentity.from_path(target).fingerprint
+    config["qwen_exo_native_mid_lora"]["serving_ple"]["sha256"] = "b" * 64
+    (target / "config.json").write_text(json.dumps(config))
+    assert ModelIdentity.from_path(target).fingerprint != first
+
+
+@pytest.mark.parametrize("change", [
+    {"backend": "rowscale"}, {"model_path": "relative"},
+    {"file": "../escape.safetensors"}, {"sha256": "not-a-hash"}, {"extra": True},
+])
+def test_schema2_ple_binding_rejects_invalid_descriptor(tmp_path, change):
+    from qwen_exo_booster.sm120_profile import native_lora_serving_ple_path
+    binding = {"backend": "nvidia_fp8_global_scale", "model_path": str(tmp_path),
+               "file": "existing.safetensors", "sha256": "a" * 64}
+    binding.update(change)
+    with pytest.raises(ValueError, match="serving_ple_binding_invalid"):
+        native_lora_serving_ple_path({"qwen_exo_native_mid_lora": {"schema": 2, "serving_ple": binding}})
+
+
 def test_marker_cannot_be_enabled_independently_or_partially(tmp_path):
     source = tmp_path / "source"; write_native(source)
     with pytest.raises(ValueError, match="marked"):
@@ -99,6 +135,62 @@ def test_runtime_rejects_incompatible_numerical_contracts(field,value):
     setattr(args,field,value)
     with pytest.raises(ValueError):
         validate_sm120_profile_args(args)
+
+
+def test_mtp_off_removes_stale_speculation_without_changing_precision_or_capacity(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "fast"
+    write_native(source)
+    build_profile(source, target)
+    original = ["--enable-qwen-exo", "--model-path", str(target),
+        "--speculative-algorithm=EAGLE", "--speculative-num-steps", "3",
+        "--speculative-token-map", "old-map.json", "--speculative-use-rejection-sampling",
+        "--speculative-draft-model-path", "old-draft", "--max-running-requests", "10",
+        "--mem-fraction-static", "0.95", "--qwen4-host-kv-cache"]
+    before = list(original)
+    monkeypatch.setenv("QWEN_EXO_SM120_MTP_ENABLED", "0")
+    result = configure_sm120_profile_arguments(original)
+    assert original == before
+    assert not any(token.startswith("--speculative-") for token in result)
+    values = {result[i]: result[i + 1] for i in range(len(result) - 1)
+              if result[i].startswith("--") and not result[i + 1].startswith("--")}
+    assert values["--quantization"] == "modelopt_mixed"
+    assert values["--moe-runner-backend"] == "marlin"
+    assert values["--dtype"] == "bfloat16"
+    assert values["--max-running-requests"] == "10"
+    assert values["--mem-fraction-static"] == "0.95"
+    assert "--qwen4-host-kv-cache" in result
+    assert "--qwen-exo-sm120-fast" in result
+    monkeypatch.setenv("QWEN_EXO_SM120_MTP_ENABLED", "1")
+    restored = configure_sm120_profile_arguments(result)
+    assert restored[restored.index("--speculative-algorithm") + 1] == "EAGLE"
+    assert "--speculative-use-rejection-sampling" in restored
+
+
+@pytest.mark.parametrize("field,value", [
+    ("speculative_algorithm", "EAGLE"), ("speculative_draft_model_path", "draft"),
+    ("speculative_num_steps", 3), ("speculative_eagle_topk", 1),
+    ("speculative_num_draft_tokens", 4), ("speculative_token_map", "map.json"),
+    ("speculative_use_rejection_sampling", True), ("quantization", "fp8"),
+    ("moe_runner_backend", "triton"), ("dtype", "float16"),
+])
+def test_mtp_off_rejects_stale_speculation_and_precision_changes(monkeypatch, field, value):
+    monkeypatch.setenv("QWEN_EXO_SM120_MTP_ENABLED", "0")
+    args = valid_args()
+    for name in ("speculative_algorithm", "speculative_draft_model_path", "speculative_num_steps",
+                 "speculative_eagle_topk", "speculative_num_draft_tokens", "speculative_token_map"):
+        setattr(args, name, None)
+    args.speculative_use_rejection_sampling = False
+    validate_sm120_profile_args(args)
+    setattr(args, field, value)
+    with pytest.raises(ValueError):
+        validate_sm120_profile_args(args)
+
+
+@pytest.mark.parametrize("value", ["", "false", "true", "2"])
+def test_invalid_mtp_override_fails_closed(monkeypatch, value):
+    monkeypatch.setenv("QWEN_EXO_SM120_MTP_ENABLED", value)
+    with pytest.raises(ValueError, match="must be 0 or 1"):
+        validate_sm120_profile_args(valid_args())
 
 
 def test_hc_large_row_fallback_uses_the_same_quantized_weights():

@@ -1646,6 +1646,7 @@ class Scheduler(
             )
             if self.result_queue and (
                 resident_handoff
+                or self._has_pending_qwen4_non_spec_warm_owner()
                 or self._has_pending_compaction_export()
                 or (
                     self._supports_target_only_lane()
@@ -3761,12 +3762,14 @@ class Scheduler(
         fairness = getattr(self, "_qwen_exo_prefill_fairness", None)
         if fairness is None:
             return False
-        # Only the native Flash-Next path audited for parked KV/GDN/PLE owners.
-        # In particular, spec must not use enable_mixed_chunk, and rank-local
-        # decisions must not diverge under DP synchronization or PP/disagg.
+        # Preserve the existing EAGLE gate. Ordinary native Qwen4 has no
+        # resident mode buffers, and opts in through its own stricter capability.
         if (
-            self.spec_algorithm != SpeculativeAlgorithm.EAGLE
-            or not self._supports_target_only_lane()
+            not (
+                (self.spec_algorithm == SpeculativeAlgorithm.EAGLE
+                 and self._supports_target_only_lane())
+                or self._supports_qwen4_non_spec_fairness()
+            )
             or self.ps.pp_size != 1
             or self.disaggregation_mode != DisaggregationMode.NULL
             or self.require_mlp_sync
@@ -3780,6 +3783,89 @@ class Scheduler(
         return fairness.should_yield_to_decode(
             decoding=not running_batch.is_prefill_only
             and any(not req.finished() for req in running_batch.reqs)
+        )
+
+    def _supports_qwen4_non_spec_fairness(self) -> bool:
+        """Single-device native Qwen4 fairness without speculative lane state."""
+        return (
+            self.spec_algorithm.is_none()
+            and getattr(self.server_args, "enable_qwen_exo", False)
+            and getattr(self.model_config.hf_text_config, "model_type", "")
+            in {"qwen4_exp", "qwen4_exp_text"}
+            and all(
+                getattr(getattr(self, "ps", None), dimension, 0) == 1
+                for dimension in (
+                    "tp_size", "pp_size", "dp_size", "attn_cp_size",
+                    "attn_dp_size", "dcp_size",
+                )
+            )
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and not self.require_mlp_sync
+            and not self.enable_hisparse
+            and not self.is_hybrid_swa
+            and self.dllm_config is None
+            and not self.is_mixed_chunk
+            and not self.enable_lora
+            and not self.enable_pdmux
+            and self.decode_offload_manager is None
+        )
+
+    def _can_yield_qwen4_warm_chunk(self, *, prefill_delayed: bool) -> bool:
+        owner = self.chunked_req
+        return (
+            getattr(self, "_qwen_exo_prefill_fairness", None) is not None
+            and (
+                (self._supports_qwen4_resident_lanes()
+                 and self._qwen_exo_active_target_only is False)
+                or self._supports_qwen4_non_spec_fairness()
+            )
+            and not prefill_delayed
+            and owner is not None and not owner.finished()
+            and not is_background_request(owner)
+            and not is_dflash_target_only_request(owner)
+            and getattr(owner, "session", None) is None
+            and getattr(owner, "session_id", None) is None
+            and self.chunked_prefill_size is not None
+            and self.schedule_policy == "fcfs"
+            and not self.enable_hierarchical_cache
+            and not self.server_args.enable_flexkv
+            and any(
+                not is_background_request(req)
+                and getattr(req, "session", None) is None
+                and getattr(req, "session_id", None) is None
+                for req in self.waiting_queue
+            )
+            and (not self.enable_priority_scheduling or all(
+                req.priority == owner.priority for req in self.waiting_queue
+                if not is_background_request(req)
+            ))
+            and getattr(self, "_qwen_exo_warm_prefill_owner_id", None) != owner.rid
+        )
+
+    def _has_pending_qwen4_non_spec_warm_owner(self) -> bool:
+        # A warm detour reads the held owner's prefix and reserves its next
+        # chunk. Commit that owner's outstanding result before planning it;
+        # ordinary decode overlap and all EAGLE lane handoffs stay unchanged.
+        return (
+            self._supports_qwen4_non_spec_fairness()
+            and self._can_yield_qwen4_warm_chunk(
+                prefill_delayed=self.prefill_delayer is not None
+            )
+            # Decode turns never reach warm admission. Include final-prefill
+            # requests that the planner will merge, but not the held chunk.
+            and not self._qwen_exo_prefill_fairness.should_yield_to_decode(
+                decoding=any(
+                    req is not self.chunked_req and not req.finished()
+                    for batch in (self.running_batch, self.last_batch)
+                    if batch is not None and not batch.is_prefill_only
+                    for req in batch.reqs
+                )
+            )
+            and any(
+                req is self.chunked_req
+                for batch, _ in self.result_queue
+                for req in batch.reqs
+            )
         )
 
     def _supports_qwen4_resident_lanes(self) -> bool:
@@ -4154,32 +4240,11 @@ class Scheduler(
             != self._qwen_exo_active_target_only
         )
         warm_owner = self.chunked_req
-        warm_head = next(
-            (req for req in self.waiting_queue
-             if not is_background_request(req) and getattr(req, "session", None) is None
-             and getattr(req, "session_id", None) is None),
-            None,
-        )
         yield_warm_chunk = (
-            fairness is not None and resident_lanes
-            and prefill_delayer_single_pass is None
-            and self._qwen_exo_active_target_only is False
-            and warm_owner is not None and not warm_owner.finished()
-            and not is_background_request(warm_owner)
-            and not is_dflash_target_only_request(warm_owner)
-            and getattr(warm_owner, "session", None) is None
-            and getattr(warm_owner, "session_id", None) is None
-            and self.chunked_prefill_size is not None
-            and self.schedule_policy == "fcfs"
-            and not self.enable_hierarchical_cache
-            and not self.server_args.enable_flexkv
-            and not yield_background_chunk and not yield_parked_chunk
-            and warm_head is not None
-            and (not self.enable_priority_scheduling or all(
-                req.priority == warm_owner.priority for req in self.waiting_queue
-                if not is_background_request(req)
-            ))
-            and getattr(self, "_qwen_exo_warm_prefill_owner_id", None) != warm_owner.rid
+            not yield_background_chunk and not yield_parked_chunk
+            and self._can_yield_qwen4_warm_chunk(
+                prefill_delayed=prefill_delayer_single_pass is not None
+            )
         )
         warm_matches = 0
         work_admission = (
