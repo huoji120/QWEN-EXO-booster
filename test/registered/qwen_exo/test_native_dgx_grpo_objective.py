@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from qwen_exo_booster.native_grpo_objective import (
+from qwen_exo_booster.native_dgx_grpo_objective import (
     chunked_grpo_loss,
     grpo_token_terms,
     selected_logprobs,
@@ -233,3 +233,41 @@ def test_nonfinite_upstream_gradient_rejected():
     loss = chunked_grpo_loss(hidden, weight, labels, old, ref, 1., normalizer=7)
     with pytest.raises(ValueError, match="upstream gradient must be finite"):
         loss.backward(torch.tensor(math.nan))
+
+
+@pytest.mark.parametrize("length", [36, 37, 41])
+@pytest.mark.parametrize("advantage", [1.25, -1.25])
+def test_cp4_boundary_and_zero_action_gradients_match_global_dense(length, advantage):
+    from qwen_exo_booster.native_context_collectives import ContextLayout
+    from qwen_exo_booster.native_dgx_grpo_objective import context_grpo_loss, context_selected_logprobs
+    generator = torch.Generator().manual_seed(99)
+    hidden = torch.randn(1, length, 4, dtype=torch.float64, generator=generator) * .1
+    weight = torch.randn(13, 4, dtype=torch.float64, generator=generator) * .2
+    labels = torch.full((1, length), -100, dtype=torch.int64)
+    boundary = ContextLayout.from_total(length, 1, 4).offset
+    labels[0, boundary] = 3
+    labels[0, -1] = 7
+    old = _dense_scores(hidden, weight, labels).detach() - .03
+    ref = old + .01
+    full = hidden.clone().requires_grad_()
+    expected = _dense_terms(_dense_scores(full, weight, labels), old, ref, advantage, .2, .02)[0].sum() / 18
+    expected.backward()
+    gradients, scores, losses = [], [], []
+    for rank in range(4):
+        layout = ContextLayout.from_total(length, rank, 4)
+        local = hidden[:, layout.offset:layout.offset + layout.local_length].clone().requires_grad_()
+        positions, values = context_selected_logprobs(local, weight, labels, layout, chunk_size=1)
+        scores.extend(zip(positions.tolist(), values.tolist()))
+        loss = context_grpo_loss(local, weight, labels, layout, old, ref, advantage,
+                                 normalizer=18, chunk_size=1)
+        loss.backward()
+        assert local.grad is not None
+        if positions.numel() == 0:
+            assert loss.item() == 0 and torch.count_nonzero(local.grad) == 0
+        gradients.append(local.grad)
+        losses.append(loss.detach())
+    assert [index for index, _ in scores] == [0, 1]
+    torch.testing.assert_close(torch.stack(losses).sum(), expected)
+    torch.testing.assert_close(torch.cat(gradients, dim=1), full.grad, rtol=1e-12, atol=1e-12)
+    assert torch.count_nonzero(gradients[0][:, -1]) > 0
+    assert torch.count_nonzero(gradients[1]) == 0

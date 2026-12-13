@@ -1,14 +1,16 @@
-"""Compact synthetic fixtures exercise validation only; no model or GPU calls."""
+"""CPU-only provenance, full-context, grouping and command-boundary regressions."""
 
 import copy
 import hashlib
 import json
 import math
+import runpy
+import sys
 from pathlib import Path
 
 import pytest
 
-from qwen_exo_booster.native_grpo_data import (
+from qwen_exo_booster.native_dgx_grpo_data import (
     BATCH_SCHEMA, ROLLOUT_SCHEMA, SAMPLING, SCORE_SCHEMA,
     canonical_sha256, load_batch, prepare_batch,
 )
@@ -25,7 +27,7 @@ def test_batch_rejects_source_tree_output_before_reading_inputs(tmp_path, monkey
         prepare_batch(tmp_path / "missing-rollouts.jsonl", tmp_path / "missing-scores.jsonl", output)
 
 
-def _records(tasks=3, size=10):
+def _records(tasks=3, size=4):
     rows = []
     for task in range(tasks):
         for sample in range(size):
@@ -53,7 +55,7 @@ def _records(tasks=3, size=10):
 def _scores(rows):
     return [{"schema": SCORE_SCHEMA, "task_id": row["task_id"],
              "rollout_id": row["rollout_id"], "rollout_sha256": canonical_sha256(row),
-             "reward": (index % 10) / 9, "evidence": ["synthetic fixture evidence only"],
+             "reward": (index % 4) / 3, "evidence": ["synthetic fixture evidence only"],
              "judge_id": "synthetic-test-judge", "verifier": {"status": "unknown", "artifact_sha256": None}}
             for index, row in enumerate(rows)]
 
@@ -61,27 +63,28 @@ def _scores(rows):
 def _write(tmp_path, rows, scores=None):
     rollouts = tmp_path / "rollouts.jsonl"
     judged = tmp_path / "scores.jsonl"
-    rollouts.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-    judged.write_text("\n".join(json.dumps(s) for s in (_scores(rows) if scores is None else scores)) + "\n",
+    rollouts.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    judged.write_text("\n".join(json.dumps(s, ensure_ascii=False) for s in (_scores(rows) if scores is None else scores)) + "\n",
                       encoding="utf-8")
     return rollouts, judged, tmp_path / "batch.json"
 
 
-def test_default_thirty_rollouts_population_advantages_and_source_hashes(tmp_path):
+def test_default_twelve_rollouts_population_advantages_and_source_hashes(tmp_path):
     rows = _records()
     paths = _write(tmp_path, rows)
     report = prepare_batch(*paths)
     batch = load_batch(paths[2])
     assert batch["schema"] == BATCH_SCHEMA
-    assert report["rollouts"] == 30 and report["tasks"] == 3
+    assert report["rollouts"] == 12 and report["tasks"] == 3
+    assert report["group_size"] == 4 and report["max_tokens"] == 262144
     assert report["training_started"] is False
-    assert report["action_tokens"] == 60
+    assert report["action_tokens"] == 24
     assert batch["source"]["rollouts_sha256"] == hashlib.sha256(paths[0].read_bytes()).hexdigest()
     assert batch["source"]["scores_sha256"] == hashlib.sha256(paths[1].read_bytes()).hexdigest()
     for group in batch["groups"]:
         rewards = [r["reward"] for r in group["rollouts"]]
-        mean = sum(rewards) / 10
-        std = math.sqrt(sum((r - mean) ** 2 for r in rewards) / 10)
+        mean = sum(rewards) / 4
+        std = math.sqrt(sum((r - mean) ** 2 for r in rewards) / 4)
         assert group["reward_mean"] == pytest.approx(mean)
         assert group["reward_std"] == pytest.approx(std)
         for row in group["rollouts"]:
@@ -150,7 +153,7 @@ def test_rejects_invalid_rollout_boundaries(tmp_path, change):
 @pytest.mark.parametrize("field", ["input_ids", "output_ids"])
 def test_full_request_budget_rejects_oversized_step(tmp_path, field):
     rows = _records(1, 2)
-    rows[0]["steps"][0][field] = [1] * 30001
+    rows[0]["steps"][0][field] = [1] * 262145
     paths = _write(tmp_path, rows)
     with pytest.raises(ValueError, match="budget"):
         prepare_batch(*paths, expected_tasks=1, group_size=2)
@@ -229,10 +232,10 @@ def test_nonfinite_old_logprobs_rejected_at_json_boundary(tmp_path, value):
 
 
 def test_exact_default_group_and_task_counts(tmp_path):
-    paths = _write(tmp_path, _records(2, 10))
+    paths = _write(tmp_path, _records(2, 4))
     with pytest.raises(ValueError, match="exact task count"):
         prepare_batch(*paths)
-    paths = _write(tmp_path, _records(3, 9))
+    paths = _write(tmp_path, _records(3, 3))
     with pytest.raises(ValueError, match="exact task count"):
         prepare_batch(*paths)
 
@@ -272,3 +275,138 @@ def test_existing_output_is_not_overwritten(tmp_path):
     with pytest.raises(FileExistsError):
         prepare_batch(*paths)
     assert paths[2].read_text(encoding="utf-8") == "preserve"
+
+
+@pytest.mark.parametrize("group_size", [2, 5, 8])
+def test_configurable_uniform_group_size(tmp_path, group_size):
+    paths = _write(tmp_path, _records(2, group_size))
+    report = prepare_batch(*paths, expected_tasks=2, group_size=group_size)
+    assert report["rollouts"] == 2 * group_size
+    assert all(len(g["rollouts"]) == group_size for g in load_batch(paths[2])["groups"])
+
+
+def test_nonuniform_groups_rejected_without_dropping(tmp_path):
+    rows = _records(2, 5)
+    rows = [r for r in rows if r["rollout_id"] not in ("task-0-sample-3", "task-0-sample-4")]
+    paths = _write(tmp_path, rows)
+    with pytest.raises(ValueError, match="exact task count and group size"):
+        prepare_batch(*paths, expected_tasks=2)
+    assert not paths[2].exists()
+
+
+@pytest.mark.parametrize("group_size", [0, 1, True, 2.0])
+def test_group_size_requires_at_least_two_integer_rollouts(tmp_path, group_size):
+    with pytest.raises(ValueError, match="group_size"):
+        prepare_batch(tmp_path / "missing", tmp_path / "missing-scores", tmp_path / "batch.json",
+                      group_size=group_size)
+
+
+@pytest.mark.parametrize("key,value", [("group_size", 1), ("max_tokens", 262145)])
+def test_rehashed_batch_cannot_weaken_group_or_context_limits(tmp_path, key, value):
+    paths = _write(tmp_path, _records())
+    prepare_batch(*paths)
+    batch = json.loads(paths[2].read_text(encoding="utf-8"))
+    batch[key] = value
+    batch["batch_sha256"] = canonical_sha256({k: v for k, v in batch.items() if k != "batch_sha256"})
+    paths[2].write_text(json.dumps(batch), encoding="utf-8")
+    with pytest.raises(ValueError, match=key):
+        load_batch(paths[2])
+
+
+def test_full_256k_settled_history_is_preserved_without_cropping(tmp_path):
+    rows = _records(1)
+    for row in rows:
+        first = row["steps"][0]
+        second = row["steps"][1]
+        # A long observation precedes another generated action; no 64K windowing.
+        second["input_ids"] = first["input_ids"] + first["output_ids"] + [777] * (262144 - 5)
+        row["final_input_ids"] = second["input_ids"] + second["output_ids"] + [778]
+        assert len(row["final_input_ids"]) == 262144
+    paths = _write(tmp_path, rows)
+    report = prepare_batch(*paths, expected_tasks=1)
+    batch = load_batch(paths[2])
+    assert report["max_tokens"] == 262144
+    assert report["action_tokens"] == 8
+    for original, prepared in zip(rows, batch["groups"][0]["rollouts"]):
+        assert prepared["steps"] == original["steps"]
+        assert prepared["final_input_ids"] == original["final_input_ids"]
+        assert prepared["rollout_sha256"] == canonical_sha256(original)
+
+
+def test_terminal_observation_over_256k_is_rejected_not_cropped(tmp_path):
+    rows = _records(1)
+    rows[0]["final_input_ids"].extend([888] * (262145 - len(rows[0]["final_input_ids"])))
+    paths = _write(tmp_path, rows)
+    with pytest.raises(ValueError, match="settled tool history exceeds token budget"):
+        prepare_batch(*paths, expected_tasks=1)
+    assert not paths[2].exists()
+
+
+def test_configured_context_above_256k_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="cannot exceed 262144"):
+        prepare_batch(tmp_path / "missing", tmp_path / "missing-scores", tmp_path / "batch.json",
+                      max_tokens=262145)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("trailing_newline", [False, True])
+def test_unicode_jsonl_uses_physical_newlines_and_preserves_raw_hashes(tmp_path, newline, trailing_newline):
+    rows = _records(1)
+    for row in rows:
+        row["task_id"] = "任务\u0085上下文\u2028测试\u2029"
+    scores = _scores(rows)
+    scores[0]["evidence"] = ["证据\u0085一\u2028二\u2029三"]
+    paths = _write(tmp_path, rows, scores)
+    for path, records in zip(paths[:2], (rows, scores)):
+        text = newline.join(json.dumps(record, ensure_ascii=False) for record in records)
+        path.write_bytes((text + (newline if trailing_newline else "")).encode("utf-8"))
+    prepare_batch(*paths, expected_tasks=1)
+    batch = load_batch(paths[2])
+    assert batch["groups"][0]["task_id"] == rows[0]["task_id"]
+    assert batch["groups"][0]["rollouts"][0]["score"]["evidence"] == scores[0]["evidence"]
+    assert batch["source"]["rollouts_sha256"] == hashlib.sha256(paths[0].read_bytes()).hexdigest()
+    assert batch["source"]["scores_sha256"] == hashlib.sha256(paths[1].read_bytes()).hexdigest()
+
+
+def test_mixed_tied_and_non_tied_groups_retain_all_rollouts(tmp_path):
+    rows = _records(2)
+    scores = _scores(rows)
+    for score in scores[:4]:
+        score["reward"] = 0.25
+    paths = _write(tmp_path, rows, scores)
+    report = prepare_batch(*paths, expected_tasks=2)
+    batch = load_batch(paths[2])
+    assert report["tied_groups"] == 1 and not report["all_groups_tied"]
+    assert all(r["advantage"] == 0 for r in batch["groups"][0]["rollouts"])
+    assert any(r["advantage"] != 0 for r in batch["groups"][1]["rollouts"])
+    assert sum(len(g["rollouts"]) for g in batch["groups"]) == 8
+
+
+def _train_cli():
+    script = Path(__file__).resolve().parents[3] / "scripts" / "qwen_exo" / "train_dgx_grpo.py"
+    return runpy.run_path(str(script))["main"]
+
+
+def _cli_inputs():
+    return ["train_dgx_grpo.py", "--batch", "batch.json", "--profile", "profile",
+            "--initial-adapter", "actor.safetensors", "--reference-adapter", "reference.safetensors"]
+
+
+@pytest.mark.parametrize("authorization", [[], ["--authorize-gpu"], ["--authorize-training"]])
+def test_cli_training_requires_both_authorizations_before_importing_backend(monkeypatch, authorization, capsys):
+    import builtins
+
+    main = _train_cli()
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "qwen_exo_booster.native_dgx_grpo_training" or name.startswith("torch"):
+            raise AssertionError("unauthorized training imported a backend")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    monkeypatch.setattr(sys, "argv", _cli_inputs() + ["--mode", "train", "--output", "checkpoint"] + authorization)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "requires --authorize-gpu and --authorize-training" in capsys.readouterr().err

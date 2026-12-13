@@ -223,3 +223,58 @@ def chunked_grpo_loss(hidden, weight, labels, old_logprobs, ref_logprobs, advant
     shape_only = torch.zeros(source.numel(), device=hidden.device, dtype=dtype)
     old, ref, advantage = _observations(shape_only, old_logprobs, ref_logprobs, advantage)
     return _ChunkedGRPO.apply(hidden, weight, source, target, old, ref, advantage, normalizer, clip_epsilon, beta, chunk_size)
+
+
+def context_action_indices(labels, layout):
+    """Map global target labels to their preceding-token CP owner and action index."""
+    if labels.dtype != torch.int64 or labels.shape != (1, layout.total_length):
+        raise ValueError("grpo_context_labels_invalid")
+    targets = (labels[0, 1:] != -100).nonzero().flatten() + 1
+    owners = (targets - 1 >= layout.offset) & (targets - 1 < layout.offset + layout.local_length)
+    action = owners.nonzero().flatten()
+    return targets[owners] - 1 - layout.offset, labels[0, targets[owners]], action
+
+
+def _context_head_contract(hidden, weight, labels, layout, chunk_size):
+    _positive_integer(chunk_size, "chunk_size")
+    if (hidden.ndim != 3 or hidden.shape[:2] != (1, layout.local_length)
+            or hidden.dtype not in _DTYPES or weight.ndim != 2
+            or weight.shape[1] != hidden.shape[-1] or weight.dtype != hidden.dtype
+            or weight.device != hidden.device or weight.requires_grad
+            or labels.device != hidden.device):
+        raise ValueError("grpo_context_head_invalid")
+    source, target, action = context_action_indices(labels, layout)
+    if bool(((target < 0) | (target >= weight.shape[0])).any()):
+        raise ValueError("grpo_context_target_invalid")
+    _finite(hidden, "hidden")
+    return source, target, action
+
+
+@torch.no_grad()
+def context_selected_logprobs(hidden, weight, labels, layout, *, chunk_size=128):
+    """Return local action positions and probabilities; zero-action ranks are legal."""
+    source, target, action = _context_head_contract(hidden, weight, labels, layout, chunk_size)
+    dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+    result = torch.empty(source.numel(), dtype=dtype, device=hidden.device)
+    flat = hidden.reshape(-1, hidden.shape[-1])
+    with torch.autocast(device_type=hidden.device.type, enabled=False):
+        for start in range(0, source.numel(), chunk_size):
+            stop = start + chunk_size
+            result[start:stop] = _selected(_logits(flat[source[start:stop]], weight), target[start:stop])
+    return action, result
+
+
+def context_grpo_loss(hidden, weight, labels, layout, old_logprobs, ref_logprobs,
+                      advantage, *, normalizer, clip_epsilon=.2, beta=.02, chunk_size=128):
+    """Local loss/global trajectory denominator; backward includes zero-action owners."""
+    _positive_integer(normalizer, "normalizer")
+    _settings(clip_epsilon, beta)
+    source, target, action = _context_head_contract(hidden, weight, labels, layout, chunk_size)
+    count = int((labels[:, 1:] != -100).sum())
+    dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+    old, ref, adv = _observations(torch.zeros(count, dtype=dtype, device=hidden.device),
+                                  old_logprobs, ref_logprobs, advantage)
+    if adv.ndim:
+        adv = adv[action]
+    return _ChunkedGRPO.apply(hidden, weight, source, target, old[action], ref[action],
+                              adv, normalizer, clip_epsilon, beta, chunk_size)

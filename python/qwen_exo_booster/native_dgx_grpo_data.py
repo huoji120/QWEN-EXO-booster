@@ -1,4 +1,4 @@
-"""CPU-only, fail-closed preparation of immutable native Agent GRPO batches."""
+"""CPU-only, fail-closed preparation of immutable native DGX GRPO batches."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 
-ROLLOUT_SCHEMA = "native-agent-grpo-rollout-v1"
-SCORE_SCHEMA = "native-agent-grpo-score-v1"
-BATCH_SCHEMA = "native-agent-grpo-batch-v1"
+ROLLOUT_SCHEMA = "native-dgx-grpo-rollout-v1"
+SCORE_SCHEMA = "native-dgx-grpo-score-v1"
+BATCH_SCHEMA = "native-dgx-grpo-batch-v1"
 SAMPLING = {
     "temperature": 1.0,
     "top_p": 1.0,
@@ -203,7 +203,11 @@ def _json(data: str) -> Any:
 def _jsonl(path: str | Path) -> tuple[list[dict], str]:
     content = Path(path).read_bytes()
     rows = []
-    for line_number, line in enumerate(content.decode("utf-8-sig").splitlines(), 1):
+    # JSON strings may contain U+0085/U+2028/U+2029; only physical LF separates records.
+    lines = content.decode("utf-8-sig").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for line_number, line in enumerate(lines, 1):
         if not line.strip():
             raise ValueError(f"{path}:{line_number}: blank JSONL record")
         try:
@@ -284,7 +288,7 @@ def _groups(rows: list[dict], scores: list[dict], *, expected_tasks: int,
 
 def prepare_batch(rollouts_path: str | Path, scores_path: str | Path,
                   output_path: str | Path, *, expected_tasks: int = 3,
-                  group_size: int = 10, max_tokens: int = 30000) -> dict:
+                  group_size: int = 4, max_tokens: int = 262144) -> dict:
     """Validate all records before creating output; never infer rewards or repair history."""
     output = Path(output_path).expanduser().resolve()
     if output.is_relative_to(Path(__file__).resolve().parents[2]):
@@ -292,8 +296,10 @@ def prepare_batch(rollouts_path: str | Path, scores_path: str | Path,
     for key, value in (("expected_tasks", expected_tasks), ("group_size", group_size),
                        ("max_tokens", max_tokens)):
         _positive_int(value, key)
-    if max_tokens > 30000:
-        raise ValueError("max_tokens: cannot exceed 30000")
+    if group_size < 2:
+        raise ValueError("group_size: at least two rollouts per task required")
+    if max_tokens > 262144:
+        raise ValueError("max_tokens: cannot exceed 262144")
     rows, rollout_hash = _jsonl(rollouts_path)
     scores, score_hash = _jsonl(scores_path)
     groups = _groups(rows, scores, expected_tasks=expected_tasks,
@@ -332,8 +338,10 @@ def load_batch(path: str | Path) -> dict:
     _actor_sampling(batch["actor"], batch["sampling"])
     _positive_int(batch["max_tokens"], "batch.max_tokens")
     _positive_int(batch["group_size"], "batch.group_size")
-    if batch["max_tokens"] > 30000:
-        raise ValueError("batch.max_tokens: cannot exceed 30000")
+    if batch["group_size"] < 2:
+        raise ValueError("batch.group_size: at least two rollouts per task required")
+    if batch["max_tokens"] > 262144:
+        raise ValueError("batch.max_tokens: cannot exceed 262144")
     _keys(batch["source"], {"rollouts_sha256", "scores_sha256"}, "batch.source")
     for key, value in batch["source"].items():
         _sha(value, f"batch.source.{key}")
