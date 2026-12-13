@@ -1,15 +1,15 @@
-"""Opt-in same-expert multi-route BF16 MMA experiment for SM121.
+"""Opt-in same-expert multi-route BF16 MMA experiment for SM120/SM121.
 
 Sixteen REAL route slots share a decoded NVFP4 weight tile. Groups with fewer
 than eight live rows retain the existing four-row ordered FP32 projection;
 empty groups perform no projection. The GPU-only invocation-owned plan scatters
 back to original route slots, including duplicate experts and padding.
 
-Only dense base-projection reduction order changes. Original rank4 A/B terms,
+Only dense base-projection reduction order changes. Original rank-four A/B blocks,
 E2M1 * (block_scale * global_scale) -> BF16, activation BF16 boundaries, and
 stable expert/slot BF16 reduction remain. This is not a bitwise-equivalent or
 performance-accepted replacement. QWEN_EXO_NATIVE_ROUTED_GROUPED_GEMM defaults
-off; auto dispatch is restricted to SM121 and M64..1024. No weight cache,
+off; auto dispatch is restricted to SM120/SM121 rank4/8/16 and M64..1024. No weight cache,
 CPU route inspection, shared mutable scratch, TF32, or per-route padded MMA.
 """
 from functools import lru_cache
@@ -26,12 +26,12 @@ MIN_DENSE_ROWS = 8
 def validate(adapter, hidden, ids, weights):
     """Host metadata only; route values are checked on the GPU by the planner."""
     validate_prefill(adapter, hidden, ids, weights)
-    if (torch.cuda.get_device_capability(hidden.device) != (12, 1)
-            or adapter.rank != 4
+    if (torch.cuda.get_device_capability(hidden.device) not in ((12, 0), (12, 1))
+            or adapter.rank not in (4, 8, 16)
             or (adapter.experts, adapter.hidden, adapter.intermediate, adapter.top_k)
             != (512, 2560, 640, 10)
             or not 64 <= hidden.shape[0] <= 1024):
-        raise ValueError("grouped GEMM requires SM121 rank4 512/2560/640/top10 M64..1024")
+        raise ValueError("grouped GEMM requires SM120/SM121 rank4/8/16 512/2560/640/top10 M64..1024")
 
 
 def eligible(adapter, hidden, ids, weights):
@@ -110,13 +110,23 @@ def _kernels():
                 x = tl.load(X + rows[:, None] * K + k[None, :],
                             (routes[:, None] >= 0) & (k[None, :] < K), 0)
                 acc = tl.dot(x, weight, acc, input_precision="ieee", out_dtype=tl.float32)
-            rr = tl.arange(0, R)
+            rr = tl.arange(0, 4)
             b = tl.load(B + (expert * N + n[:, None]) * R + rr[None, :],
                         n[:, None] < N, 0)
             z = tl.load(Z + tl.maximum(routes, 0)[:, None] * R + rr[None, :],
                         routes[:, None] >= 0, 0)
-            # Do not turn rank4 LoRA into another MMA: preserve its product tree.
-            delta = tl.sum(b[None, :, :] * z[:, None, :], 2).to(tl.bfloat16).to(tl.float32)
+            # Preserve each original four-wide FP32 tree, then add blocks in
+            # training order BEFORE the single BF16 cast and scale boundary.
+            # A single rank8/16 reduction or independently rounded blocks differ.
+            delta = tl.sum(b[None, :, :] * z[:, None, :], 2)
+            for block in tl.static_range(1, R // 4):
+                columns = block * 4 + rr
+                b = tl.load(B + (expert * N + n[:, None]) * R + columns[None, :],
+                            n[:, None] < N, 0)
+                z = tl.load(Z + tl.maximum(routes, 0)[:, None] * R + columns[None, :],
+                            routes[:, None] >= 0, 0)
+                delta = delta + tl.sum(b[None, :, :] * z[:, None, :], 2)
+            delta = delta.to(tl.bfloat16).to(tl.float32)
             delta = (delta * SCALE).to(tl.bfloat16).to(tl.float32)
             result = acc.to(tl.bfloat16).to(tl.float32) + delta
             tl.store(Y + tl.maximum(routes, 0)[:, None] * N + n[None, :],

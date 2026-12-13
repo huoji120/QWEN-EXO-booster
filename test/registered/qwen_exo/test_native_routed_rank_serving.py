@@ -439,13 +439,19 @@ def acceptance_loader():
     return module
 
 
+@pytest.mark.parametrize("zero_first_b", [False, True])
 @pytest.mark.parametrize("rank", [4, 8, 16])
-def test_acceptance_loader_reads_every_leaf_and_allows_zero_extra_b(acceptance_loader, monkeypatch, rank):
+def test_acceptance_loader_reads_every_leaf_and_allows_zero_b(acceptance_loader, monkeypatch, rank, zero_first_b):
     gate = acceptance_loader
     monkeypatch.setattr(gate, "EXPERTS", 2)
     monkeypatch.setattr(gate, "HIDDEN", 16)
     monkeypatch.setattr(gate, "INTERMEDIATE", 32)
     leaves = _leaves(rank, zero_extra=True)
+    if zero_first_b:
+        for projections in leaves.values():
+            for name in ("gate_b", "up_b", "down_b"):
+                tensor = projections[name] if rank == 4 else projections[name][0]
+                tensor.zero_()
     stored = {}
     for expert, projections in leaves.items():
         for projection in ("gate", "up", "down"):
@@ -519,8 +525,9 @@ def test_experimental_loader_rejects_expanded_rank_before_cuda_allocation(
         acceptance_loader.load_layer(tmp_path, "unused.safetensors", 47, rank4_only=True)
 
 
-@pytest.mark.parametrize("rank", [4, 8, 16])
-def test_grouped_gemm_keeps_explicit_rank4_gate(monkeypatch, rank):
+@pytest.mark.parametrize("rank", [4, 8, 12, 16, 32])
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1), (10, 0)])
+def test_grouped_gemm_accepts_only_supported_rank_blocks_and_devices(monkeypatch, rank, capability):
     from qwen_exo_booster import native_routed_grouped_gemm as grouped
     device = torch.device("cuda:0")
     def tensor(shape, dtype):
@@ -530,10 +537,13 @@ def test_grouped_gemm_keeps_explicit_rank4_gate(monkeypatch, rank):
                               top_k=10, rank=rank, scale=2., w13=SimpleNamespace(device=device))
     hidden = tensor((64, 2560), torch.bfloat16)
     ids, weights = tensor((64, 10), torch.int32), tensor((64, 10), torch.float32)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (12, 1))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: capability)
+    supported = rank in (4, 8, 16) and capability in ((12, 0), (12, 1))
     with torch.inference_mode():
-        assert grouped.eligible(adapter, hidden, ids, weights) == (rank == 4)
-        if rank != 4:
+        assert grouped.eligible(adapter, hidden, ids, weights) == supported
+        if supported:
+            grouped.validate(adapter, hidden, ids, weights)
+        else:
             with pytest.raises(ValueError, match="rank4"):
                 grouped.validate(adapter, hidden, ids, weights)
 

@@ -122,7 +122,7 @@ def read_adapter_metadata(base_profile, adapter_path):
 
 
 def load_adapter_leaves(adapter, layer_id, rank):
-    """Read every independent rank-four leaf; zero new B is a valid checkpoint."""
+    """Read every independent rank-four leaf; an untrained expert may have zero B."""
     from qwen_exo_booster.native_routed_lora_geometry import expand_routed_targets
 
     adapters = {}
@@ -136,7 +136,7 @@ def load_adapter_leaves(adapter, layer_id, rank):
                 leaves = []
                 for block, target in enumerate(targets):
                     tensor = adapter.get_tensor(target + ".lora_" + suffix)
-                    require_tensor(tensor, shape, torch.float32, nonzero=block == 0)
+                    require_tensor(tensor, shape, torch.float32, nonzero=block == 0 and suffix == "A")
                     leaves.append(tensor)
                 projections[projection + "_" + suffix.lower()] = leaves[0] if rank == 4 else tuple(leaves)
         adapters[expert] = projections

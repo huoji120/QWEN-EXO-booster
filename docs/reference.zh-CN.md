@@ -583,6 +583,15 @@ CUDA 生成与训练现在共用 cache-aware chunked QSA：全量 `[B,1,N,N]` �
 
 `Qwen4ExpForConditionalGeneration` 使用 GDN + QSA、四分支 Gated Residual 和原生 PLE，不能按旧 Qwen3.5 模型直接换目录。官方 NVIDIA checkpoint 是混合精度：主模型 routed experts 为 NVFP4，PLE 为 FP8，MTP experts 为 FP8 分块权重；运行量化名称是 `modelopt_mixed`。
 
+#### SM120 原生 LoRA 分组预填充
+
+`QWEN_EXO_NATIVE_ROUTED_GROUPED_GEMM=1` 显式启用同专家多路由 BF16 Tensor Core 投影；默认关闭，适配 SM120／SM121、routed rank4／8／16及64–1024行。每个16行组至少8条有效路由才进入矩阵路径，稀疏尾组保留原投影。原始NVFP4权重、独立gate/up尺度、完整LoRA、激活和路由归约边界保持；rank8／16仍按独立rank4块顺序累加。基础投影的FP32求和顺序改变，因此不是逐位等价替换。小批decode路径、MTP开关和KV策略不随此开关改变；其他并发／形状仍须单独验收。
+
+8794／SM120／MTP关闭的隔离整模型对照，固定token IDs、冷缓存、各3次正式重复：8K首字中位数从11.585秒降至3.965秒，16K从23.169秒降至7.891秒；回切基线分别为11.580／23.172秒。候选decode约81.8 tokens/s，16项问答与流式／非流式工具输出通过；7组固定续写共141 tokens的top-1一致率为100%，平均NLL增量相对前／后基线分别为0.006075／0.000665。基线观测按哈希保留，部分测量跨受控恢复窗口复用，后基线单独检查漂移。该结果不是256K、任意并发或所有任务质量保证。实际权重组件门禁及图重放入口为 `scripts/qwen_exo/verify_routed_grouped_gemm.py`；上线仍需绑定本机adapter与整模型证据，不因脚本返回成功就自动部署。
+
+另一台8795／SM120保留EAGLE的独立验收：实际adapter的15项组件用例通过；冷缓存8K首字中位数7.776→2.889秒，16K为15.490→5.698秒，回切基线为7.785／15.502秒。16K候选decode为110.93 tokens/s，前／后基线112.05／110.82；固定续写141 tokens的top-1一致率100%，平均NLL差值为−0.011100／−0.000943，未据此宣称质量提升。该机完整前基线在退出同步失败后按哈希保留，只补跑候选和后基线，未混用8794结果。MTP的EXTEND标签可能包含verify／draft工作，GPU记录不能解释为纯prefill耗时；以上首字时间来自未启用profiler的独立测量。
+
+
 #### 默认部署：已验证的 js4090 参考配置
 
 这是当前验证基线，不是所有硬件／负载都最快的承诺。需要 SM120 PRO6000、兼容 CUDA 环境、完整 Flash-Next NVFP4＋原生 MTP／PLE 文件和足够的主机内存。Host KV 启动准入按实际 cgroup 上限检查；不能按整机空闲 RAM 推断容器可用容量，也不能通过关闭检查强行启动。
