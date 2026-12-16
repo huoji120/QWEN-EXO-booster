@@ -1,4 +1,4 @@
-"""Thinking-time logit shaping: wait-token suppression and </think> soft landing."""
+"""Thinking-time shaping: legacy schedules and position-exact finite END decay."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -214,29 +214,10 @@ def test_manual_effort_overrides_are_request_local_and_never_enable_landing():
     for effort in ("xhigh", "none"):
         assert policy(effort) is None
     maximum = ThinkShapingConfig.from_params(policy("max", cap=0))
-    req = _req([1] * 8190, maximum)
-    req.origin_input_ids = [END, 2, 3]
-    req.sampling_params.stop_token_ids = {4}
-    req.eos_token_ids = {5}
-    req.tokenizer = SimpleNamespace(eos_token_id=6, additional_stop_token_ids={7})
-    # CPU output_ids trails the target. Tree siblings must unlock together.
-    shaping = build_think_shaping(
-        [req, _req([], None)], device="cpu", seq_lens=torch.tensor([8194, 8])
-    )
-    logits = torch.zeros(2, 12)
-    shaping.apply(logits)
-    blocked = [4, 5, 6, 7, END]
-    assert torch.isneginf(logits[0, blocked]).all()
-    assert logits[0, WAIT] == 0 and logits[1].eq(0).all()
-    tree = torch.zeros(8, 12)
-    shaping.apply_repeated(
-        tree, 4, positions=torch.tensor([8193, 8194, 8194, 8195, 8, 9, 10, 11])
-    )
-    assert torch.isneginf(tree[0, blocked]).all()
-    assert tree[1:].eq(0).all()
-    chain = torch.zeros(2, 3, 12)
-    shaping.apply_per_position(chain)
-    assert chain.eq(0).all()
+    assert maximum.row_bias(0) == {END: -1.0}
+    assert maximum.row_bias(4096) == {END: -0.5}
+    assert maximum.row_bias(8192) == {END: 0.0}
+    assert maximum.suppress_strength == 0 and maximum.landing_bias == 0
     legacy = ThinkShapingConfig.from_params(policy(None))
     assert legacy.suppress_after == 7 and legacy.suppress_strength == 2.0
     assert legacy.landing_bias == 8.0
@@ -248,16 +229,18 @@ def test_manual_effort_overrides_are_request_local_and_never_enable_landing():
     assert batch.bias.tolist() == [[-5.0], [0.0]]
 
 
-FLOOR_CONFIG = ThinkShapingConfig(end_token_id=END, min_tokens=8192)
-BLOCKED = [4, 5, 6, 7, 8, END]
+SOFT_CONFIG = ThinkShapingConfig(
+    end_token_id=END, end_bias=-1.0, end_bias_decay_tokens=8192
+)
+EOS_IDS = [4, 5, 6, 7, 8]
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires an authorized GPU test window"
 ))]
 
 
-def _floor_req(output_count=8190, prompt_length=17):
-    req = _req([1] * output_count, FLOOR_CONFIG)
-    # Historical end markers are not generated reasoning for this request.
+def _soft_req(output_count=8190, prompt_length=17, config=SOFT_CONFIG):
+    req = _req([1] * output_count, config)
+    # Historical END markers, stop ids, and prompt length must not become a floor.
     req.origin_input_ids = [END] * prompt_length
     req.sampling_params.stop_token_ids = {4}
     req.eos_token_ids = {5, 8}
@@ -267,27 +250,27 @@ def _floor_req(output_count=8190, prompt_length=17):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_max_exact_decode_threshold_and_mixed_effort_distribution(device, dtype):
-    requests = [_floor_req(prompt_length=n) for n in (17, 23, 31)]
+def test_max_exact_decay_and_mixed_effort_distribution(device, dtype):
+    generated = [0, 4096, 8191, 8192, 9000]
+    requests = [_soft_req(output_count=0, prompt_length=17 + i) for i in range(5)]
     requests += [_req([1] * 8191, None), _req([1] * 8)]
-    lengths = torch.tensor([17 + 8191, 23 + 8192, 31 + 8193, 500, 600], device=device)
+    lengths = torch.tensor([17 + i + n for i, n in enumerate(generated)] + [500, 600], device=device)
     shaping = build_think_shaping(requests, device=device, seq_lens=lengths)
-    logits = torch.linspace(-3, 4, 5 * 12, device=device, dtype=dtype).reshape(5, 12)
+    logits = torch.linspace(-3, 4, 7 * 12, device=device, dtype=dtype).reshape(7, 12)
     expected = logits.clone()
-    expected[0, BLOCKED] = -torch.inf
+    for row, count in enumerate(generated):
+        expected[row, END] += torch.tensor(-max(0.0, 1 - count / 8192), dtype=dtype, device=device)
     for token, bias in CONFIG.row_bias(8).items():
-        expected[4, token] += bias
+        expected[6, token] += bias
     shaping.apply(logits)
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
     torch.testing.assert_close(logits.softmax(-1), expected.softmax(-1), rtol=0, atol=0)
-    # Reasserting a hard mask must not double-add another row's soft biases.
-    shaping.apply_floor(logits)
-    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+    assert logits[:5, EOS_IDS].isfinite().all()
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_eagle_floor_uses_branch_depth_and_never_counts_rejected_proposals(device):
-    req = _floor_req()
+def test_eagle_decay_uses_branch_depth_and_never_counts_rejected_proposals(device):
+    req = _soft_req()
     plain = _req([], None)
     workspace = ThinkShapingWorkspace(device)
     seq_lens = torch.tensor([17 + 8190, 500], device=device)
@@ -297,20 +280,19 @@ def test_eagle_floor_uses_branch_depth_and_never_counts_rejected_proposals(devic
     positions = seq_lens[:, None] + depth
     raw = torch.linspace(-2, 5, 2 * 6 * 12, device=device).reshape(2, 6, 12)
     expected = raw.clone()
-    expected[0, 0, BLOCKED] = -torch.inf  # 8191 generated tokens
+    expected[0, 0, END] -= 1 / 8192  # 8191 actual generated tokens
     actual = raw.clone()
     shaping.apply_repeated(actual.view(-1, 12), 6, positions=positions.flatten())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(actual.softmax(-1), expected.softmax(-1), rtol=0, atol=0)
-    # Verifying hypothetical END tokens never mutates committed THINK state.
+    # Hypothetical ENDs never close the committed request or advance its offset.
     assert not req.qwen_exo_think_shaping.closed
     again = workspace.build([req, plain], seq_lens=seq_lens)
     retry = raw.clone()
     again.apply_repeated(retry.view(-1, 12), 6, positions=positions.flatten())
     torch.testing.assert_close(retry, expected, rtol=0, atol=0)
-    req.output_ids += [1, 1, END]
-    assert workspace.build([req, plain], seq_lens=seq_lens + 3) is None
-    # A delayed forward retains its original floor despite completion/reuse.
+    req.output_ids += [END]
+    assert workspace.build([req, plain], seq_lens=seq_lens + 1) is None
     delayed = raw.clone()
     shaping.apply_repeated(delayed.view(-1, 12), 6, positions=positions.flatten())
     torch.testing.assert_close(delayed, expected, rtol=0, atol=0)
@@ -330,9 +312,9 @@ def _sampling_info(shaping, batch_size=2, **overrides):
 
 
 @pytest.mark.parametrize("dense", [False, True])
-def test_dflash_floor_crossing_preserves_penalties_and_rejects_early_end(dense):
+def test_dflash_decay_crossing_preserves_penalties_and_allows_early_end(dense):
     from sglang.srt.speculative.dflash_utils import compute_dflash_correct_drafts_and_bonus
-    req = _floor_req()
+    req = _soft_req()
     shaping = build_think_shaping(
         [req, _req([], None)], device="cpu", seq_lens=torch.tensor([17 + 8190, 400])
     )
@@ -345,7 +327,7 @@ def test_dflash_floor_crossing_preserves_penalties_and_rejects_early_end(dense):
     logits = torch.zeros(2, 3, 12)
     logits[:, :, 1] = 1
     expected = logits + bias[:, None, :]
-    expected[0, 0, BLOCKED] = -torch.inf
+    expected[0, 0, END] -= 1 / 8192
     apply_dflash_verify_logits_adjustments(
         next_token_logits=logits.view(-1, 12), sampling_info=info, draft_token_num=3
     )
@@ -355,35 +337,80 @@ def test_dflash_floor_crossing_preserves_penalties_and_rejects_early_end(dense):
         candidates=torch.tensor([[1, END, END], [1, END, END]]),
         target_predict=logits.argmax(-1),
     )
-    assert accepted.tolist() == [0, 2] and bonus.tolist() == [1, END]
+    assert accepted.tolist() == [2, 2] and bonus.tolist() == [END, END]
     assert not req.qwen_exo_think_shaping.closed
 
 
-@pytest.mark.parametrize("sanitize", [False, True])
-@pytest.mark.parametrize("custom_processor", [False, True])
-def test_sampler_reasserts_floor_after_custom_processor_and_sanitizer(sanitize, custom_processor, monkeypatch):
-    from sglang.srt.environ import envs
-    from sglang.srt.layers import sampler
-    monkeypatch.setenv("SGLANG_SANITIZE_NAN_LOGITS", str(int(sanitize)))
-    assert envs.SGLANG_SANITIZE_NAN_LOGITS.get() is sanitize
+@pytest.mark.parametrize("dense", [False, True])
+def test_soft_end_bias_never_revives_grammar_masks(dense):
     shaping = build_think_shaping(
-        [_floor_req(), _req([1] * 8)], device="cpu", seq_lens=torch.tensor([17 + 8191, 500])
+        [_soft_req(output_count=0), _req([], None)], device="cpu",
+        seq_lens=torch.tensor([17, 400]),
     )
     info = _sampling_info(shaping)
-    info.has_custom_logit_processor = custom_processor
-    logits = torch.zeros(2, 12)
+    logits = torch.zeros(2, 3, 12)
+    if dense:
+        info.vocab_mask = torch.ones(2, 12, dtype=torch.bool)
+        info.vocab_mask[0, END] = False
+        info.apply_mask_func = lambda logits, vocab_mask: logits.masked_fill_(~vocab_mask, -torch.inf)
+    else:
+        logits[0, :, END] = -torch.inf
+    apply_dflash_verify_logits_adjustments(
+        next_token_logits=logits.view(-1, 12), sampling_info=info, draft_token_num=3
+    )
+    assert torch.isneginf(logits[0, :, END]).all()
+    assert logits[1].eq(0).all()
+
+
+def test_cumulative_offset_counts_generated_tokens_not_prompt_or_synthetic_tokens():
+    config = ThinkShapingConfig(
+        end_token_id=END, end_bias=-1.0, end_bias_decay_tokens=8192,
+        generated_think_tokens_offset=4000,
+    )
+    req = _soft_req(output_count=80, prompt_length=500, config=config)
+    # Target already generated 96 tokens; CPU output is deliberately behind.
+    shaping = build_think_shaping([req], device="cpu", seq_lens=torch.tensor([596]))
+    logits = torch.zeros(1, 12)
     shaping.apply(logits)
-    # A client processor can replace EOS columns after ModelRunner's initial mask.
-    def custom(logits, sampling_info):
-        logits[0, BLOCKED] = 100
-    monkeypatch.setattr(sampler, "apply_custom_logit_processor", custom)
-    expected = torch.zeros_like(logits)
-    expected[0, BLOCKED] = -torch.inf
-    for token, bias in CONFIG.row_bias(8).items():
-        expected[1, token] += bias
-    result = sampler.Sampler._preprocess_logits(None, logits, info)
-    torch.testing.assert_close(result, expected, rtol=0, atol=0)
-    assert result.softmax(-1)[0, BLOCKED].eq(0).all()
+    assert logits[0, END] == -0.5
+    assert config.row_bias(96)[END] == -0.5
+    assert ThinkShapingConfig.from_params(config.to_params()) == config
+    tree = torch.zeros(4, 12)
+    shaping.apply_repeated(tree, 4, positions=torch.tensor([595, 596, 596, 597]))
+    torch.testing.assert_close(
+        tree[:, END], torch.tensor([-0.5, -0.5 + 1 / 8192, -0.5 + 1 / 8192, -0.5 + 2 / 8192]),
+        rtol=0, atol=0,
+    )
+
+
+@pytest.mark.parametrize("same_end_eos", [False, True])
+def test_first_token_end_and_eos_are_allowed_without_masking(same_end_eos):
+    req = _soft_req(output_count=0)
+    if same_end_eos:
+        req.tokenizer.eos_token_id = END
+    shaping = build_think_shaping([req], device="cpu", seq_lens=torch.tensor([17]))
+    logits = torch.zeros(1, 12)
+    logits[0, END] = 3
+    shaping.apply(logits)
+    assert logits[0, END] == 2 and logits.argmax(-1).item() == END
+    assert logits[0, EOS_IDS].eq(0).all()
+    assert logits.softmax(-1)[0, END] > 0
+    req.output_ids = [END]
+    assert build_think_shaping([req], device="cpu", seq_lens=torch.tensor([18])) is None
+
+
+@pytest.mark.parametrize("bias", [float("nan"), float("inf"), -float("inf"), 1.0])
+def test_nonfinite_or_positive_end_bias_is_rejected(bias):
+    with pytest.raises(ValueError, match="finite and nonpositive"):
+        ThinkShapingConfig(end_token_id=END, end_bias=bias, end_bias_decay_tokens=8192)
+
+
+def test_completed_decay_stops_shaping_without_forcing_end():
+    req = _soft_req(output_count=8192)
+    assert END not in req.output_ids
+    assert build_think_shaping([req], device="cpu", seq_lens=torch.tensor([8209])) is None
+    assert not req.qwen_exo_think_shaping.closed
+    assert SOFT_CONFIG.row_bias(9000) == {END: 0.0}
 
 
 @pytest.mark.parametrize("threshold", [0.0, 0.5])
@@ -400,15 +427,15 @@ def test_dflash_relaxed_acceptance_never_accepts_masked_end(threshold):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an authorized GPU test window")
-def test_eagle_real_greedy_kernel_rejects_masked_sibling_and_accepts_boundary_end():
+def test_eagle_real_greedy_kernel_uses_finite_decay_at_tree_positions():
     from sglang.srt.speculative.eagle_utils import eagle_sample
     device = "cuda"
     seq_lens = torch.tensor([17 + 8190, 400], device=device)
     shaping = build_think_shaping(
-        [_floor_req(), _req([], None)], device=device, seq_lens=seq_lens
+        [_soft_req(), _req([], None)], device=device, seq_lens=seq_lens
     )
-    # root -> (END, token2); token2 -> END. The END sibling at depth1
-    # must be rejected before the floor, not close the request speculatively.
+    # END is only just ahead of token2. The finite root bias rejects that
+    # sibling; at the next depth the bias is zero and END wins naturally.
     positions = (seq_lens[:, None] + torch.tensor([0, 1, 1, 2], device=device)).flatten()
     verify = SimpleNamespace(
         draft_token_num=4, max_tree_depth=3, tree_topk=2, positions=positions,
@@ -424,13 +451,14 @@ def test_eagle_real_greedy_kernel_rejects_masked_sibling_and_accepts_boundary_en
     )
     logits = torch.zeros(2, 4, 12, device=device)
     logits[:, :, 2] = 1
-    logits[:, :, END] = 5
+    logits[:, :, END] = 1 + 1 / 16384
     logits[:, 3, 1] = 9
     predict, accepted, indices = eagle_sample(
         verify, batch, SimpleNamespace(next_token_logits=logits.view(-1, 12))
     )
-    assert accepted.tolist() == [3, 2]  # includes the target bonus token
+    assert accepted.tolist() == [3, 2]
     assert indices.tolist() == [[0, 2, 3], [4, 5, -1]]
     assert predict[indices[0]].tolist() == [2, END, 1]
     assert predict[indices[1, :2]].tolist() == [END, END]
+    assert logits[:, :, END].isfinite().all()
     torch.cuda.synchronize()

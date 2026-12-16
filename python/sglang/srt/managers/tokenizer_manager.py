@@ -110,10 +110,6 @@ from sglang.srt.observability.request_metrics_exporter import (
 )
 from sglang.srt.observability.trace import SpanAttributes, extract_trace_headers
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.sampling.think_shaping import (
-    QWEN_EXO_THINK_SHAPING_KEY,
-    ThinkShapingConfig,
-)
 from sglang.srt.server_args import (
     PortArgs,
     ServerArgs,
@@ -1295,26 +1291,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Build return object
         if isinstance(obj, GenerateReqInput):
-            shaping = ThinkShapingConfig.from_params(
-                (sampling_params.custom_params or {}).get(QWEN_EXO_THINK_SHAPING_KEY)
-            )
-            if shaping is not None and shaping.min_tokens > 0:
-                from qwen_exo_booster.think_shaping_policy import (
-                    validate_max_effort_output_tokens,
-                )
-
-                # Use finalized visual/text token counts and normalized sampling
-                # limits, not the API's pre-tokenization estimate. Automatic
-                # truncation must not silently make the THINK floor impossible.
-                prompt_tokens = (
-                    len(input_ids) if input_ids is not None else len(input_embeds or ())
-                )
-                available_output = self.context_len - prompt_tokens - self.num_reserved_tokens
-                if sampling_params.max_new_tokens is not None:
-                    available_output = min(available_output, sampling_params.max_new_tokens)
-                validate_max_effort_output_tokens(
-                    available_output, min_tokens=shaping.min_tokens
-                )
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )

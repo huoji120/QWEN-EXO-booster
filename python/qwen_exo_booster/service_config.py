@@ -332,7 +332,7 @@ SERVICE_SETTINGS = (
         "qwen_exo_reasoning_budget_xhigh",
         "capacity",
         "xhigh 思考预算",
-        "显式 xhigh 不受默认思考预算限制。max 独立要求至少生成 8192 个思考 token，之后自然结束；不兼容显式思考上限，总输出额度不足 8194 时拒绝请求。",
+        "显式 xhigh 不受默认思考预算限制。新版 max 仅对思考结束施加 -1.0 起、8192 token 内线性消退至 0 的有限偏置，不设最低长度，保留客户端限制。代码更新后需重启生效。",
         "integer",
         8192,
         minimum=1,

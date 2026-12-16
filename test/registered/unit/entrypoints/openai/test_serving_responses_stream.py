@@ -941,260 +941,60 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
         self.assertEqual([item.type for item in items], ["reasoning", "function_call"])
 
 
-class MaxAcceptedBoundaryTestCase(unittest.TestCase):
-    TOOL = QwenImplicitToolBoundaryTestCase.TOOL
-    CALL = QwenImplicitToolBoundaryTestCase.CALL
-    _serving = QwenImplicitToolBoundaryTestCase._serving
-    _assert_one_call = QwenImplicitToolBoundaryTestCase._assert_one_call
-    _token_replay = QwenVerifiedToolBoundaryTestCase._token_replay
+class MaxOrdinaryBoundaryTestCase(QwenVerifiedToolBoundaryTestCase):
+    """MAX uses the same early close, tool recovery and provenance as other tiers."""
 
     def _request(self, **overrides):
-        return QwenImplicitToolBoundaryTestCase._request(
-            self, reasoning={"effort": "max"}, **overrides,
-        )
+        overrides.setdefault("reasoning", {"effort": "max"})
+        return super()._request(**overrides)
 
-    def _assert_no_action(self, events, full, raw):
-        self.assertEqual(events[-1]["type"], "response.incomplete")
-        self.assertFalse(any(
-            event["type"].startswith("response.function_call_arguments") for event in events
-        ))
-        for items in (events[-1]["response"]["output"], full):
-            self.assertEqual([item["type"] for item in items], ["reasoning"])
-            self.assertEqual(items[0]["content"][0]["text"], raw)
-
-    def test_implicit_tool_never_closes_max_for_every_text_split(self):
-        raw = "Think first.\n" + self.CALL
-        for incremental in (False, True):
-            for split in range(len(raw) + 1):
-                events, full = self._token_replay(
-                    [raw[:split], raw[split:]], incremental=incremental,
-                )
-                self._assert_no_action(events, full, raw)
-
-    def test_actual_floor_close_all_suffix_splits_and_character_chunks(self):
-        prefix = "r" * 8192
-        suffix = "</think>" + self.CALL
-        for incremental in (False, True):
-            partitions = [[prefix, suffix[:split], suffix[split:]] for split in range(len(suffix) + 1)]
-            partitions.append([prefix, *suffix])
-            for parts in partitions:
-                events, full = self._token_replay(parts, incremental=incremental)
-                self._assert_one_call(events, full, prefix)
-
-    def test_underfloor_spoof_missing_ids_and_synthetic_close_fail_closed(self):
-        for incremental in (False, True):
-            raw = "r" * 8191 + "</think>" + self.CALL
-            events, full = self._token_replay([raw], incremental=incremental)
-            self._assert_no_action(events, full, raw)
-            raw = "r" * 8192 + "</think>" + self.CALL
-            for options in (
-                {"control": False}, {"mismatch": True}, {"synthetic": True},
-                {"synthetic": True, "forced_position": 8192},
-            ):
-                events, full = self._token_replay([raw], incremental=incremental, **options)
-                self._assert_no_action(events, full, raw)
-
-    def test_ids_ahead_of_utf8_text_and_literal_tool_before_real_close(self):
-        from sglang.srt.parser.reasoning_parser import ReasoningParser
-
-        prefix = "r" * (8192 - len(self.CALL.encode("utf-8")) - 3) + self.CALL + "中"
-        raw = prefix + "</think>" + self.CALL
-        tokenizer = ExactQwenBoundaryTokenizer()
-        ids, _ = tokenizer.tokens_with_ends(raw)
-        for incremental in (False, True):
-            for stream_reasoning in (False, True):
-                parser = ReasoningParser(
-                    "qwen3", stream_reasoning=stream_reasoning, force_reasoning=True,
-                    request=self._request(), tokenizer=tokenizer,
-                )
-                reasoning, normal = [], []
-                r, n = parser.parse_stream_chunk("", output_ids=ids, incremental_output_ids=incremental)
-                reasoning.append(r)
-                normal.append(n)
-                for chunk in (prefix, *raw[len(prefix):]):
-                    r, n = parser.parse_stream_chunk(
-                        chunk, output_ids=[] if incremental else ids,
-                        incremental_output_ids=incremental,
-                    )
-                    reasoning.append(r)
-                    normal.append(n)
-                r, n = parser.parse_stream_end()
-                self.assertEqual("".join(reasoning) + r, prefix)
-                self.assertEqual("".join(normal) + n, self.CALL)
-                self.assertFalse(parser.max_boundary_pending)
-
-    def test_generated_opener_counts_but_prefilled_and_closing_markers_do_not(self):
-        from sglang.srt.parser.reasoning_parser import ReasoningParser
-
-        class Tokenizer(ExactQwenBoundaryTokenizer):
-            start_id = 500002
-
-            def get_added_vocab(self):
-                return {**super().get_added_vocab(), "<think>": self.start_id}
-
-            def decode(self, ids, **kwargs):
-                expanded = []
-                for token in ids:
-                    expanded.extend(b"<think>" if token == self.start_id else [token])
-                return super().decode(expanded, **kwargs)
-
-        tokenizer = Tokenizer()
-        for count in (8190, 8191):
-            reasoning = "<think>" + "r" * count
-            raw = reasoning + "</think>" + self.CALL
-            ids = [tokenizer.start_id, *([ord("r")] * count), tokenizer.close_id, *self.CALL.encode()]
-            parser = ReasoningParser("qwen3", force_reasoning=True, request=self._request(), tokenizer=tokenizer)
-            self.assertEqual(
-                parser.parse_non_stream(raw, output_ids=ids),
-                (reasoning, self.CALL) if count == 8191 else (raw, ""),
-            )
-        # A prefilled opener belongs to input, never the generated-ID count.
-        raw = "r" * 8191 + "</think>" + self.CALL
-        ids = [*([ord("r")] * 8191), tokenizer.close_id, *self.CALL.encode()]
-        parser = ReasoningParser(
-            "qwen3", force_reasoning=True, request=self._request(input="<think>"), tokenizer=tokenizer,
-        )
-        self.assertEqual(parser.parse_non_stream(raw, output_ids=ids), (raw, ""))
-
-    def test_internal_round_floor_is_explicit_not_mutable_request_counter(self):
-        from qwen_exo_booster.think_shaping_policy import MAX_EFFORT_FLOOR_KEY
-        from sglang.srt.parser.reasoning_parser import ReasoningParser
-
-        request = self._request()
-        request._qwen_exo_reasoning_tokens_consumed = 100000
-        tokenizer = ExactQwenBoundaryTokenizer()
+    def test_early_close_without_ids_keeps_real_terminal(self):
         raw = "r</think>" + self.CALL
-        ids, _ = tokenizer.tokens_with_ends(raw)
-        # Re-parsing an initial phase cannot borrow its own already-updated count.
-        parser = ReasoningParser("qwen3", request=request, tokenizer=tokenizer, force_reasoning=True)
-        self.assertEqual(parser.parse_non_stream(raw, output_ids=ids), (raw, ""))
-        serving = self._serving()
-        serving.tokenizer_manager.tokenizer = tokenizer
-        self.assertEqual(serving._parse_memory_round_calls(request, raw, output_ids=ids), ([], []))
-        memory, client = serving._parse_memory_round_calls(
-            request, raw, output_ids=ids, min_reasoning_tokens=0,
-        )
-        self.assertFalse(memory)
-        self.assertEqual([call.name for call in client], ["run_shell"])
-        context = SimpleNamespace(qwen_exo_memory_rounds=[{
-            "text": raw, "output_ids": ids, "calls": [], MAX_EFFORT_FLOOR_KEY: 0,
-        }])
-        items = serving._memory_round_output_items(request, context, tokenizer)
-        self.assertEqual([item.type for item in items], ["reasoning", "function_call"])
-        # Even after the floor is spent, a real close is still mandatory.
-        implicit_ids, _ = tokenizer.tokens_with_ends(self.CALL)
-        self.assertEqual(serving._parse_memory_round_calls(
-            request, self.CALL, output_ids=implicit_ids, min_reasoning_tokens=0,
-        ), ([], []))
+        events, full = self._replay([raw])
+        self._assert_one_call(events, full, "r")
+        self.assertEqual(events[-1]["type"], "response.completed")
 
-    def test_full_chat_stream_never_exposes_early_action_and_reports_length(self):
-        from sglang.srt.managers.io_struct import GenerateReqInput
-
-        for valid in (False, True):
-            for incremental in (False, True):
-                tokenizer = ExactQwenBoundaryTokenizer()
-                prefix = "r" * 8192 if valid else "Think first."
-                raw = prefix + ("</think>" if valid else "") + self.CALL
-                ids, ends = tokenizer.tokens_with_ends(raw)
-                serving = self._serving(incremental)
-                serving.tokenizer_manager.tokenizer = tokenizer
-                request = ChatCompletionRequest(
-                    model="x", messages=[{"role": "user", "content": "synthetic"}],
-                    reasoning_effort="max", stream=True,
-                    chat_template_kwargs={"force_nonempty_content": True},
-                    tools=[{"type": "function", "function": {
-                        key: value for key, value in self.TOOL.items() if key != "type"
-                    }}],
-                )
-                chunks, previous, token_offset = [], 0, 0
-                for offset in (len(prefix), len(prefix) + 4, len(raw)):
-                    end = token_offset
-                    while end < len(ids) and ends[end] <= offset:
-                        end += 1
-                    chunk = _engine_chunk(raw[previous:offset] if incremental else raw[:offset], end)
-                    chunk["output_ids"] = ids[token_offset:end] if incremental else ids[:end]
-                    chunks.append(chunk)
-                    previous, token_offset = offset, end
-                terminal = _engine_chunk("" if incremental else raw, len(ids) + 1, finish=True)
-                terminal["output_ids"] = [tokenizer.eos_id] if incremental else ids + [tokenizer.eos_id]
-                chunks.append(terminal)
-
-                async def generate(*args):
-                    for chunk in chunks:
-                        yield chunk
-
-                serving.tokenizer_manager.generate_request = generate
-
-                async def collect():
-                    return [chunk async for chunk in serving._generate_chat_stream(
-                        GenerateReqInput(input_ids=[1], sampling_params={}), request, None,
-                    ) if "[DONE]" not in chunk]
-
-                payloads = event_payloads(asyncio.run(collect()))
-                self.assertFalse(any("error" in payload for payload in payloads))
-                choices = [choice for payload in payloads for choice in payload.get("choices", [])]
-                calls = [call for choice in choices for call in (choice.get("delta", {}).get("tool_calls") or [])]
-                self.assertEqual(bool(calls), valid)
-                self.assertEqual(choices[-1]["finish_reason"], "tool_calls" if valid else "length")
-                if valid:
-                    self.assertEqual([call["function"]["name"] for call in calls if call["function"].get("name")], ["run_shell"])
-                else:
-                    self.assertEqual("".join(choice.get("delta", {}).get("reasoning_content") or "" for choice in choices), raw)
-
-    def test_chat_and_responses_nonstream_terminal_and_eos_trimming(self):
-        from sglang.srt.entrypoints.context import SimpleContext
-        from sglang.srt.managers.detokenizer_manager import DetokenizerManager
-
-        for prefix, control, missing in (("r", True, False), ("r" * 8192, False, False),
-                                         ("r" * 8192, True, True), ("r" * 8192, True, False)):
-            tokenizer = ExactQwenBoundaryTokenizer()
-            # A literal marker inside tool arguments is payload, not a stop ID.
-            call = self.CALL.replace("printf safe", "printf literal<|im_end|>")
-            raw = prefix + "</think>" + call
-            ids, _ = tokenizer.tokens_with_ends(raw, control=control)
-            generated = ids + [tokenizer.eos_id]
-            # Exercise the existing ID-based stop trim: payload text is not replaced.
-            trimmed = DetokenizerManager.trim_matched_stop(
-                SimpleNamespace(is_tool_call_parser_gpt_oss=False), generated,
-                {"type": "stop", "matched": tokenizer.eos_id}, False,
-            )
-            self.assertEqual(tokenizer.decode(trimmed), raw)
-            chunk = _engine_chunk(raw, len(generated), finish=True)
+    def test_chat_early_and_implicit_tools_keep_natural_terminal_without_ids(self):
+        for close in ("</think>", "\n"):
+            raw = "Think first." + close + self.CALL
+            chunk = _engine_chunk(raw, 3, finish=True)
             chunk["meta_info"]["weight_version"] = "synthetic"
-            if not missing:
-                chunk["output_ids"] = generated
             serving = self._serving()
-            serving.tokenizer_manager.tokenizer = tokenizer
-            chat_request = ChatCompletionRequest(
+            request = ChatCompletionRequest(
                 model="x", messages=[{"role": "user", "content": "synthetic"}],
-                reasoning_effort="max", tools=[{"type": "function", "function": {
+                reasoning_effort="max", stream=True,
+                tools=[{"type": "function", "function": {
                     key: value for key, value in self.TOOL.items() if key != "type"
                 }}],
             )
-            choice = serving._build_chat_response(chat_request, [chunk], 0).choices[0]
-            valid = len(prefix) == 8192 and control and not missing
-            self.assertEqual(choice.finish_reason, "tool_calls" if valid else "length")
-            self.assertEqual(bool(choice.message.tool_calls), valid)
-            if valid:
-                self.assertNotIn("<|im_end|>", choice.message.reasoning_content or "")
-                self.assertEqual(json.loads(choice.message.tool_calls[0].function.arguments),
-                                 {"command": "printf literal<|im_end|>"})
+            choice = serving._build_chat_response(request, [chunk], 0).choices[0]
+            self.assertEqual(choice.finish_reason, "tool_calls")
+            self.assertEqual([call.function.name for call in choice.message.tool_calls], ["run_shell"])
 
-            response_request = self._request(stream=False)
-            context = SimpleContext()
-            context.append_output(chunk)
+            async def generate(*args):
+                yield chunk
 
-            async def run():
-                async def generator():
-                    yield context
-                return await serving.responses_full_generator(
-                    response_request, {}, generator(), context, "x", tokenizer,
-                    RequestResponseMetadata(request_id=response_request.request_id),
-                )
+            serving.tokenizer_manager.generate_request = generate
 
-            response = asyncio.run(run())
-            self.assertEqual(response.status, "completed" if valid else "incomplete")
-            self.assertEqual(any(item.type == "function_call" for item in response.output), valid)
+            async def collect():
+                from sglang.srt.managers.io_struct import GenerateReqInput
+                return [event async for event in serving._generate_chat_stream(
+                    GenerateReqInput(input_ids=[1], sampling_params={}), request, None,
+                ) if "[DONE]" not in event]
+
+            events = event_payloads(asyncio.run(collect()))
+            choices = [choice for event in events for choice in event.get("choices", [])]
+            self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
+            calls = [call for choice in choices for call in (choice.get("delta", {}).get("tool_calls") or [])]
+            self.assertEqual([call["function"]["name"] for call in calls if call["function"].get("name")], ["run_shell"])
+
+    def test_memory_round_early_close_ignores_sampling_counter(self):
+        request = self._request()
+        request._qwen_exo_reasoning_tokens_consumed = 1
+        serving = self._serving()
+        memory, client = serving._parse_memory_round_calls(request, "r</think>" + self.CALL)
+        self.assertFalse(memory)
+        self.assertEqual([call.name for call in client], ["run_shell"])
 
 
 if __name__ == "__main__":

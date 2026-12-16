@@ -92,8 +92,6 @@ class Sampler(nn.Module):
         if sampling_info.has_custom_logit_processor:
             apply_custom_logit_processor(logits, sampling_info)
         sanitize_nan_logits(logits, "sampler: next_token_logits")
-        if sampling_info.think_shaping is not None:
-            sampling_info.think_shaping.apply_floor(logits)
         return logits
 
     def forward(

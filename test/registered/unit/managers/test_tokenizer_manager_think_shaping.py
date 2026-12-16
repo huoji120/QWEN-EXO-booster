@@ -1,4 +1,4 @@
-"""MAX budget admission uses the actual post-processor prompt and output cap."""
+"""MAX soft bias preserves ordinary post-processor context and output limits."""
 
 import asyncio
 from types import SimpleNamespace
@@ -48,11 +48,11 @@ def _manager(request, *, expanded_tokens=None, context_len=10000, validate_total
     return manager
 
 
-def _request(*, cap, minimum=8192, visual=False, input_tokens=4):
+def _request(*, cap, shaping=True, visual=False, input_tokens=4):
     custom = {}
-    if minimum is not None:
+    if shaping:
         custom[QWEN_EXO_THINK_SHAPING_KEY] = ThinkShapingConfig(
-            end_token_id=9, min_tokens=minimum
+            end_token_id=9, end_bias=-1.0, end_bias_decay_tokens=8192
         ).to_params()
     return GenerateReqInput(
         rid="max-context-test", input_ids=[1] * input_tokens,
@@ -63,12 +63,13 @@ def _request(*, cap, minimum=8192, visual=False, input_tokens=4):
 
 @pytest.mark.parametrize("cap", [10000, 8194, None])
 @pytest.mark.parametrize("validate_total", [False, True])
-def test_visual_expansion_rejects_insufficient_remaining_context(cap, validate_total):
+def test_visual_expansion_keeps_normal_context_clipping(cap, validate_total):
     request = _request(cap=cap, visual=True)
     manager = _manager(request, expanded_tokens=1805, validate_total=validate_total)
-    with pytest.raises(ValueError, match="at least 8194 available output tokens"):
-        asyncio.run(manager._tokenize_one_request(request))
-    # Four pre-processor tokens fit; 1805 expanded tokens leave only 8193.
+    result = asyncio.run(manager._tokenize_one_request(request))
+    assert len(result.input_ids) == 1805
+    expected = 8193 if validate_total and cap is not None else cap
+    assert result.sampling_params.max_new_tokens == expected
     manager.mm_processor.process_mm_data_async.assert_awaited_once()
 
 
@@ -81,18 +82,18 @@ def test_visual_expansion_exact_budget_survives_automatic_output_truncation():
     assert result.mm_inputs is not None
 
 
-@pytest.mark.parametrize("cap", [1, 8192, 8193])
-def test_explicit_short_cap_cannot_be_replaced_by_context_headroom(cap):
+@pytest.mark.parametrize("cap", [1, 16, 8192, 8193])
+def test_explicit_short_cap_is_preserved(cap):
     request = _request(cap=cap)
     manager = _manager(request)
-    with pytest.raises(ValueError, match="at least 8194 available output tokens"):
-        asyncio.run(manager._tokenize_one_request(request))
-    assert request.sampling_params["max_new_tokens"] == cap
+    result = asyncio.run(manager._tokenize_one_request(request))
+    assert result.sampling_params.max_new_tokens == cap
+    assert result.sampling_params.min_new_tokens == 0
 
 
-@pytest.mark.parametrize("minimum", [None, 0])
-def test_plain_and_internal_continuation_requests_keep_small_output_caps(minimum):
-    request = _request(cap=1, minimum=minimum, visual=True)
+@pytest.mark.parametrize("shaping", [False, True])
+def test_plain_and_shaped_requests_keep_small_output_caps(shaping):
+    request = _request(cap=1, shaping=shaping, visual=True)
     manager = _manager(request, expanded_tokens=9000)
     result = asyncio.run(manager._tokenize_one_request(request))
     assert result.sampling_params.max_new_tokens == 1
@@ -107,23 +108,25 @@ def test_explicit_cap_and_effective_extended_context_are_preserved():
     assert len(result.input_ids) == 8
 
 
-def test_embedding_only_prompt_counts_toward_floor_capacity():
-    request = _request(cap=8194)
+def test_embedding_only_prompt_preserves_short_output_cap():
+    request = _request(cap=16)
     request.input_ids = None
     request.input_embeds = [[0.0]] * 1805
     manager = _manager(request)
-    with pytest.raises(ValueError, match="at least 8194 available output tokens"):
-        asyncio.run(manager._tokenize_one_request(request))
+    result = asyncio.run(manager._tokenize_one_request(request))
+    assert result.sampling_params.max_new_tokens == 16
+    assert len(result.input_embeds) == 1805
 
 
-def test_preferred_shaping_is_validated_after_sampling_parameter_merge():
-    request = _request(cap=8193, minimum=None)
+def test_preferred_shaping_preserves_short_caps_after_sampling_parameter_merge():
+    request = _request(cap=16, shaping=False)
     request.sampling_params.pop("custom_params")
     manager = _manager(request)
     manager.preferred_sampling_params = {
         "custom_params": {QWEN_EXO_THINK_SHAPING_KEY: ThinkShapingConfig(
-            end_token_id=9, min_tokens=8192
+            end_token_id=9, end_bias=-1.0, end_bias_decay_tokens=8192
         ).to_params()}
     }
-    with pytest.raises(ValueError, match="at least 8194 available output tokens"):
-        asyncio.run(manager._tokenize_one_request(request))
+    result = asyncio.run(manager._tokenize_one_request(request))
+    assert result.sampling_params.max_new_tokens == 16
+    assert result.sampling_params.custom_params == manager.preferred_sampling_params["custom_params"]

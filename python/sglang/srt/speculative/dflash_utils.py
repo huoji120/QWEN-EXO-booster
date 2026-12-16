@@ -245,15 +245,15 @@ def apply_dflash_verify_logits_adjustments(
             device=next_token_logits.device,
         )
         shaping = sampling_info.think_shaping
-        if shaping is not None and shaping.floor_until is not None:
-            # A single dense row cannot represent a block crossing the floor.
+        if shaping is not None:
+            # A single dense row cannot represent position-dependent END decay.
             replace(sampling_info, think_shaping=None).apply_logits_bias(linear_penalty)
         else:
             sampling_info.apply_logits_bias(linear_penalty)
         get_logits_3d().add_(
             linear_penalty[:, None, :].to(dtype=next_token_logits.dtype)
         )
-        if shaping is not None and shaping.floor_until is not None:
+        if shaping is not None:
             shaping.apply_per_position(get_logits_3d())
         return
 

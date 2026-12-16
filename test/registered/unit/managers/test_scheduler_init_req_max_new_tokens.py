@@ -1,11 +1,9 @@
 import logging
 import unittest
-from types import MethodType, SimpleNamespace
-from unittest.mock import patch
+from types import SimpleNamespace
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.sampling.think_shaping import QWEN_EXO_THINK_SHAPING_KEY, ThinkShapingConfig
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -146,27 +144,25 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
             self.assertEqual(self._init_and_check(scheduler, req), 16)
             self.assertEqual(req.sampling_params.min_new_tokens, 16)
 
-    def _floor_req(self, max_new_tokens, *, input_len=8, minimum=8192):
+    def _soft_req(self, max_new_tokens, *, input_len=8):
         req = self._new_req(max_new_tokens, input_len=input_len)
         req.sampling_params.custom_params = {
             QWEN_EXO_THINK_SHAPING_KEY: ThinkShapingConfig(
-                end_token_id=9, min_tokens=minimum
+                end_token_id=9, end_bias=-1.0, end_bias_decay_tokens=8192
             ).to_params()
         }
         req.to_finish = None
-        req.set_finish_with_abort = MethodType(Req.set_finish_with_abort, req)
         return req
 
-    def test_max_floor_checks_final_explicit_context_page_and_environment_caps(self):
-        # Every cap source rejects 8193 and permits exactly 8194 output slots.
+    def test_max_soft_bias_preserves_all_short_cap_sources(self):
         for cap_source in ("explicit", "context", "page", "environment"):
-            for available in (8193, 8194):
+            for available in (1, 16, 8193, 8194):
                 with self.subTest(cap_source=cap_source, available=available):
                     scheduler = self._new_scheduler(
                         max_req_len=20000, max_total_num_tokens=30000, page_size=64
                     )
                     scheduler.max_new_tokens_limit = None
-                    req = self._floor_req(10000, input_len=65)
+                    req = self._soft_req(10000, input_len=65)
                     if cap_source == "explicit":
                         req.sampling_params.max_new_tokens = available
                     elif cap_source == "context":
@@ -175,46 +171,22 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
                         scheduler.max_total_num_tokens = 128 + 64 + available + 1
                     else:
                         scheduler.max_new_tokens_limit = available
-                    with patch(
-                        "sglang.srt.managers.schedule_batch.get_parallel",
-                        return_value=SimpleNamespace(tp_rank=0),
-                    ):
-                        scheduler.init_req_max_new_tokens(req)
-                    self.assertEqual(req.sampling_params.max_new_tokens, available)
-                    if available == 8193:
-                        self.assertEqual(req.to_finish.to_json()["status_code"], 400)
-                        self.assertEqual(req.to_finish.to_json()["err_type"], "BadRequestError")
-                        self.assertIn("at least 8194", req.to_finish.message)
-                    else:
-                        self.assertIsNone(req.to_finish)
-                        self.assertEqual(len(req.origin_input_ids), 65)
+                    self.assertEqual(self._init_and_check(scheduler, req), available)
+                    self.assertIsNone(req.to_finish)
+                    self.assertEqual(req.sampling_params.min_new_tokens, 0)
 
-    def test_max_final_padding_and_existing_abort_are_request_local(self):
+    def test_max_padding_keeps_normal_clipping_and_existing_abort(self):
         scheduler = self._new_scheduler(max_req_len=8300, max_total_num_tokens=20000)
         scheduler.max_new_tokens_limit = None
-        short = self._floor_req(8194, input_len=100)
-        # Represents a later model-specific expansion after tokenizer admission.
-        expanded = self._floor_req(8194, input_len=106)
-        prior_abort = self._floor_req(8193)
+        expanded = self._soft_req(8194, input_len=106)
+        prior_abort = self._soft_req(16)
         original_reason = prior_abort.to_finish = object()
-        with patch(
-            "sglang.srt.managers.schedule_batch.get_parallel",
-            return_value=SimpleNamespace(tp_rank=0),
-        ):
-            for req in (short, expanded, prior_abort):
-                scheduler.init_req_max_new_tokens(req)
-        self.assertIsNone(short.to_finish)
-        self.assertEqual(expanded.to_finish.status_code, 400)
+        for req in (expanded, prior_abort):
+            scheduler.init_req_max_new_tokens(req)
+        self.assertIsNone(expanded.to_finish)
         self.assertEqual(expanded.sampling_params.max_new_tokens, 8193)
         self.assertIs(prior_abort.to_finish, original_reason)
-
-    def test_floor_free_internal_continuation_keeps_normal_admission(self):
-        scheduler = self._new_scheduler(max_req_len=100, max_total_num_tokens=200)
-        scheduler.max_new_tokens_limit = None
-        req = self._floor_req(1, minimum=0)
-        scheduler.init_req_max_new_tokens(req)
-        self.assertIsNone(req.to_finish)
-        self.assertEqual(req.sampling_params.max_new_tokens, 1)
+        self.assertEqual(prior_abort.sampling_params.max_new_tokens, 16)
 
     def test_admission_rules_sweep(self):
         for page_size in (1, 4, 16):

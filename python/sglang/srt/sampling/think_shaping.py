@@ -2,9 +2,10 @@
 
 Controls carried in ``custom_params[QWEN_EXO_THINK_SHAPING_KEY]``:
 
-* **minimum** - mask THINK end and stop tokens until the target position
-  reaches the floor. Unlike soft biases, this must not rely on lagging CPU
-  output counts or broadcast the same decision across a verify tree.
+* **end bias** - a finite negative THINK-end bias decays linearly to zero
+  over generated tokens. It never masks END or EOS and never forces an end.
+  Decode and speculative verification use target positions, not lagging CPU
+  output counts or flattened tree indices.
 
 * **suppression** - after ``suppress_after`` thinking tokens, the
   "let me reconsider" tokens (Wait / Hmm / 等等 ...) get a negative bias, which
@@ -14,16 +15,17 @@ Controls carried in ``custom_params[QWEN_EXO_THINK_SHAPING_KEY]``:
   ``landing_end`` (the reasoning budget), so the model closes its thinking at
   a natural point before the hard budget cut.
 
-The bias is recomputed for every forward from each request's own output, so
-it works inside one scheduler request (no extra round trip) for normal decode
-and for speculative verify. Under overlap scheduling ``output_ids`` may lag by
-one step; that only delays the bias by a token, and right after ``</think>``
-the model gives a second ``</think>`` far less probability than any landing
-bias could make up for.
+Shaping works inside one scheduler request (no extra round trip), for normal
+decode and speculative verify. The legacy suppression/landing schedule uses
+committed output counts, which can lag under overlap scheduling. The finite
+end-bias schedule instead uses device-side target positions and the cumulative
+generated-token offset. Only committed END tokens close the request's shaping
+state; rejected speculative branches cannot close it or advance its count.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any, Iterable, Optional
 
 import msgspec
@@ -40,7 +42,17 @@ class ThinkShapingConfig(msgspec.Struct, frozen=True):
     landing_start: int = 0
     landing_end: int = 0
     landing_bias: float = 0.0
-    min_tokens: int = 0
+    end_bias: float = 0.0
+    end_bias_decay_tokens: int = 0
+    generated_think_tokens_offset: int = 0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.end_bias) or self.end_bias > 0:
+            raise ValueError("THINK end_bias must be finite and nonpositive")
+        if self.end_bias_decay_tokens < 0 or (self.end_bias and not self.end_bias_decay_tokens):
+            raise ValueError("THINK end bias requires positive decay tokens")
+        if self.generated_think_tokens_offset < 0:
+            raise ValueError("THINK generated token offset must be nonnegative")
 
     def to_params(self) -> dict[str, Any]:
         """custom_params payload. Values must be scalars to survive the
@@ -77,28 +89,23 @@ class ThinkShapingConfig(msgspec.Struct, frozen=True):
                 self.landing_end - self.landing_start
             )
             bias[self.end_token_id] = self.landing_bias * min(1.0, progress)
+        if self.end_bias:
+            generated = thinking_tokens + self.generated_think_tokens_offset
+            bias[self.end_token_id] = bias.get(self.end_token_id, 0.0) + self.end_bias * max(
+                0.0, 1.0 - generated / self.end_bias_decay_tokens
+            )
         return bias
 
 
 class ThinkShapingState:
     """Per-request incremental scan: has ``</think>`` appeared yet?"""
 
-    __slots__ = ("config", "scanned", "closed", "floor")
+    __slots__ = ("config", "scanned", "closed")
 
-    def __init__(self, config: ThinkShapingConfig, req: Any):
+    def __init__(self, config: ThinkShapingConfig):
         self.config = config
         self.scanned = 0
         self.closed = False
-        self.floor = None
-        if config.min_tokens:
-            blocked = {config.end_token_id}
-            blocked.update(req.sampling_params.stop_token_ids or ())
-            blocked.update(req.eos_token_ids or ())
-            if req.tokenizer is not None:
-                if req.tokenizer.eos_token_id is not None:
-                    blocked.add(req.tokenizer.eos_token_id)
-                blocked.update(req.tokenizer.additional_stop_token_ids or ())
-            self.floor = (len(req.origin_input_ids) + config.min_tokens, tuple(sorted(blocked)))
 
     def thinking_tokens(self, output_ids: list[int]) -> Optional[int]:
         """Thinking tokens so far, or ``None`` once the thinking has ended."""
@@ -119,28 +126,28 @@ class ThinkShapingBias(msgspec.Struct):
     bias: torch.Tensor
     # Keep one-shot pinned staging alive until its asynchronous copy completes.
     _staging: Any = None
-    # Absolute next-token indices, per request and affected vocabulary column.
-    floor_until: Optional[torch.Tensor] = None
+    # Cached sparse END coefficients and [inverse decay, generated-position offset].
+    end_bias: Optional[torch.Tensor] = None
+    end_schedule: Optional[torch.Tensor] = None
     seq_lens: Optional[torch.Tensor] = None
 
     def apply(self, logits: torch.Tensor) -> None:
         """``logits``: [batch, vocab]."""
         columns = logits[:, self.token_ids]
         columns += self.bias.to(columns.dtype)
-        if self.floor_until is not None:
-            columns.masked_fill_(self.seq_lens[:, None] < self.floor_until, -torch.inf)
+        if self.end_bias is not None:
+            weights = self._end_weights(self.seq_lens)
+            columns += (self.end_bias * weights[:, None]).to(columns.dtype)
         logits[:, self.token_ids] = columns
 
-    def apply_floor(self, logits: torch.Tensor) -> None:
-        """Reassert only hard masks after custom processors / sanitization.
-
-        Soft biases must not be applied a second time. Sampling can sanitize
-        negative infinity or replace entire logit rows after the initial bias.
-        """
-        if self.floor_until is not None:
-            columns = logits[:, self.token_ids]
-            columns.masked_fill_(self.seq_lens[:, None] < self.floor_until, -torch.inf)
-            logits[:, self.token_ids] = columns
+    def _end_weights(self, positions: torch.Tensor) -> torch.Tensor:
+        generated = positions + self.end_schedule[:, 1].reshape(
+            (-1,) + (1,) * (positions.ndim - 1)
+        )
+        inverse_decay = self.end_schedule[:, 0].reshape(
+            (-1,) + (1,) * (positions.ndim - 1)
+        )
+        return (1.0 - generated * inverse_decay).clamp_(0.0, 1.0)
 
     def apply_repeated(
         self, logits: torch.Tensor, repeats: int, *, positions: Optional[torch.Tensor] = None
@@ -155,15 +162,15 @@ class ThinkShapingBias(msgspec.Struct):
         """``logits_3d``: [batch, positions, vocab] (speculative verify)."""
         columns = logits_3d[:, :, self.token_ids]
         columns += self.bias[:, None, :].to(columns.dtype)
-        if self.floor_until is not None:
+        if self.end_bias is not None:
             # Verify roots consume the last bonus token at seq_lens. Each logit
             # predicts the following token. Tree siblings share an input position.
             if positions is None:
                 positions = self.seq_lens[:, None] + torch.arange(
                     logits_3d.shape[1], device=logits_3d.device
                 )
-            next_positions = positions.reshape(*logits_3d.shape[:2], 1) + 1
-            columns.masked_fill_(next_positions < self.floor_until[:, None, :], -torch.inf)
+            weights = self._end_weights(positions.reshape(*logits_3d.shape[:2]) + 1)
+            columns += (self.end_bias[:, None, :] * weights[:, :, None]).to(columns.dtype)
         logits_3d[:, :, self.token_ids] = columns
 
 
@@ -176,7 +183,7 @@ def _state_for(req: Any) -> Optional[ThinkShapingState]:
         )
         if config is None:
             return None
-        state = ThinkShapingState(config, req)
+        state = ThinkShapingState(config)
         req.qwen_exo_think_shaping = state
     return state
 
@@ -212,15 +219,21 @@ class ThinkShapingWorkspace:
         self._slot = 0
         self._row_capacity = 0
 
+    def _layout_tensor(self, values, dtype) -> torch.Tensor:
+        # Layouts change only with the batch/configuration. Pinned uploads avoid
+        # a host/device barrier; PyTorch retains their storage during the copy.
+        host = torch.tensor(values, dtype=dtype, pin_memory=self.device.type == "cuda")
+        return host.to(self.device, non_blocking=True)
+
     def _layout(self, signature) -> None:
         if signature == self._signature:
             return
         tokens = set()
-        for config, floor in signature:
-            if floor is not None:
-                tokens.update(floor[1])
+        for config, end_offset in signature:
             if config is None:
                 continue
+            if end_offset is not None:
+                tokens.add(config.end_token_id)
             if config.suppress_after > 0 and config.suppress_strength > 0:
                 tokens.update(config.suppress_token_ids)
             if config.landing_bias > 0 and config.landing_end > config.landing_start:
@@ -234,22 +247,24 @@ class ThinkShapingWorkspace:
             ) if config is not None else ((), None)
             for config, _ in signature
         )
-        self._floor_until = None
-        if any(floor is not None for _, floor in signature):
-            limits = [[0] * len(token_ids) for _ in signature]
-            for row, (_, floor) in enumerate(signature):
-                if floor is not None:
-                    release, blocked = floor
-                    for token in blocked:
-                        limits[row][columns[token]] = release
-            self._floor_until = torch.tensor(limits, dtype=torch.int64, device=self.device)
-            self._zero_bias = torch.zeros_like(self._floor_until, dtype=torch.float32)
+        self._end_bias = None
+        self._end_schedule = None
+        if any(offset is not None for _, offset in signature):
+            coefficients = [[0.0] * len(token_ids) for _ in signature]
+            schedule = [[0.0, 0.0] for _ in signature]
+            for row, (config, offset) in enumerate(signature):
+                if offset is not None:
+                    coefficients[row][columns[config.end_token_id]] = config.end_bias
+                    schedule[row] = [1.0 / config.end_bias_decay_tokens, offset]
+            self._end_bias = self._layout_tensor(coefficients, torch.float32)
+            self._end_schedule = self._layout_tensor(schedule, torch.float32)
+            self._zero_bias = torch.zeros_like(self._end_bias)
         if self._token_ids is None or token_ids != self._tokens:
             for staging in self._staging:
                 staging.wait()
             self._staging = []
             self._tokens = token_ids
-            self._token_ids = torch.tensor(token_ids, dtype=torch.int64, device=self.device)
+            self._token_ids = self._layout_tensor(token_ids, torch.int64)
         self._signature = signature
 
     def build(
@@ -257,7 +272,7 @@ class ThinkShapingWorkspace:
     ) -> Optional[ThinkShapingBias]:
         rows = []
         any_bias = False
-        any_floor = False
+        any_end_bias = False
         for req in reqs:
             state = _state_for(req)
             config = None if state is None else state.config
@@ -273,17 +288,23 @@ class ThinkShapingWorkspace:
                 and thinking >= config.landing_start
             )
             any_bias = any_bias or suppress or landing
-            floor = state.floor if thinking is not None and thinking < config.min_tokens else None
-            any_floor = any_floor or floor is not None
-            rows.append((config, thinking, suppress, landing, floor))
-        if not any_bias and not any_floor:
+            end_offset = None
+            if (
+                thinking is not None and config.end_bias
+                and thinking + config.generated_think_tokens_offset < config.end_bias_decay_tokens
+            ):
+                end_offset = config.generated_think_tokens_offset - len(req.origin_input_ids)
+                any_end_bias = True
+            rows.append((config, thinking, suppress, landing, end_offset))
+        if not any_bias and not any_end_bias:
             return None
-        if any_floor and seq_lens is None:
-            raise ValueError("THINK minimum requires target sequence lengths")
+        if any_end_bias and seq_lens is None:
+            raise ValueError("THINK end bias requires target sequence lengths")
         self._layout(tuple((row[0], row[4]) for row in rows))
         if not any_bias:
             return ThinkShapingBias(
-                self._token_ids, self._zero_bias, floor_until=self._floor_until, seq_lens=seq_lens
+                self._token_ids, self._zero_bias, end_bias=self._end_bias,
+                end_schedule=self._end_schedule, seq_lens=seq_lens,
             )
         count = len(rows)
         if not self._staging or count > self._row_capacity:
@@ -319,7 +340,9 @@ class ThinkShapingWorkspace:
         if staging.copied is not None:
             staging.copied.record(torch.cuda.current_stream(self.device))
             staging.pending = True
-        return ThinkShapingBias(self._token_ids, bias, staging, self._floor_until, seq_lens)
+        return ThinkShapingBias(
+            self._token_ids, bias, staging, self._end_bias, self._end_schedule, seq_lens
+        )
 
 
 def build_think_shaping(

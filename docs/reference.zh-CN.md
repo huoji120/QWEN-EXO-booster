@@ -146,15 +146,15 @@ Responses 的思考预算截断独立于 Observer 和外部记忆工具，保留
 | `medium` | 4096 | `medium` |
 | `high` | 8192 | `xhigh` |
 | `xhigh` | 不抑制 | `xhigh` |
-| `max` | 不抑制；至少生成8192个思考token | `xhigh` |
+| `max` | 不抑制；结束负偏置从−1.0线性消退至0 | `xhigh` |
 
-`max` 是独立档位，不再只是 `xhigh` 的别名。Responses 使用 `"reasoning":{"effort":"max"}`，Chat Completions 使用 `"reasoning_effort":"max"`。在已生成8192个思考token之前，硬屏蔽 `</think>`、EOS和请求的停止token；达到下限后不再额外偏置结束概率，也不压制 Wait/Hmm 或启用软着陆。下限跨内部工具轮累计已接受的生成token，不计算合成分隔符，不在每轮重新要求8192。MAX还要求实际已接受的结束token及对应文本证据才能输出正文／工具动作：Think内提前出现完整工具调用或文本伪造的结束标记不会隐式切换为动作。Chat的 `separate_reasoning=false` 与该保证冲突，会被拒绝；普通档位的工具恢复保持原行为。
+`max` 是独立档位。Responses 使用 `"reasoning":{"effort":"max"}`，Chat Completions 使用 `"reasoning_effort":"max"`。不再强制8192最低思考：只对思考结束token施加有限负偏置 `−1.0 × max(0, 1 − n/8192)`，其中n是已生成的思考token数。开始时偏置−1.0，第4096个位置为−0.5，第8192个及以后为0。模型始终可以自然结束，EOS和其他停止token不因MAX被硬屏蔽；不压制Wait/Hmm，不添加正向收尾偏置。内部工具轮累计已接受的实际思考token，排除合成边界，不在每轮重新从−1.0开始。工具恢复和思考／回答解析沿用普通路径，不再为MAX额外扣留动作。
 
-MAX省略总输出上限时使用模型剩余上下文，仍扣除实际输入、引擎和推测解码预留；客户端显式 `max_output_tokens`（Chat的 `max_completion_tokens` / `max_tokens`）不会被扩大。至少需要8194个输出位置：8192思考、闭合标记和首个回答token；不足时明确拒绝，视觉展开、最终padding及KV容量限制后也重新检查。此最低预留不保证完整回答能放下。MAX不能同时指定正数独立思考上限；省略或 `null` 可用。关闭THINK、无兼容解析器、字符串/正则stop、自定义logit处理器及其他冲突约束会明确拒绝，而不是悄悄取消下限。正常回答／工具grammar在思考结束后生效。控制台新增MAX选项，仅该选项不附加原8192总输出上限；其他选项保持不变。
+MAX省略总输出上限时仍使用模型剩余上下文，扣除实际输入和引擎预留；客户端显式 `max_output_tokens`（Chat的 `max_completion_tokens` / `max_tokens`）不会被扩大。取消8194最低输出空间门槛，正常短预算、停止条件和显式思考上限继续按对应API处理。控制台MAX不附加原8192总输出上限；其他档位保持不变。−1.0和8192只是保守实验预设，不是已证明的质量增益；500K上下文、Loop开关和模型权重不随此策略变化。磁盘代码同步不等于运行进程生效，需要重启加载新版本；禁止重启期间旧MAX行为仍存在，建议客户端使用xhigh。
 
 500K部署使用独立模型profile：原生位置范围262144，保留原MRoPE布局和theta，采用YaRN×2扩展位置范围至524288，服务上下文设为精确500000。输入、思考和回答共用该额度；模型指纹及KV/GDN状态隔离，不改LoRA或PLE权重。上下文设置上限支持524288，但不自动迁移其他模型。RoPE表及长预填充临时显存会增加，CPU位置数值验证不代表GPU容量、完整500K请求或长上下文质量已经验收。
 
-客户端在非MAX档位可另外发送 `"qwen_exo":{"max_reasoning_tokens":8192}`，正整数指定本次Responses请求的最大生成思考token数，优先于服务端模式和effort；显式 `null`取消独立上限。拒绝0、负数、字符串、布尔值、小数及未知嵌套字段。手动effort未附上限时不设独立硬预算；未传effort且未指定上限时，服务端fixed/dynamic模式保留原预算，unlimited模式保持无独立上限。`none`或显式关闭THINK优先，不会被自动选档重新开启。上限跨内部工具轮累计模型已接受的THINK，不把合成边界当成新增思考；API用量可能包含合成控制文本，不能直接拿 `reasoning_tokens` 与上限比较。
+客户端可另外发送 `"qwen_exo":{"max_reasoning_tokens":8192}`，正整数指定本次Responses请求的最大生成思考token数，优先于服务端模式和effort；显式 `null`取消独立上限。拒绝0、负数、字符串、布尔值、小数及未知嵌套字段。手动effort未附上限时不设独立硬预算；未传effort且未指定上限时，服务端fixed/dynamic模式保留原预算，unlimited模式保持无独立上限。`none`或显式关闭THINK优先，不会被自动选档重新开启。上限跨内部工具轮累计模型已接受的THINK，不把合成边界当成新增思考；API用量可能包含合成控制文本，不能直接拿 `reasoning_tokens` 与上限比较。
 
 达到上限后使用剩余 `max_output_tokens` 继续回答，空间耗尽则返回 `incomplete`，不会额外挤出一个生成token。预算不是要求模型必须消耗的数量，不能绕过总输出和上下文限制。以下功能仅接入 `/v1/responses`，不要把它当作Chat Completions已支持的同名字段。
 

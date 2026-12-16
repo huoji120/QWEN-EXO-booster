@@ -24,10 +24,6 @@ from fastapi import Request
 from fastapi.responses import ORJSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 from qwen_exo_booster.initial_gdn_request import bind_initial_gdn_request
-from qwen_exo_booster.think_shaping_policy import (
-    prepare_max_effort_sampling,
-    validate_max_effort_runtime,
-)
 from sglang.srt.sampling.think_shaping import QWEN_EXO_THINK_SHAPING_KEY
 from sglang.srt.entrypoints.openai import encoding_dsv4, encoding_dsv32
 from sglang.srt.entrypoints.openai.protocol import (
@@ -828,16 +824,6 @@ class OpenAIServingChat(OpenAIServingBase):
             getattr(raw_request.app.state, "qwen_exo_runtime", None)
             if raw_request is not None else None
         )
-        validate_max_effort_runtime(
-            runtime, harmony=self.is_gpt_oss,
-            thinking_enabled=bool(adapted_request.require_reasoning),
-        )
-        if not request.separate_reasoning:
-            raise ValueError("max effort requires separate_reasoning=true to enforce action boundaries")
-        if request.continue_final_message:
-            raise ValueError("max effort requires a new THINK turn, not continue_final_message")
-        if request.input_ids is not None:
-            raise ValueError("max effort requires a rendered THINK prompt, not raw input_ids")
         if adapted_request.input_ids is not None:
             prompt_length = len(adapted_request.input_ids)
         else:
@@ -854,10 +840,13 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         params = adapted_request.sampling_params
         params["max_new_tokens"] = available if limit is None else min(limit, available)
-        prepare_max_effort_sampling(params, custom_logit_processor=request.custom_logit_processor)
-        params["custom_params"][QWEN_EXO_THINK_SHAPING_KEY] = runtime.think_shaping_params(
-            0, requested_effort="max"
-        )
+        custom = dict(params.get("custom_params") or {})
+        custom.setdefault("thinking_budget", -1)
+        if runtime is not None and adapted_request.require_reasoning:
+            shaping = runtime.think_shaping_params(0, requested_effort="max")
+            if shaping is not None:
+                custom[QWEN_EXO_THINK_SHAPING_KEY] = shaping
+        params["custom_params"] = custom
 
     @staticmethod
     def _prepend_qwen_exo_personality(
@@ -1519,13 +1508,6 @@ class OpenAIServingChat(OpenAIServingBase):
             # Send finish_reason chunks for each index that completed
             for idx, finish_reason_data in finish_reasons.items():
                 finish_reason_type = finish_reason_data["type"]
-                reasoning_parser = reasoning_parser_dict.get(idx)
-                if (
-                    request.reasoning_effort == "max"
-                    and reasoning_parser is not None and reasoning_parser.max_boundary_pending
-                    and finish_reason_type != "abort"
-                ):
-                    finish_reason_type = "length"
 
                 # Change finish_reason to "tool_calls" if we had tool calls and stopped naturally
                 final_finish_reason = finish_reason_type
@@ -1715,11 +1697,6 @@ class OpenAIServingChat(OpenAIServingBase):
                     reasoning_text, text = parser.parse_non_stream(
                         text, output_ids=ret_item.get("output_ids")
                     )
-                    if (
-                        request.reasoning_effort == "max" and parser.max_boundary_pending
-                        and finish_reason.get("type") != "abort"
-                    ):
-                        finish_reason = {"type": "length"}
                 except Exception as e:
                     logger.error(f"Reasoning parsing error: {e}")
                     return self.create_error_response(
