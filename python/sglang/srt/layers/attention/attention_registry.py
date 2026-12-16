@@ -424,6 +424,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         if runner.is_draft_worker:
             # FIXME: we assume that MTP/NEXTN always use full-attention.
             full_attn_layers = [0]
+        elif getattr(runner.server_args, "qwen4_rk_loop", False):
+            full_attn_layers = runner.kv_cache_configurator.mambaish_config.full_attention_layer_ids
         else:
             full_attn_layers = cfg.full_attention_layer_ids
         return hybrid_backend_cls(

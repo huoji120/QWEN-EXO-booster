@@ -96,7 +96,7 @@ async def test_failed_scoring_is_not_replaced_with_a_fabricated_tier():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("effort", [None, "none", "low", "xhigh"])
+@pytest.mark.parametrize("effort", [None, "none", "low", "xhigh", "max"])
 async def test_unlimited_mode_preserves_explicit_thinking_without_auto_planning(effort):
     from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
     from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingResponses
@@ -212,7 +212,7 @@ async def test_forced_auto_preserves_explicit_off_and_client_controls(mode, effo
         input="Decide the next step", reasoning=None if effort is None else {"effort":effort}
     )
     selected = await serving._resolve_reasoning_effort(request, None, runtime)
-    if effort == "none":
+    if effort in ("none", "max"):
         assert selected is request
         assert runner.prompts == []
         return

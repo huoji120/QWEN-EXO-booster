@@ -157,6 +157,10 @@ class Qwen4ExpConfig(PretrainedConfig):
         else:
             self.text_config = text_config
 
+        # PretrainedConfig validates outer rope_parameters before nested model
+        # initialization; use the authoritative text limit for YaRN checks.
+        if hasattr(self.text_config, "max_position_embeddings"):
+            self.max_position_embeddings = self.text_config.max_position_embeddings
         self.image_token_id = image_token_id
         self.video_token_id = video_token_id
         self.vision_start_token_id = vision_start_token_id

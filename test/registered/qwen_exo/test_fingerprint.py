@@ -1,8 +1,10 @@
+import copy
 import json
 
 import pytest
 from qwen_exo_booster.fingerprint import (
     ModelIdentity,
+    _QWEN_EXO_LAYOUTS,
     validate_qwen_exo_config,
     validate_qwen_exo_model_path,
 )
@@ -494,3 +496,78 @@ def test_qwen4_rejects_an_unbound_disk_ple_marker(tmp_path):
     (tmp_path / "native-ple.json").write_text("{}")
     with pytest.raises(ValueError, match="explicitly bound"):
         ModelIdentity.from_path(tmp_path)
+
+
+def _qwen4_positional_config():
+    layout = _QWEN_EXO_LAYOUTS["Qwen4ExpForConditionalGeneration"][0]
+    text = copy.deepcopy(layout["text_structure"])
+    text.update(
+        model_type="qwen4_exp_text",
+        layer_types=[
+            "full_attention" if (index + 1) % 4 == 0 else "linear_attention"
+            for index in range(48)
+        ],
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000,
+            "rope_type": "default",
+        },
+        mtp={
+            "hybrid": True,
+            "num_hidden_layers": 1,
+            "layer_types": ["full_attention"],
+            "rope_theta": 10000000,
+        },
+    )
+    return {
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "model_type": "qwen4_exp",
+        "text_config": text,
+    }
+
+
+def _yarn_qwen4_config():
+    config = _qwen4_positional_config()
+    text = config["text_config"]
+    text["max_position_embeddings"] = 524288
+    text["rope_parameters"] = {
+        "mrope_interleaved": True,
+        "mrope_section": [11, 11, 10],
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 10000000,
+        "rope_type": "yarn",
+        "factor": 2.0,
+        "original_max_position_embeddings": 262144,
+    }
+    return config
+
+
+def test_qwen4_accepts_only_exact_verified_yarn_position_extension():
+    assert validate_qwen_exo_config(_qwen4_positional_config()) == "qwen4-exp-flash-next"
+    assert validate_qwen_exo_config(_yarn_qwen4_config()) == "qwen4-exp-flash-next"
+    normalized = _yarn_qwen4_config()
+    normalized["text_config"]["rope_parameters"]["type"] = "yarn"
+    assert validate_qwen_exo_config(normalized) == "qwen4-exp-flash-next"
+
+    conflicting_alias = _yarn_qwen4_config()
+    conflicting_alias["text_config"]["rope_parameters"]["type"] = "linear"
+    with pytest.raises(ValueError, match="max_position_embeddings"):
+        validate_qwen_exo_config(conflicting_alias)
+
+    for mutate in (
+        lambda c: c["text_config"].update(max_position_embeddings=500000),
+        lambda c: c["text_config"]["rope_parameters"].update(factor=1.5),
+        lambda c: c["text_config"]["rope_parameters"].update(factor=True),
+        lambda c: c["text_config"]["rope_parameters"].update(rope_type="default"),
+        lambda c: c["text_config"]["rope_parameters"].pop("original_max_position_embeddings"),
+        lambda c: c["text_config"]["rope_parameters"].update(original_max_position_embeddings=131072),
+        lambda c: c["text_config"]["rope_parameters"].update(mrope_section=[12, 12, 8]),
+        lambda c: c["text_config"]["rope_parameters"].update(extra=1),
+        lambda c: c["text_config"].update(rope_scaling={"type": "linear"}),
+    ):
+        config = _yarn_qwen4_config()
+        mutate(config)
+        with pytest.raises(ValueError, match="max_position_embeddings"):
+            validate_qwen_exo_config(config)

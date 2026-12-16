@@ -49,7 +49,7 @@ def _triton_mrope_forward_fused(
     cos_offsets = tl.arange(0, pad_hd // 2)
     if is_interleaved:
         if is_interleaved_glm:
-            axes = tl.load(axis_map_ptr + cos_offsets, mask=cos_offsets < (pad_hd // 2))
+            axes = tl.load(axis_map_ptr + cos_offsets, mask=cos_offsets < half_rd, other=0)
             t_mask = axes == 0
             h_mask = axes == 1
             w_mask = axes == 2
@@ -63,6 +63,12 @@ def _triton_mrope_forward_fused(
         t_mask = cos_offsets < mrope_section_t
         h_mask = (t_end <= cos_offsets) & (cos_offsets < h_end)
         w_mask = (h_end <= cos_offsets) & (cos_offsets < half_rd)
+    # Partial RoPE cache rows contain rd values, not hd. Padded lanes must
+    # never read another row (or beyond the table at its final position).
+    valid_pair = cos_offsets < half_rd
+    t_mask = t_mask & valid_pair
+    h_mask = h_mask & valid_pair
+    w_mask = w_mask & valid_pair
     t_cos_row = tl.load(t_cos + cos_offsets, mask=t_mask, other=0)
     t_sin_row = tl.load(t_sin + cos_offsets, mask=t_mask, other=0)
     h_cos_row = tl.load(h_cos + cos_offsets, mask=h_mask, other=0)
@@ -127,7 +133,7 @@ def triton_mrope_fused(
     n_kh = n_k_dim // head_size
     pad_n_qh = triton.next_power_of_2(n_qh)
     pad_n_kh = triton.next_power_of_2(n_kh)
-    pad_hd = triton.next_power_of_2(head_size)
+    pad_hd = triton.next_power_of_2(rotary_dim)
     _triton_mrope_forward_fused[(num_tokens,)](
         q,
         k,

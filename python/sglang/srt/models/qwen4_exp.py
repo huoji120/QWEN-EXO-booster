@@ -1896,6 +1896,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.has_ple = bool(config.ple_layer_ids)
+        self.rk_loop_forwards = None
+        self.rk_loop_stages = ()
         self.ple_ngram_size = int(config.ngram_size) if self.has_ple else None
         self.ple_ngram_eos_token_id = (
             int(config.eos_token_id) if self.ple_ngram_size is not None else None
@@ -1961,8 +1963,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         latent_diagnostics = []
         residual = None
         aux_hidden_states = []
+        forwards = self.rk_loop_forwards or self.layers
         for i in range(self.start_layer, self.end_layer):
-            layer = self.layers[i]
+            layer = forwards[i]
             if restore_latent and i in self.qwen_exo_latent_layers and lengths:
                 addition, applied, strengths = build_layer_addition(
                     self.qwen_exo_latent_store, i, hidden_states, latent_specs,

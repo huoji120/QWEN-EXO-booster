@@ -4,6 +4,8 @@ import json
 import re
 from typing import Dict, List, Optional, Tuple, Type
 
+from qwen_exo_booster.think_shaping_policy import MAX_EFFORT_MIN_TOKENS
+
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.function_call.hunyuan_detector import resolve_hunyuan_tokens
 from sglang.srt.parser.harmony_parser import HarmonyParser
@@ -1916,6 +1918,7 @@ class _QwenThinkEndEvidence:
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
         self.token_id = None
+        self.tokens_before_end = None
         self.ids = []
         self.token_count = 0
         self.text_count = 0
@@ -1968,6 +1971,7 @@ class _QwenThinkEndEvidence:
                     self.done = True
                     break
                 self.expected_end = len(prefix)
+                self.tokens_before_end = len(self.ids) - 1
                 self.expected_digest = hashlib.sha256(prefix.encode("utf-8")).digest()
                 break
             if self.done or self.expected_end is not None:
@@ -1990,6 +1994,62 @@ class _QwenThinkEndEvidence:
         if self.digest.digest() == self.expected_digest:
             return self.expected_end - len(self.marker)
         return None
+
+
+class _MaxReasoningBoundary:
+    """Only an accepted, position-verified THINK close can expose an action.
+
+    Tool-looking text and textual delimiter imitations remain reasoning. Keep
+    only a delimiter-sized text suffix; token provenance already stores/decode
+    checks the prefix once, so streaming never copies the growing text history.
+    """
+
+    def __init__(self, tokenizer, min_tokens, stream_reasoning):
+        # Match the sampler's generated-position floor. A model-generated
+        # opener counts; prompt/prefill/synthetic markers are not output IDs.
+        self.evidence = _QwenThinkEndEvidence(tokenizer)
+        self.min_tokens = min_tokens
+        self.stream_reasoning = stream_reasoning
+        self.pending = []
+        self.buffer = ""
+        self.offset = 0
+        self.closed = False
+
+    def _result(self, reasoning, normal="", *, complete=False):
+        if not self.stream_reasoning:
+            if reasoning:
+                self.pending.append(reasoning)
+            reasoning = ""
+            if complete:
+                reasoning = "".join(self.pending)
+                self.pending.clear()
+        return reasoning, normal
+
+    def consume(self, text, output_ids, incremental):
+        if self.closed:
+            return "", text
+        position = self.evidence.observe(text, output_ids, incremental)
+        self.buffer += text
+        if (
+            position is not None and position >= self.offset
+            and self.evidence.tokens_before_end >= self.min_tokens
+        ):
+            relative = position - self.offset
+            reasoning = self.buffer[:relative]
+            normal = self.buffer[relative + len(self.evidence.marker):]
+            self.buffer = ""
+            self.closed = True
+            return self._result(reasoning, normal, complete=True)
+        # The genuine close may straddle arbitrary text/UTF-8 chunk boundaries.
+        keep = len(self.evidence.marker) - 1
+        count = max(0, len(self.buffer) - keep)
+        reasoning, self.buffer = self.buffer[:count], self.buffer[count:]
+        self.offset += count
+        return self._result(reasoning)
+
+    def finish(self):
+        tail, self.buffer = self.buffer, ""
+        return self._result(tail, complete=True)
 
 
 class ReasoningParser:
@@ -2037,6 +2097,7 @@ class ReasoningParser:
         force_reasoning: Optional[bool] = None,
         request: ChatCompletionRequest = None,
         tokenizer=None,
+        min_reasoning_tokens: Optional[int] = None,
     ):
         if not model_type:
             raise ValueError("Model type must be specified")
@@ -2086,12 +2147,28 @@ class ReasoningParser:
             kwargs["recover_tools"] = model_type.lower() in {"qwen3", "qwen3-thinking"}
             kwargs["request"] = request
         self.detector = detector_class(**kwargs)
+        is_max = (
+            getattr(request, "_qwen_exo_requested_effort", None) == "max"
+            or getattr(request, "reasoning_effort", None) == "max"
+        )
+        self._max_boundary = (
+            _MaxReasoningBoundary(
+                tokenizer,
+                MAX_EFFORT_MIN_TOKENS if min_reasoning_tokens is None else min_reasoning_tokens,
+                stream_reasoning,
+            )
+            if is_max else None
+        )
         self._think_end_evidence = (
             _QwenThinkEndEvidence(tokenizer)
-            if model_type.lower() in {"qwen3", "qwen3-thinking"}
+            if not is_max and model_type.lower() in {"qwen3", "qwen3-thinking"}
             and tokenizer is not None
             else None
         )
+
+    @property
+    def max_boundary_pending(self) -> bool:
+        return self._max_boundary is not None and not self._max_boundary.closed
 
     def _observe_output_ids(self, text, output_ids, incremental):
         if self._think_end_evidence is not None:
@@ -2114,6 +2191,10 @@ class ReasoningParser:
         self, full_text: str, *, output_ids=None, forced_reasoning_end=None
     ) -> Tuple[Optional[str], Optional[str]]:
         """Non-streaming call: one-time parsing with optional generated IDs."""
+        if self._max_boundary is not None:
+            reasoning, normal = self._max_boundary.consume(full_text, output_ids, False)
+            tail_reasoning, tail_normal = self._max_boundary.finish()
+            return reasoning + tail_reasoning, normal + tail_normal
         self._observe_output_ids(full_text, output_ids, False)
         self._observe_forced_boundary(forced_reasoning_end)
         ret = self.detector.detect_and_parse(full_text)
@@ -2121,6 +2202,12 @@ class ReasoningParser:
 
     def parse_non_stream_blocks(self, full_text: str) -> list[dict]:
         """Non-streaming call: return an ordered sequence of reasoning/text blocks"""
+        if self._max_boundary is not None:
+            reasoning, normal = self.parse_non_stream(full_text)
+            blocks = [{"type": "reasoning", "text": reasoning}] if reasoning else []
+            if normal:
+                blocks.append({"type": "text", "text": normal})
+            return blocks
         if hasattr(self.detector, "detect_and_parse_block_sequence"):
             seq = self.detector.detect_and_parse_block_sequence(full_text)
             return [{"type": k, "text": t} for k, t in seq]
@@ -2137,6 +2224,8 @@ class ReasoningParser:
         forced_reasoning_end=None,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Parse a text delta; token IDs use the producer's explicit stream mode."""
+        if self._max_boundary is not None:
+            return self._max_boundary.consume(chunk_text, output_ids, incremental_output_ids)
         self._observe_output_ids(chunk_text, output_ids, incremental_output_ids)
         self._observe_forced_boundary(forced_reasoning_end)
         ret = self.detector.parse_streaming_increment(chunk_text)
@@ -2145,5 +2234,7 @@ class ReasoningParser:
     def parse_stream_end(self) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: flush any detector-specific buffered state once
         the stream ends."""
+        if self._max_boundary is not None:
+            return self._max_boundary.finish()
         ret = self.detector.finish()
         return ret.reasoning_text, ret.normal_text

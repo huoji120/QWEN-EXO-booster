@@ -1,6 +1,10 @@
 """Per-request logit shaping while a request is still thinking.
 
-Two knobs, both carried in ``custom_params[QWEN_EXO_THINK_SHAPING_KEY]``:
+Controls carried in ``custom_params[QWEN_EXO_THINK_SHAPING_KEY]``:
+
+* **minimum** - mask THINK end and stop tokens until the target position
+  reaches the floor. Unlike soft biases, this must not rely on lagging CPU
+  output counts or broadcast the same decision across a verify tree.
 
 * **suppression** - after ``suppress_after`` thinking tokens, the
   "let me reconsider" tokens (Wait / Hmm / 等等 ...) get a negative bias, which
@@ -36,6 +40,7 @@ class ThinkShapingConfig(msgspec.Struct, frozen=True):
     landing_start: int = 0
     landing_end: int = 0
     landing_bias: float = 0.0
+    min_tokens: int = 0
 
     def to_params(self) -> dict[str, Any]:
         """custom_params payload. Values must be scalars to survive the
@@ -78,12 +83,22 @@ class ThinkShapingConfig(msgspec.Struct, frozen=True):
 class ThinkShapingState:
     """Per-request incremental scan: has ``</think>`` appeared yet?"""
 
-    __slots__ = ("config", "scanned", "closed")
+    __slots__ = ("config", "scanned", "closed", "floor")
 
-    def __init__(self, config: ThinkShapingConfig):
+    def __init__(self, config: ThinkShapingConfig, req: Any):
         self.config = config
         self.scanned = 0
         self.closed = False
+        self.floor = None
+        if config.min_tokens:
+            blocked = {config.end_token_id}
+            blocked.update(req.sampling_params.stop_token_ids or ())
+            blocked.update(req.eos_token_ids or ())
+            if req.tokenizer is not None:
+                if req.tokenizer.eos_token_id is not None:
+                    blocked.add(req.tokenizer.eos_token_id)
+                blocked.update(req.tokenizer.additional_stop_token_ids or ())
+            self.floor = (len(req.origin_input_ids) + config.min_tokens, tuple(sorted(blocked)))
 
     def thinking_tokens(self, output_ids: list[int]) -> Optional[int]:
         """Thinking tokens so far, or ``None`` once the thinking has ended."""
@@ -104,23 +119,52 @@ class ThinkShapingBias(msgspec.Struct):
     bias: torch.Tensor
     # Keep one-shot pinned staging alive until its asynchronous copy completes.
     _staging: Any = None
+    # Absolute next-token indices, per request and affected vocabulary column.
+    floor_until: Optional[torch.Tensor] = None
+    seq_lens: Optional[torch.Tensor] = None
 
     def apply(self, logits: torch.Tensor) -> None:
         """``logits``: [batch, vocab]."""
         columns = logits[:, self.token_ids]
-        logits[:, self.token_ids] = columns + self.bias.to(columns.dtype)
+        columns += self.bias.to(columns.dtype)
+        if self.floor_until is not None:
+            columns.masked_fill_(self.seq_lens[:, None] < self.floor_until, -torch.inf)
+        logits[:, self.token_ids] = columns
 
-    def apply_repeated(self, logits: torch.Tensor, repeats: int) -> None:
+    def apply_floor(self, logits: torch.Tensor) -> None:
+        """Reassert only hard masks after custom processors / sanitization.
+
+        Soft biases must not be applied a second time. Sampling can sanitize
+        negative infinity or replace entire logit rows after the initial bias.
+        """
+        if self.floor_until is not None:
+            columns = logits[:, self.token_ids]
+            columns.masked_fill_(self.seq_lens[:, None] < self.floor_until, -torch.inf)
+            logits[:, self.token_ids] = columns
+
+    def apply_repeated(
+        self, logits: torch.Tensor, repeats: int, *, positions: Optional[torch.Tensor] = None
+    ) -> None:
         """``logits``: [batch * repeats, vocab], rows grouped per request
         (EAGLE / n-gram verify)."""
-        self.apply_per_position(logits.view(self.bias.shape[0], int(repeats), -1))
+        self.apply_per_position(logits.view(self.bias.shape[0], int(repeats), -1), positions)
 
-    def apply_per_position(self, logits_3d: torch.Tensor) -> None:
+    def apply_per_position(
+        self, logits_3d: torch.Tensor, positions: Optional[torch.Tensor] = None
+    ) -> None:
         """``logits_3d``: [batch, positions, vocab] (speculative verify)."""
         columns = logits_3d[:, :, self.token_ids]
-        logits_3d[:, :, self.token_ids] = columns + self.bias[:, None, :].to(
-            columns.dtype
-        )
+        columns += self.bias[:, None, :].to(columns.dtype)
+        if self.floor_until is not None:
+            # Verify roots consume the last bonus token at seq_lens. Each logit
+            # predicts the following token. Tree siblings share an input position.
+            if positions is None:
+                positions = self.seq_lens[:, None] + torch.arange(
+                    logits_3d.shape[1], device=logits_3d.device
+                )
+            next_positions = positions.reshape(*logits_3d.shape[:2], 1) + 1
+            columns.masked_fill_(next_positions < self.floor_until[:, None, :], -torch.inf)
+        logits_3d[:, :, self.token_ids] = columns
 
 
 def _state_for(req: Any) -> Optional[ThinkShapingState]:
@@ -132,7 +176,7 @@ def _state_for(req: Any) -> Optional[ThinkShapingState]:
         )
         if config is None:
             return None
-        state = ThinkShapingState(config)
+        state = ThinkShapingState(config, req)
         req.qwen_exo_think_shaping = state
     return state
 
@@ -172,7 +216,9 @@ class ThinkShapingWorkspace:
         if signature == self._signature:
             return
         tokens = set()
-        for config in signature:
+        for config, floor in signature:
+            if floor is not None:
+                tokens.update(floor[1])
             if config is None:
                 continue
             if config.suppress_after > 0 and config.suppress_strength > 0:
@@ -186,8 +232,18 @@ class ThinkShapingWorkspace:
                 tuple(columns[token] for token in set(config.suppress_token_ids) if token in columns),
                 columns.get(config.end_token_id),
             ) if config is not None else ((), None)
-            for config in signature
+            for config, _ in signature
         )
+        self._floor_until = None
+        if any(floor is not None for _, floor in signature):
+            limits = [[0] * len(token_ids) for _ in signature]
+            for row, (_, floor) in enumerate(signature):
+                if floor is not None:
+                    release, blocked = floor
+                    for token in blocked:
+                        limits[row][columns[token]] = release
+            self._floor_until = torch.tensor(limits, dtype=torch.int64, device=self.device)
+            self._zero_bias = torch.zeros_like(self._floor_until, dtype=torch.float32)
         if self._token_ids is None or token_ids != self._tokens:
             for staging in self._staging:
                 staging.wait()
@@ -196,9 +252,12 @@ class ThinkShapingWorkspace:
             self._token_ids = torch.tensor(token_ids, dtype=torch.int64, device=self.device)
         self._signature = signature
 
-    def build(self, reqs: Iterable[Any]) -> Optional[ThinkShapingBias]:
+    def build(
+        self, reqs: Iterable[Any], *, seq_lens: Optional[torch.Tensor] = None
+    ) -> Optional[ThinkShapingBias]:
         rows = []
         any_bias = False
+        any_floor = False
         for req in reqs:
             state = _state_for(req)
             config = None if state is None else state.config
@@ -214,10 +273,18 @@ class ThinkShapingWorkspace:
                 and thinking >= config.landing_start
             )
             any_bias = any_bias or suppress or landing
-            rows.append((config, thinking, suppress, landing))
-        if not any_bias:
+            floor = state.floor if thinking is not None and thinking < config.min_tokens else None
+            any_floor = any_floor or floor is not None
+            rows.append((config, thinking, suppress, landing, floor))
+        if not any_bias and not any_floor:
             return None
-        self._layout(tuple(row[0] for row in rows))
+        if any_floor and seq_lens is None:
+            raise ValueError("THINK minimum requires target sequence lengths")
+        self._layout(tuple((row[0], row[4]) for row in rows))
+        if not any_bias:
+            return ThinkShapingBias(
+                self._token_ids, self._zero_bias, floor_until=self._floor_until, seq_lens=seq_lens
+            )
         count = len(rows)
         if not self._staging or count > self._row_capacity:
             for staging in self._staging:
@@ -234,7 +301,7 @@ class ThinkShapingWorkspace:
         staging.wait()
         values = staging.values[:count]
         values.fill(0)
-        for index, ((config, thinking, suppress, landing), (suppress_columns, end_column)) in enumerate(
+        for index, ((config, thinking, suppress, landing, _), (suppress_columns, end_column)) in enumerate(
             zip(rows, self._row_layouts)
         ):
             if suppress:
@@ -252,17 +319,18 @@ class ThinkShapingWorkspace:
         if staging.copied is not None:
             staging.copied.record(torch.cuda.current_stream(self.device))
             staging.pending = True
-        return ThinkShapingBias(self._token_ids, bias, staging)
+        return ThinkShapingBias(self._token_ids, bias, staging, self._floor_until, seq_lens)
 
 
 def build_think_shaping(
     reqs: Iterable[Any], *, device: torch.device | str,
     workspace: Optional[ThinkShapingWorkspace] = None,
+    seq_lens: Optional[torch.Tensor] = None,
 ) -> Optional[ThinkShapingBias]:
     """Build an independent forward snapshot, optionally reusing its staging."""
     if workspace is None:
         workspace = ThinkShapingWorkspace(device)
-    return workspace.build(reqs)
+    return workspace.build(reqs, seq_lens=seq_lens)
 
 
 __all__ = [

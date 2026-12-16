@@ -388,7 +388,10 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
         )
 
         attention_layers = []
-        for layer in language_model.layers:
+        layers = language_model.layers
+        if stages := getattr(language_model, "rk_loop_stages", ()):
+            layers = (*layers, *stages)
+        for layer in layers:
             if hasattr(layer, "self_attn"):
                 if hasattr(layer.self_attn, "attn"):
                     attention_layers.append(layer.self_attn.attn)

@@ -1722,7 +1722,8 @@ class QwenExoRuntime:
             and compaction_envelope is not None
             and str(api_previous_response_id) != str(compaction_envelope["response_id"])
         ):
-            raise ValueError(
+            raise ResponseCompactionError(
+                "compaction_lineage_mismatch",
                 "previous_response_id does not match verified compaction lineage"
             )
         if compaction_envelope is not None:
@@ -1774,180 +1775,197 @@ class QwenExoRuntime:
             self._foreground_last_activity = time.monotonic()
             if bool(getattr(request, "background", False)):
                 self._pending_background_requests.add(request.request_id)
-        tool_events = self._response_tool_events(request.input)
-        call_ids = tuple(
-            str(tool_call.get("call_id"))
-            for tool_call, _observation in tool_events
-            if tool_call.get("call_id")
-        )
-        canonical_identity = self._canonical_response_identity(request)
-        current_head_crc32 = (
-            canonical_identity.crc32 if canonical_identity is not None else None
-        )
-        conversation_key = self._response_conversation_key(
-            request_id=request.request_id,
-            previous_response_id=previous_response_id,
-            request=request,
-            canonical_identity=canonical_identity,
-            call_ids=call_ids,
-        )
-        head_changed = False
-        if current_head_crc32 is not None:
-            prior_head = self._response_head_crc32.get(conversation_key)
-            if prior_head is None and previous_response_id is not None:
-                prior_head = self._response_head_crc32.get(str(previous_response_id))
-            head_changed = prior_head is not None and prior_head != current_head_crc32
-            self._response_head_crc32[conversation_key] = current_head_crc32
-            self._response_head_crc32[str(request.request_id)] = current_head_crc32
-            self._response_head_crc32.move_to_end(conversation_key)
-            self._response_head_crc32.move_to_end(str(request.request_id))
-            while len(self._response_head_crc32) > self._max_conversation_keys * 2:
-                self._response_head_crc32.popitem(last=False)
-            if head_changed:
-                self.telemetry.emit(
-                    request.request_id,
-                    "reflection_memory.client_compaction_detected",
-                    {
-                        "conversation_key": conversation_key,
-                        "reason": "response_head_crc32_changed",
-                        "head_crc32": current_head_crc32,
-                    },
-                )
-        self._request_conversation_keys[request.request_id] = conversation_key
-        if conversation_key in self._reflection_memory_last_activity:
-            # A plain user turn (no new tool output) is activity too; the idle
-            # waiter re-arms instead of reflecting mid-conversation.
-            self._reflection_memory_last_activity[conversation_key] = time.monotonic()
-            self._reflection_memory_last_activity.move_to_end(conversation_key)
-        if previous_response_id and self.capsules is not None:
-            # The parent capsule seeds this turn's capsule lineage.
-            parent_finalization = self._finalize_tasks.get(str(previous_response_id))
-            if parent_finalization is not None:
-                await asyncio.shield(parent_finalization)
-        if head_changed:
-            checkpoint = self._build_compaction_reflection_checkpoint(
-                response_id=str(request.request_id),
+        try:
+            tool_events = self._response_tool_events(request.input)
+            call_ids = tuple(
+                str(tool_call.get("call_id"))
+                for tool_call, _observation in tool_events
+                if tool_call.get("call_id")
+            )
+            canonical_identity = self._canonical_response_identity(request)
+            current_head_crc32 = (
+                canonical_identity.crc32 if canonical_identity is not None else None
+            )
+            conversation_key = self._response_conversation_key(
+                request_id=request.request_id,
                 previous_response_id=previous_response_id,
-                conversation_key=conversation_key,
-                original_items=[],
-                tokenizer=getattr(self.tokenizer_manager, "tokenizer", None),
+                request=request,
+                canonical_identity=canonical_identity,
+                call_ids=call_ids,
             )
-            checkpoint_queued = await self._enqueue_compaction_reflection_checkpoint(
-                checkpoint
-            )
-            if not checkpoint_queued:
-                self.telemetry.emit(
-                    request.request_id,
-                    "reflection_memory.client_compaction_checkpoint_skipped",
-                    {
-                        "conversation_key": conversation_key,
-                        "reason": "reflection_service_unavailable_or_disabled",
-                    },
+            head_changed = False
+            if current_head_crc32 is not None:
+                prior_head = self._response_head_crc32.get(conversation_key)
+                if prior_head is None and previous_response_id is not None:
+                    prior_head = self._response_head_crc32.get(str(previous_response_id))
+                head_changed = prior_head is not None and prior_head != current_head_crc32
+                self._response_head_crc32[conversation_key] = current_head_crc32
+                self._response_head_crc32[str(request.request_id)] = current_head_crc32
+                self._response_head_crc32.move_to_end(conversation_key)
+                self._response_head_crc32.move_to_end(str(request.request_id))
+                while len(self._response_head_crc32) > self._max_conversation_keys * 2:
+                    self._response_head_crc32.popitem(last=False)
+                if head_changed:
+                    self.telemetry.emit(
+                        request.request_id,
+                        "reflection_memory.client_compaction_detected",
+                        {
+                            "conversation_key": conversation_key,
+                            "reason": "response_head_crc32_changed",
+                            "head_crc32": current_head_crc32,
+                        },
+                    )
+            self._request_conversation_keys[request.request_id] = conversation_key
+            if conversation_key in self._reflection_memory_last_activity:
+                # A plain user turn (no new tool output) is activity too; the idle
+                # waiter re-arms instead of reflecting mid-conversation.
+                self._reflection_memory_last_activity[conversation_key] = time.monotonic()
+                self._reflection_memory_last_activity.move_to_end(conversation_key)
+            if previous_response_id and self.capsules is not None:
+                # The parent capsule seeds this turn's capsule lineage.
+                parent_finalization = self._finalize_tasks.get(str(previous_response_id))
+                if parent_finalization is not None:
+                    await asyncio.shield(parent_finalization)
+            if head_changed:
+                checkpoint = self._build_compaction_reflection_checkpoint(
+                    response_id=str(request.request_id),
+                    previous_response_id=previous_response_id,
+                    conversation_key=conversation_key,
+                    original_items=[],
+                    tokenizer=getattr(self.tokenizer_manager, "tokenizer", None),
                 )
-        self._raise_if_cancelled(request.request_id)
-        if previous_response_id:
-            self._parent_response_ids[request.request_id] = str(previous_response_id)
-            self._compaction_state_selection(
-                previous_response_id=str(previous_response_id), response_id=str(request.request_id),
-                memory_key_id=_request_memory_key(request), memory_scope=_request_memory_scope(request),
-                owner=getattr(request, "_qwen_exo_compaction_owner", "keyless"),
+                checkpoint_queued = await self._enqueue_compaction_reflection_checkpoint(
+                    checkpoint
+                )
+                if not checkpoint_queued:
+                    self.telemetry.emit(
+                        request.request_id,
+                        "reflection_memory.client_compaction_checkpoint_skipped",
+                        {
+                            "conversation_key": conversation_key,
+                            "reason": "reflection_service_unavailable_or_disabled",
+                        },
+                    )
+            self._raise_if_cancelled(request.request_id)
+            if previous_response_id:
+                self._parent_response_ids[request.request_id] = str(previous_response_id)
+                self._compaction_state_selection(
+                    previous_response_id=str(previous_response_id), response_id=str(request.request_id),
+                    memory_key_id=_request_memory_key(request), memory_scope=_request_memory_scope(request),
+                    owner=getattr(request, "_qwen_exo_compaction_owner", "keyless"),
+                )
+            parent_record = (
+                self.capsule_store.get(previous_response_id)
+                if previous_response_id and self.capsules is not None
+                else None
             )
-        parent_record = (
-            self.capsule_store.get(previous_response_id)
-            if previous_response_id and self.capsules is not None
-            else None
-        )
-        if parent_record is not None:
-            self._parent_capsules[request.request_id] = parent_record
-        lineage_task = (
-            parent_record.original_task
-            if parent_record is not None
-            else (
-                self._original_tasks.get(str(previous_response_id), "")
-                if previous_response_id
-                else ""
+            if parent_record is not None:
+                self._parent_capsules[request.request_id] = parent_record
+            lineage_task = (
+                parent_record.original_task
+                if parent_record is not None
+                else (
+                    self._original_tasks.get(str(previous_response_id), "")
+                    if previous_response_id
+                    else ""
+                )
             )
-        )
-        associated_task = self._original_tasks_by_association.get(conversation_key, "")
-        if lineage_task:
-            original_task = str(lineage_task).strip()
-        elif associated_task:
-            original_task = str(associated_task)
-        elif canonical_identity is not None:
-            original_task = canonical_identity.original_task
-        else:
-            original_task = first_user or current_user
+            associated_task = self._original_tasks_by_association.get(conversation_key, "")
+            if lineage_task:
+                original_task = str(lineage_task).strip()
+            elif associated_task:
+                original_task = str(associated_task)
+            elif canonical_identity is not None:
+                original_task = canonical_identity.original_task
+            else:
+                original_task = first_user or current_user
 
-        task_question = request_text.request_question(
-            request.input,
-            original_task=original_task or None,
-            compaction_context=compaction_context or None,
-        )
-        self._request_questions[request.request_id] = (
-            original_task or current_user or task_question
-        )
-        if original_task:
-            self._original_tasks[request.request_id] = original_task
-            self._original_tasks.move_to_end(request.request_id)
-            while len(self._original_tasks) > self.capsule_store.max_records:
-                self._original_tasks.popitem(last=False)
-            if canonical_identity is not None:
-                self._original_tasks_by_association[conversation_key] = (
-                    canonical_identity.original_task
-                )
-                self._original_tasks_by_association.move_to_end(conversation_key)
-                while (
-                    len(self._original_tasks_by_association)
-                    > self.capsule_store.max_records
-                ):
-                    self._original_tasks_by_association.popitem(last=False)
-        self.telemetry.emit(
-            request.request_id,
-            "request.started",
-            {
-                "input": provisional_task,
-                "parent_response_id": previous_response_id,
-                "background": bool(getattr(request, "background", False)),
-            },
-        )
-        self._raise_if_cancelled(request.request_id)
-        if self.config.reflection_memory_mode != "off":
-            self._cancel_reflection_memory_task(conversation_key)
-            self._record_reflection_memory_rows(
-                conversation_key,
-                request.request_id,
-                self._reflection_memory_input_rows(request.input),
-                replay=True,
+            task_question = request_text.request_question(
+                request.input,
+                original_task=original_task or None,
+                compaction_context=compaction_context or None,
             )
-        if self.config.feature_flags.score_bias:
-            score_bias_step = self._score_bias_step_counts.get(conversation_key, 0)
-            self._score_bias_step_counts[conversation_key] = score_bias_step + 1
-            self._score_bias_step_counts.move_to_end(conversation_key)
-            self._request_score_bias_steps[request.request_id] = score_bias_step
-            while len(self._score_bias_step_counts) > self.capsule_store.max_records:
-                self._score_bias_step_counts.popitem(last=False)
-        unseen_tool_events = self._unseen_response_tool_events(
-            conversation_key, tool_events
-        )
-        skipped_tool_events = len(tool_events) - len(unseen_tool_events)
-        if previous_response_id is None and skipped_tool_events:
-            self._stateless_history_requests.add(request.request_id)
-        if skipped_tool_events:
+            self._request_questions[request.request_id] = (
+                original_task or current_user or task_question
+            )
+            if original_task:
+                self._original_tasks[request.request_id] = original_task
+                self._original_tasks.move_to_end(request.request_id)
+                while len(self._original_tasks) > self.capsule_store.max_records:
+                    self._original_tasks.popitem(last=False)
+                if canonical_identity is not None:
+                    self._original_tasks_by_association[conversation_key] = (
+                        canonical_identity.original_task
+                    )
+                    self._original_tasks_by_association.move_to_end(conversation_key)
+                    while (
+                        len(self._original_tasks_by_association)
+                        > self.capsule_store.max_records
+                    ):
+                        self._original_tasks_by_association.popitem(last=False)
             self.telemetry.emit(
                 request.request_id,
-                "post_tool_recall.history_deduplicated",
+                "request.started",
                 {
-                    "discovered_count": len(tool_events),
-                    "new_count": len(unseen_tool_events),
-                    "skipped_count": skipped_tool_events,
+                    "input": provisional_task,
+                    "parent_response_id": previous_response_id,
+                    "background": bool(getattr(request, "background", False)),
                 },
             )
-        for tool_call, observation in unseen_tool_events:
-            self.record_tool_event(request.request_id, observation, tool_call=tool_call)
-        if previous_response_id:
-            request = self._restore_execution_capsule(request, previous_response_id)
-        self._raise_if_cancelled(request.request_id)
-        return self._attach_policy_data(request)
+            self._raise_if_cancelled(request.request_id)
+            if self.config.reflection_memory_mode != "off":
+                self._cancel_reflection_memory_task(conversation_key)
+                self._record_reflection_memory_rows(
+                    conversation_key,
+                    request.request_id,
+                    self._reflection_memory_input_rows(request.input),
+                    replay=True,
+                )
+            if self.config.feature_flags.score_bias:
+                score_bias_step = self._score_bias_step_counts.get(conversation_key, 0)
+                self._score_bias_step_counts[conversation_key] = score_bias_step + 1
+                self._score_bias_step_counts.move_to_end(conversation_key)
+                self._request_score_bias_steps[request.request_id] = score_bias_step
+                while len(self._score_bias_step_counts) > self.capsule_store.max_records:
+                    self._score_bias_step_counts.popitem(last=False)
+            unseen_tool_events = self._unseen_response_tool_events(
+                conversation_key, tool_events
+            )
+            skipped_tool_events = len(tool_events) - len(unseen_tool_events)
+            if previous_response_id is None and skipped_tool_events:
+                self._stateless_history_requests.add(request.request_id)
+            if skipped_tool_events:
+                self.telemetry.emit(
+                    request.request_id,
+                    "post_tool_recall.history_deduplicated",
+                    {
+                        "discovered_count": len(tool_events),
+                        "new_count": len(unseen_tool_events),
+                        "skipped_count": skipped_tool_events,
+                    },
+                )
+            for tool_call, observation in unseen_tool_events:
+                self.record_tool_event(request.request_id, observation, tool_call=tool_call)
+            if previous_response_id:
+                request = self._restore_execution_capsule(request, previous_response_id)
+            self._raise_if_cancelled(request.request_id)
+            return self._attach_policy_data(request)
+        except Exception as exc:
+            if compaction_envelope is not None or isinstance(exc, ResponseCompactionError):
+                # This call passed the locked ownership check and admitted the
+                # request. Pre-admission failures must never cancel another call.
+                try:
+                    await self.cancel_request(request.request_id)
+                except Exception as cleanup_exc:
+                    logger.error("Compaction preparation cleanup failed (%s)", type(cleanup_exc).__name__)
+                finally:
+                    # Even failed internal-job cleanup must release this call's
+                    # admission and native-state lease, without masking its error.
+                    self._request_questions.pop(request.request_id, None)
+                    self._compaction_state_leases.pop(request.request_id, None)
+                    self._session_initial_gdn_pins.pop(request.request_id, None)
+                    self.acknowledge_request_cancellation(request.request_id)
+            raise
 
     def _attach_policy_data(self, request: Any) -> Any:
         """Append the PolicyData (persona/execution policy) document to the

@@ -229,3 +229,27 @@ def test_native_hf_config_preserves_root_and_text_numerical_markers():
     assert sm120_profile_enabled(loaded)
     assert sm120_profile_enabled(loaded.text_config)
     assert validate_qwen_exo_config(loaded) == "qwen4-exp-flash-next"
+
+
+def test_qwen4_outer_config_uses_nested_yarn_position_limit():
+    from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
+
+    config = native_config()
+    config["text_config"].update(
+        max_position_embeddings=524288,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000,
+            "rope_type": "yarn",
+            "factor": 2.0,
+            "original_max_position_embeddings": 262144,
+        },
+    )
+    loaded = Qwen4ExpConfig.from_dict(config)
+    assert loaded.max_position_embeddings == loaded.text_config.max_position_embeddings == 524288
+    assert loaded.rope_parameters["factor"] == 2.0
+    assert loaded.text_config.rope_scaling == loaded.text_config.rope_parameters
+    from qwen_exo_booster.fingerprint import validate_qwen_exo_config
+    assert validate_qwen_exo_config(loaded) == "qwen4-exp-flash-next"

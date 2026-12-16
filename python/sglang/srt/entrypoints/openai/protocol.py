@@ -922,6 +922,22 @@ class ChatCompletionRequest(BaseModel):
                 thinking = True
 
         effort = values.get("reasoning_effort")
+        template_kwargs = values.get("chat_template_kwargs")
+        template_effort = (
+            template_kwargs.get("reasoning_effort")
+            if isinstance(template_kwargs, dict) else None
+        )
+        effective_effort = template_effort if template_effort is not None else effort
+        controls = values.get("qwen_exo")
+        reasoning_cap = (
+            controls.get("max_reasoning_tokens")
+            if isinstance(controls, dict) else getattr(controls, "max_reasoning_tokens", None)
+        )
+        if effective_effort == "max" and reasoning_cap is not None:
+            raise ValueError(
+                "max effort does not support qwen_exo.max_reasoning_tokens in Chat Completions; "
+                "omit it or set it to null, and use max_completion_tokens for total output"
+            )
         if effort is not None:
             thinking = effort != "none"
 

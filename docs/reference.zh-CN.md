@@ -145,9 +145,16 @@ Responses 的思考预算截断独立于 Observer 和外部记忆工具，保留
 | `low` | 1024 | `low` |
 | `medium` | 4096 | `medium` |
 | `high` | 8192 | `xhigh` |
-| `xhigh`（兼容 `max`） | 不抑制 | `xhigh` |
+| `xhigh` | 不抑制 | `xhigh` |
+| `max` | 不抑制；至少生成8192个思考token | `xhigh` |
 
-客户端可另外发送 `"qwen_exo":{"max_reasoning_tokens":8192}`，正整数指定本次Responses请求的最大生成思考token数，优先于服务端模式和effort；显式 `null`取消独立上限。拒绝0、负数、字符串、布尔值、小数及未知嵌套字段。手动effort未附上限时不设独立硬预算；未传effort且未指定上限时，服务端fixed/dynamic模式保留原预算，unlimited模式保持无独立上限。`none`或显式关闭THINK优先，不会被自动选档重新开启。上限跨内部工具轮累计模型已接受的THINK，不把合成边界当成新增思考；API用量可能包含合成控制文本，不能直接拿 `reasoning_tokens` 与上限比较。
+`max` 是独立档位，不再只是 `xhigh` 的别名。Responses 使用 `"reasoning":{"effort":"max"}`，Chat Completions 使用 `"reasoning_effort":"max"`。在已生成8192个思考token之前，硬屏蔽 `</think>`、EOS和请求的停止token；达到下限后不再额外偏置结束概率，也不压制 Wait/Hmm 或启用软着陆。下限跨内部工具轮累计已接受的生成token，不计算合成分隔符，不在每轮重新要求8192。MAX还要求实际已接受的结束token及对应文本证据才能输出正文／工具动作：Think内提前出现完整工具调用或文本伪造的结束标记不会隐式切换为动作。Chat的 `separate_reasoning=false` 与该保证冲突，会被拒绝；普通档位的工具恢复保持原行为。
+
+MAX省略总输出上限时使用模型剩余上下文，仍扣除实际输入、引擎和推测解码预留；客户端显式 `max_output_tokens`（Chat的 `max_completion_tokens` / `max_tokens`）不会被扩大。至少需要8194个输出位置：8192思考、闭合标记和首个回答token；不足时明确拒绝，视觉展开、最终padding及KV容量限制后也重新检查。此最低预留不保证完整回答能放下。MAX不能同时指定正数独立思考上限；省略或 `null` 可用。关闭THINK、无兼容解析器、字符串/正则stop、自定义logit处理器及其他冲突约束会明确拒绝，而不是悄悄取消下限。正常回答／工具grammar在思考结束后生效。控制台新增MAX选项，仅该选项不附加原8192总输出上限；其他选项保持不变。
+
+500K部署使用独立模型profile：原生位置范围262144，保留原MRoPE布局和theta，采用YaRN×2扩展位置范围至524288，服务上下文设为精确500000。输入、思考和回答共用该额度；模型指纹及KV/GDN状态隔离，不改LoRA或PLE权重。上下文设置上限支持524288，但不自动迁移其他模型。RoPE表及长预填充临时显存会增加，CPU位置数值验证不代表GPU容量、完整500K请求或长上下文质量已经验收。
+
+客户端在非MAX档位可另外发送 `"qwen_exo":{"max_reasoning_tokens":8192}`，正整数指定本次Responses请求的最大生成思考token数，优先于服务端模式和effort；显式 `null`取消独立上限。拒绝0、负数、字符串、布尔值、小数及未知嵌套字段。手动effort未附上限时不设独立硬预算；未传effort且未指定上限时，服务端fixed/dynamic模式保留原预算，unlimited模式保持无独立上限。`none`或显式关闭THINK优先，不会被自动选档重新开启。上限跨内部工具轮累计模型已接受的THINK，不把合成边界当成新增思考；API用量可能包含合成控制文本，不能直接拿 `reasoning_tokens` 与上限比较。
 
 达到上限后使用剩余 `max_output_tokens` 继续回答，空间耗尽则返回 `incomplete`，不会额外挤出一个生成token。预算不是要求模型必须消耗的数量，不能绕过总输出和上下文限制。以下功能仅接入 `/v1/responses`，不要把它当作Chat Completions已支持的同名字段。
 
@@ -355,7 +362,9 @@ V2入口为普通 `POST /v1/responses`：在 `input` 最后一项添加 `{"type"
 
 下一轮建议把返回的完整 `output` 原样作为 `/v1/responses` 的输入窗口并追加新user消息；同一运行进程也可用返回的compact ID作为 `previous_response_id`。不要同时重发旧完整历史和同一压缩项。随机句柄摘要与状态元数据私有持久化，支持同模型重启后的不透明窗口续聊；普通Responses消息存储仍有自己的生命周期。状态使用24小时空闲过期，合法续聊续期，并受16份／4GiB保留上限约束；跨key、模型变化、过期、丢失或篡改均失败关闭。单rank导出上限512MiB，活动源槽具有租约，不能被其他会话提前复用。关闭、取消或发布失败会清理未发布产物。
 
-本轮按操作者要求仅做静态检查与重启后的源码／配置／就绪核验，未运行测试、长历史压缩或GDN恢复生成探针；功能效果由操作者自测。
+普通 `/v1/responses` 续接同样保留压缩协议错误：未知／过期句柄返回 `400 compaction_state_expired`，无效载荷或不匹配 lineage 返回对应 `400 compaction_*`，跨所有者返回403。已验证的压缩状态是必要上下文，准备失败不能回退到未经处理的原始项或无历史生成；其他准备异常返回脱敏 `500 compaction_failed`。只清理本次调用已取得的请求占位和状态租约，不取消同ID的其他请求。客户端应回到持有该状态的实例，或以保留的原始历史重新压缩；此错误处理不恢复未知状态，也不提供跨实例状态共享。
+
+早期压缩上线仅做静态与就绪检查；后续错误处理修复已通过隔离CPU回归及两台推理服务器的真实请求验收：普通Responses、函数调用输出（不执行工具）、V1/V2压缩、原样opaque窗口续接、previous_response_id续接、跨所有者403与未知句柄400。24小时实际过期由CPU构造过期记录覆盖，未通过修改线上状态伪造过期。小样本验收不代表256K压缩质量或并发性能保证。
 
 
 `SGLANG_ENABLE_QSA_COMPACT_PREFILL=1` 启用小 query／长 NVFP4 prefix 的选中 KV 并集 staging；`SGLANG_ENABLE_QSA_DENSE_PREFILL=1` 启用完整因果选集下的 dense FlashAttention。不满足条件时保持原 sparse 路径，开关开启不代表每个请求都命中。当前 SM120 FA4 安装还需要 cp.async kernel 的 `use_tma_O=False`、256 维 Q/K/V 使用不超 99 KiB 的 tile，并关闭不兼容的 packed-GQA ragged epilogue。依赖修复位于安装环境的 `flash_attn/cute/flash_fwd.py` 与 `interface.py`，不在仓库源码树内；重新安装依赖后必须重新验证。GPU 检查应覆盖非单位 NVFP4 scale、host/GPU 混合 KV、prefix 因果边界和 compact scratch 复用；组件通过不等于端到端提速证明。
@@ -582,6 +591,14 @@ CUDA 生成与训练现在共用 cache-aware chunked QSA：全量 `[B,1,N,N]` �
 ### Qwen3.8-Flash-Next NVFP4：隔离单卡路径
 
 `Qwen4ExpForConditionalGeneration` 使用 GDN + QSA、四分支 Gated Residual 和原生 PLE，不能按旧 Qwen3.5 模型直接换目录。官方 NVIDIA checkpoint 是混合精度：主模型 routed experts 为 NVFP4，PLE 为 FP8，MTP experts 为 FP8 分块权重；运行量化名称是 `modelopt_mixed`。
+
+#### Flash-Next RK Loop ×2（实验）
+
+`--qwen4-rk-loop` 默认关闭；原生部署脚本通过 `QWEN_EXO_QWEN4_RK_LOOP=1` 开启。仅支持单卡原生 Flash-Next compressed QSA，以及同一目标检查点的原生 EAGLE/MTP。物理权重仍为48层，第22～25层各执行两次，共52次层执行；原生LoRA和投影权重共享，第二轮使用独立逻辑槽48～51（13组QSA、39组GDN/卷积状态），PLE不重复执行，draft不循环。
+
+每层先计算 `h1=L(x)`、`mid=0.5*x+0.5*h1`、`h2=L(mid)`，再得到 `out=0.5*h1+0.25*mid+0.25*h2`；混合使用FP32计算并按激活dtype落盘。缓存视图必须重新绑定实例方法，不能让第二轮Indexer仍调用第一轮实例。Loop使用独立原生状态命名空间，不能复用关闭Loop时保存的KV/GDN状态。
+
+这是未进行Loop适配训练的推理实验，不保证能力提高。8.33%仅指增加的层执行次数，不是实测延迟或显存增幅；独立缓存、路由变化与MTP接受率都会影响吞吐。相同纯KV预算下，target的12组QSA变为13组，含单层MTP则由13组变为14组；实际容量由启动时GPU/HostKV预算决定。不能把Loop、检查点更新和RoPE变化混在一次对比中，宣称收益来自Loop。
 
 #### SM120 原生 LoRA 分组预填充
 

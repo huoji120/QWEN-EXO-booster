@@ -51,6 +51,12 @@ from qwen_exo_booster.config import memory_enabled_from_environment
 from qwen_exo_booster.initial_gdn_request import bind_initial_gdn_request
 from qwen_exo_booster.memory_hints import is_memory_block
 from qwen_exo_booster.memory_tools import MEMORY_TOOL_NAMES
+from qwen_exo_booster.think_shaping_policy import (
+    MAX_EFFORT_FLOOR_KEY,
+    MAX_EFFORT_MIN_TOKENS,
+    prepare_max_effort_sampling,
+    validate_max_effort_runtime,
+)
 
 from sglang.srt.entrypoints.context import (
     ConversationContext,
@@ -522,6 +528,15 @@ class OpenAIServingResponses(OpenAIServingChat):
 
     def _validate_reasoning_controls(self, request, runtime) -> None:
         controls = request.qwen_exo
+        if request._qwen_exo_requested_effort == "max":
+            try:
+                validate_max_effort_runtime(
+                    runtime, harmony=self.use_harmony,
+                    thinking_enabled=self._is_thinking_enabled_for_request(request),
+                    max_reasoning_tokens=controls.max_reasoning_tokens if controls else None,
+                )
+            except ValueError as exc:
+                raise _ResponsesInputError(str(exc)) from exc
         if controls is None or controls.max_reasoning_tokens is None:
             return
         if (
@@ -534,10 +549,29 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "qwen_exo.max_reasoning_tokens requires a supported QWEN-EXO reasoning runtime"
             )
 
+    def _response_sampling_params(self, request, available_tokens, runtime, processed_messages):
+        max_effort = request._qwen_exo_requested_effort == "max"
+        if runtime is not None and not max_effort:
+            available_tokens = min(available_tokens, int(runtime.max_output_tokens))
+        params = request.to_sampling_params(
+            available_tokens,
+            self.default_sampling_params,
+            stop=processed_messages.stop if processed_messages else request.stop,
+            tool_call_constraint=(
+                processed_messages.tool_call_constraint if processed_messages else None
+            ),
+        )
+        if max_effort:
+            try:
+                prepare_max_effort_sampling(params)
+            except ValueError as exc:
+                raise _ResponsesInputError(str(exc)) from exc
+        return params
+
     async def _resolve_reasoning_effort(self, request, prev_response, runtime):
         if runtime is None:
             return request
-        if request._qwen_exo_requested_effort == "none":
+        if request._qwen_exo_requested_effort in ("none", "max"):
             return request
         config = getattr(runtime, "config", None)
         if getattr(config, "reasoning_mode", "fixed") == "unlimited":
@@ -692,13 +726,20 @@ class OpenAIServingResponses(OpenAIServingChat):
             qwen_exo_runtime is not None
             and getattr(qwen_exo_runtime, "score_bias_enabled", False)
         )
+        max_effort = (
+            qwen_exo_runtime is not None and request._qwen_exo_requested_effort == "max"
+        )
         if qwen_exo_runtime is not None:
             context_len = int(self.tokenizer_manager.model_config.context_len)
-            output_cap = int(qwen_exo_runtime.max_output_tokens)
-            requested_output_tokens = int(request.max_output_tokens or output_cap)
-            reserved_output_tokens = max(
-                1, min(requested_output_tokens, output_cap)
-            ) + int(self.tokenizer_manager.num_reserved_tokens)
+            # Only reserve the required floor, delimiter and first answer token
+            # for MAX. Reserving the full window would always evict private context.
+            if max_effort:
+                reserved_output_tokens = MAX_EFFORT_MIN_TOKENS + 2
+            else:
+                output_cap = int(qwen_exo_runtime.max_output_tokens)
+                requested_output_tokens = int(request.max_output_tokens or output_cap)
+                reserved_output_tokens = max(1, min(requested_output_tokens, output_cap))
+            reserved_output_tokens += int(self.tokenizer_manager.num_reserved_tokens)
 
             def rendered_length(prompts: list[Any]) -> int:
                 lengths = [
@@ -915,26 +956,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                             param="input",
                             code=_CONTEXT_LENGTH_ERROR_CODE,
                         )
-                    default_max_tokens = context_len - input_token_count
-                    if qwen_exo_runtime is not None:
-                        default_max_tokens = min(
-                            default_max_tokens,
-                            int(qwen_exo_runtime.max_output_tokens),
+                    try:
+                        sampling_params = self._response_sampling_params(
+                            request, context_len - input_token_count,
+                            qwen_exo_runtime, processed_messages,
                         )
-                    sampling_params = request.to_sampling_params(
-                        default_max_tokens,
-                        self.default_sampling_params,
-                        stop=(
-                            processed_messages.stop
-                            if processed_messages
-                            else request.stop
-                        ),
-                        tool_call_constraint=(
-                            processed_messages.tool_call_constraint
-                            if processed_messages
-                            else None
-                        ),
-                    )
+                    except _ResponsesInputError as exc:
+                        return self.create_error_response(
+                            str(exc), err_type="invalid_request_error", status_code=400,
+                        )
                     if qwen_exo_runtime is not None:
                         custom_params, bound_extra_key = bind_initial_gdn_request(
                             qwen_exo_runtime,
@@ -1346,6 +1376,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             final_res = context.last_output
             assert final_res is not None
 
+            boundary_state = {}
             output = self._memory_round_output_items(
                 request, context, tokenizer
             ) + self._make_response_output_items(
@@ -1355,6 +1386,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     else final_res.get("output_ids")
                 ),
                 forced_reasoning_end=final_res.get("_forced_reasoning_end_position"),
+                min_reasoning_tokens=final_res.get(MAX_EFFORT_FLOOR_KEY),
+                boundary_state=boundary_state,
             )
 
             # Calculate usage from actual output
@@ -1404,6 +1437,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 num_cached_tokens = 0
                 num_reasoning_tokens = 0
 
+        if (
+            not self.use_harmony and request._qwen_exo_requested_effort == "max"
+            and boundary_state.get("pending")
+            and (finish_reason or {}).get("type") != "abort"
+        ):
+            finish_reason = {"type": "length"}
         if self.use_harmony and request.store:
             assert isinstance(context, HarmonyContext)
             self._store_public_harmony_messages(request, context)
@@ -1518,6 +1557,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         *,
         output_ids=None,
         forced_reasoning_end=None,
+        min_reasoning_tokens=None,
+        boundary_state=None,
     ):
         if self.reasoning_parser:
             # Templates that prefill ``<think>`` only emit the close tag, so
@@ -1528,11 +1569,14 @@ class OpenAIServingResponses(OpenAIServingChat):
                 force_reasoning=self._is_thinking_enabled_for_request(request),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                min_reasoning_tokens=min_reasoning_tokens,
             )
             reasoning_content, content = reasoning_parser.parse_non_stream(
                 final_output, output_ids=output_ids,
                 forced_reasoning_end=forced_reasoning_end,
             )
+            if boundary_state is not None:
+                boundary_state["pending"] = reasoning_parser.max_boundary_pending
         else:
             reasoning_content = None
             content = final_output
@@ -1663,6 +1707,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request, round_record["text"], tokenizer,
                     output_ids=round_record.get("output_ids"),
                     forced_reasoning_end=round_record.get("forced_reasoning_end"),
+                    min_reasoning_tokens=round_record.get(MAX_EFFORT_FLOOR_KEY),
                 )
                 # Whitespace the model put before its <tool_call> is not a message.
                 if not (
@@ -3013,7 +3058,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
             return None
 
-        def _new_reasoning_parser() -> Optional[ReasoningParser]:
+        def _new_reasoning_parser(min_reasoning_tokens=None) -> Optional[ReasoningParser]:
             if not self.reasoning_parser:
                 return None
             return ReasoningParser(
@@ -3022,6 +3067,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 force_reasoning=self._is_thinking_enabled_for_request(request),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                min_reasoning_tokens=min_reasoning_tokens,
             )
 
         tool_parser = _new_tool_parser()
@@ -3392,7 +3438,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                             yield ev
                     tool_call_states.clear()
                     tool_parser = _new_tool_parser()
-                    reasoning_parser_obj = _new_reasoning_parser()
+                    # A completed memory call was admitted only after the
+                    # previous pass's accepted floor and actual THINK close.
+                    reasoning_parser_obj = _new_reasoning_parser(min_reasoning_tokens=0)
                     stream_offset = 0
                     finish_reason = None
                     continue
@@ -3628,6 +3676,12 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         final_output_items = list(emitted_items)
         total_reasoning_tokens = int(reasoning_tokens_meta)
+        if (
+            request._qwen_exo_requested_effort == "max"
+            and reasoning_parser_obj is not None and reasoning_parser_obj.max_boundary_pending
+            and (finish_reason or {}).get("type") != "abort"
+        ):
+            finish_reason = {"type": "length"}
 
         usage = UsageInfo(
             prompt_tokens=prompt_tokens,
@@ -3878,7 +3932,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
     def _parse_memory_round_calls(
         self, request: ResponsesRequest, text: str, *, output_ids=None,
-        forced_reasoning_end=None,
+        forced_reasoning_end=None, min_reasoning_tokens=None,
     ) -> tuple[list[Any], list[Any]]:
         """Parse a finished model turn into (memory calls, client calls)."""
         content = text
@@ -3889,6 +3943,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 force_reasoning=self._is_thinking_enabled_for_request(request),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                min_reasoning_tokens=min_reasoning_tokens,
             )
             _reasoning, content = reasoning_parser.parse_non_stream(
                 text, output_ids=output_ids, forced_reasoning_end=forced_reasoning_end,
@@ -4005,12 +4060,25 @@ class OpenAIServingResponses(OpenAIServingChat):
         prior_completion = 0
         prior_reasoning = 0
         round_index = 0
+        max_effort = response_request._qwen_exo_requested_effort == "max"
+        output_limit = sampling_params.get("max_new_tokens")
+
+        def finish_exhausted_output(*, after_tool=False):
+            meta = dict(final_output.get("meta_info") or {})
+            meta["finish_reason"] = {"type": "length"}
+            terminal = {**final_output, "meta_info": meta}
+            if incremental or after_tool:
+                terminal.update(text="", output_ids=[])
+            context.append_output(terminal)
+
         while True:
             pass_ids: list[int] = []
             pass_text = ""
             pass_has_synthetic_boundary = False
             pass_forced_reasoning_end = None
+            pass_min_reasoning_tokens = None
             final_meta: dict[str, Any] = {}
+            final_output: dict[str, Any] = {}
             async for _ in self._generate_with_builtin_tools(
                 request_id,
                 request_prompt,
@@ -4025,6 +4093,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             ):
                 chunk = context.last_output
                 if isinstance(chunk, dict):
+                    pass_min_reasoning_tokens = chunk.get(MAX_EFFORT_FLOOR_KEY)
                     pass_has_synthetic_boundary |= bool(
                         chunk.get("_synthetic_reasoning_boundary")
                     )
@@ -4059,6 +4128,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 + completion,
                             )
                             context.append_output({**chunk, "meta_info": patched})
+                        final_output = dict(context.last_output)
                 yield context
 
             finish = final_meta.get("finish_reason") or {}
@@ -4068,6 +4138,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 response_request, pass_text,
                 output_ids=None if pass_has_synthetic_boundary else pass_ids,
                 forced_reasoning_end=pass_forced_reasoning_end,
+                min_reasoning_tokens=pass_min_reasoning_tokens,
             )
             if not memory_calls:
                 return
@@ -4080,6 +4151,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request_id,
                     len(memory_calls),
                 )
+                return
+            if (
+                max_effort and output_limit is not None
+                and consumed_tokens + len(pass_ids) >= output_limit
+            ):
+                finish_exhausted_output()
+                yield context
                 return
             calls = await self._run_memory_round(
                 memory_calls,
@@ -4107,6 +4185,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     "text": pass_text,
                     "output_ids": None if pass_has_synthetic_boundary else pass_ids,
                     "forced_reasoning_end": pass_forced_reasoning_end,
+                    MAX_EFFORT_FLOOR_KEY: pass_min_reasoning_tokens,
                     "calls": calls,
                 }
             )
@@ -4128,6 +4207,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                     generation_prompt_ids=assistant_header,
                 ),
             ]
+            if max_effort and (
+                len(prompt_ids) + self.tokenizer_manager.num_reserved_tokens
+                >= self.tokenizer_manager.model_config.context_len
+            ):
+                # The completed pass is already in memory_rounds and public
+                # parsers have advanced past its tool-result marker.
+                finish_exhausted_output(after_tool=True)
+                yield context
+                return
             consumed_tokens += len(pass_ids)
             prior_completion += int(final_meta.get("completion_tokens") or 0)
             prior_reasoning += int(final_meta.get("reasoning_tokens") or 0)
@@ -4285,6 +4373,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     input_ids=list(prompt_encoding.encode(generation_request.text)),
                 )
             max_reasoning_tokens = 0
+            max_effort_floor = None
             reasoning_cap_applied = False
             reasoning_budget_exhausted = False
             if reasoning_end_token_id is not None:
@@ -4317,7 +4406,21 @@ class OpenAIServingResponses(OpenAIServingChat):
                 legacy_shaping = getattr(
                     getattr(qwen_exo_runtime, "config", None), "reasoning_mode", "fixed"
                 ) != "unlimited"
-                if requested_effort is not None:
+                if requested_effort == "max":
+                    # Count generated THINK across internal passes, not prompt
+                    # history or the delimiter, and never restart a completed floor.
+                    remaining_floor = max(
+                        0, MAX_EFFORT_MIN_TOKENS
+                        - response_request._qwen_exo_reasoning_tokens_consumed,
+                    )
+                    max_effort_floor = remaining_floor
+                    shaping = (
+                        {**qwen_exo_runtime.think_shaping_params(
+                            0, requested_effort="max"
+                        ), "min_tokens": remaining_floor}
+                        if remaining_floor else None
+                    )
+                elif requested_effort is not None:
                     shaping = qwen_exo_runtime.think_shaping_params(
                         max_reasoning_tokens, requested_effort=requested_effort
                     )
@@ -4409,6 +4512,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                         public_meta = dict(meta_info)
                         public_meta.pop("finish_reason", None)
                         public_result["meta_info"] = public_meta
+                    if max_effort_floor is not None:
+                        public_result = {**public_result, MAX_EFFORT_FLOOR_KEY: max_effort_floor}
                     context.append_output(public_result)
                     yield context
             forced_reasoning_boundary = reasoning_budget_exhausted or (
@@ -4428,6 +4533,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                     if reasoning_end_token_id in phase_output_ids
                     else len(phase_output_ids)
                 )
+                if (
+                    response_request._qwen_exo_requested_effort == "max"
+                    and reasoning_end_token_id in phase_output_ids
+                ):
+                    accepted_think_tokens -= 1
                 response_request._qwen_exo_reasoning_tokens_consumed += accepted_think_tokens
             if (
                 reasoning_end_token_id is not None

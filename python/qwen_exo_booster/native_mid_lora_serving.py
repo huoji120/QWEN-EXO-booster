@@ -4,8 +4,9 @@ The schema-1 ``qwen_exo_native_mid_lora`` config field contains exactly:
 ``schema``, ``name``, ``adapter_path``, ``adapter_sha256``, ``base_profile``,
 ``base_config_sha256``, ``base_index_sha256``, and ``base_identity`` (the original
 NativePLEIdentity dictionary). Paths are absolute. The candidate config is a
-separate file equal to the training base after removing this field and any
-validated SM120 or SM121 execution marker; indexed shards retain original hardlinks.
+separate file equal to the training base after removing this field, any
+validated SM120 or SM121 execution marker, and a validated default-to-YaRN
+position extension; indexed shards retain original hardlinks.
 Schema 2 additionally declares ``serving_ple`` for an explicitly selected NVIDIA
 FP8/global-scale backend. Original adapter/base identities remain unchanged;
 only the serving table binding differs, and the recorded training table payload
@@ -374,12 +375,12 @@ def _adapter(path, expected_hash, identity, text):
     return MappingProxyType(tensors), metadata
 
 
-def _execution_base_config(config):
-    """Normalize only the explicit model-bound fast execution marker.
+def _execution_base_config(config, original=None):
+    """Normalize validated execution changes against the original training base.
 
-    The adapter remains hash-bound to its original training base. The fast
-    profile has a distinct config fingerprint and changes execution precision;
-    it must never rewrite the adapter's recorded identity or original weights.
+    Fast execution and YaRN profiles retain distinct on-disk fingerprints;
+    neither may rewrite the adapter's recorded identity or original weights.
+    YaRN may extend only an unscaled original, preserving every other RoPE field.
     """
     from qwen_exo_booster.sm120_profile import SM120_PROFILE_KEY, sm120_profile_enabled
     from qwen_exo_booster.sm121_dense_profile import (
@@ -399,6 +400,31 @@ def _execution_base_config(config):
         if isinstance(candidate.get("text_config"), dict):
             candidate["text_config"] = {key: value for key, value in candidate["text_config"].items()
                                         if key != SM120_PROFILE_KEY}
+    if isinstance(original, dict):
+        base_text = original.get("text_config")
+        text = candidate.get("text_config")
+        if isinstance(base_text, dict) and isinstance(text, dict):
+            base_rope = base_text.get("rope_parameters")
+            rope = text.get("rope_parameters")
+            if (isinstance(base_rope, dict) and isinstance(rope, dict)
+                    and base_rope.get("rope_type") == "default"
+                    and not any(key in base_rope for key in
+                                ("factor", "original_max_position_embeddings"))
+                    and rope.get("rope_type") == "yarn"):
+                factor = rope.get("factor")
+                base_length = base_text.get("max_position_embeddings")
+                length = text.get("max_position_embeddings")
+                expected_rope = dict(base_rope, rope_type="yarn", factor=factor,
+                                     original_max_position_embeddings=base_length)
+                if (type(factor) in (int, float) and math.isfinite(factor) and factor > 1
+                        and type(base_length) is int and base_length > 0
+                        and type(length) is int and length == base_length * factor
+                        and type(rope.get("original_max_position_embeddings")) is int
+                        and _same_json(rope, expected_rope)):
+                    candidate["text_config"] = dict(
+                        text, max_position_embeddings=base_length,
+                        rope_parameters=base_rope,
+                    )
     return candidate
 
 
@@ -491,7 +517,7 @@ def load_manifest(profile: str | Path) -> NativeMidLoraManifest | None:
     if schema == 2 and expected_config is not None:
         expected_config.pop("qwen_exo_native_ple", None)
     if (not isinstance(original, dict) or _FIELD in original
-            or not _same_json(_execution_base_config(config), expected_config)):
+            or not _same_json(_execution_base_config(config, original), expected_config)):
         raise ValueError("native_mid_lora_candidate_changed_base_config")
     if (original.get("architectures") != ["Qwen4ExpForConditionalGeneration"]
             or original.get("model_type") != "qwen4_exp"

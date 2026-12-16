@@ -197,12 +197,14 @@ def _http_routes():
     import ast
     import orjson
     from pathlib import Path
+    from http import HTTPStatus
     from starlette.responses import JSONResponse, Response, StreamingResponse
 
     class Request(SimpleNamespace):
         def __init__(self, **kwargs):
             super().__init__(model="model", instructions=None, previous_response_id=None,
-                             prompt_cache_key=None, request_id="request", stream=False)
+                             prompt_cache_key=None, request_id="request", stream=False,
+                             background=False, extra_key=None)
             self.__dict__.update(kwargs)
 
         def model_copy(self, *, update):
@@ -212,11 +214,12 @@ def _http_routes():
         return None
 
     namespace = {"asyncio": asyncio, "orjson": orjson, "ResponsesCompactRequest": Request,
+        "HTTPStatus": HTTPStatus,
         "_authenticated_memory_key_id": lambda raw: None,
         "_authenticated_memory_scope": lambda raw: "shared",
         "_authenticated_compaction_owner": lambda raw: "owner", "_response_memory_access_error": access,
         "Response": Response, "JSONResponse": JSONResponse, "StreamingResponse": StreamingResponse,
-        "logger": SimpleNamespace(error=lambda *args: None)}
+        "logger": SimpleNamespace(error=lambda *args: None, exception=lambda *args: None)}
     root = Path(__file__).resolve().parents[3] / "python/sglang/srt/entrypoints"
     for path, names in (
         (root / "openai/protocol.py", {"split_compaction_trigger"}),
@@ -488,7 +491,7 @@ def test_real_compaction_producers_protect_verified_summary(tmp_path, lineage, o
     namespace, Request = _http_routes()
     runtime = _runtime(tmp_path)
     response_id, record = _record(runtime, owner="owner")
-    record["summary"] = "verified summary" if not oversized else "verified " * 800
+    record["summary"] = "verified summary" if not oversized else ("verified " * 800).strip()
     runtime.config.response_compaction_max_history_tokens = 2500
     observed = {}
 
@@ -554,5 +557,298 @@ def test_real_compaction_producers_protect_verified_summary(tmp_path, lineage, o
                 assert observed["items"][1]["content"] == record["summary"]
         assert response_id in runtime._compaction_summaries
         assert not runtime._compaction_pending
+
+    asyncio.run(scenario())
+
+
+def _continuation_runtime(tmp_path):
+    """Real CPU runtime preparation; no model jobs or synthetic response text."""
+    from qwen_exo_booster.config import QwenExoConfig, QwenExoFeatureFlags
+    from qwen_exo_booster.hybrid_state import HybridRuntimePolicy
+    from qwen_exo_booster.runtime import QwenExoRuntimeState
+
+    config = QwenExoConfig(
+        state_directory=tmp_path / "state", knowledge_directory=tmp_path / "knowledge",
+        policy_data_directory=tmp_path / "policydata", cognition_directory=tmp_path / "cognition",
+        max_internal_fanout=8, max_internal_tokens=16384, observer_mode="off",
+        feature_flags=QwenExoFeatureFlags(hybrid_prefix=True, capsule=False, observer=False),
+        model_path="model", tp_size=1, context_length=32768,
+        response_compaction_mode="active", memory_enabled=False,
+    )
+    runtime = QwenExoRuntime(config, SimpleNamespace(tokenizer=SimpleNamespace(
+        encode=lambda text, **kwargs: list(text.encode("utf-8")))),
+        HybridRuntimePolicy(tp_size=1, dtype="bfloat16", page_size=64,
+            mamba_strategy="extra_buffer_lazy", mamba_state_dtype="bfloat16"))
+    runtime.model_identity = SimpleNamespace(fingerprint="model")
+    runtime.state = QwenExoRuntimeState.READY
+    return runtime
+
+
+def _continuation_context(namespace, runtime, *, scope="shared", owner="qxk_aaaaaaaaaaaaaaaa"):
+    raw, observed, _, _, _ = _route_context(namespace)
+    raw.state = SimpleNamespace()
+    raw.app.state.qwen_exo_runtime = runtime
+    namespace["_authenticated_memory_key_id"] = lambda raw: None if scope == "shared" else owner
+    namespace["_authenticated_memory_scope"] = lambda raw: scope
+    namespace["_authenticated_compaction_owner"] = lambda raw: owner
+
+    async def prevalidate(request):
+        return None
+
+    async def forbidden(request, raw_request):
+        observed["generation"] = True
+        raise AssertionError("Invalid compaction must fail before normal generation")
+
+    serving = raw.app.state.openai_serving_responses
+    serving.prevalidate_qwen_exo_request = prevalidate
+    serving.create_responses = forbidden
+    return raw, observed
+
+
+@pytest.mark.parametrize("scope", ["shared", "private", "private_only"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure,code", [
+    ("unknown", "compaction_state_expired"),
+    ("expired", "compaction_state_expired"),
+    ("malformed", "compaction_invalid_carrier"),
+    ("foreign", "compaction_invalid_carrier"),
+    ("duplicate", "compaction_invalid_carrier"),
+    ("lineage", "compaction_lineage_mismatch"),
+    ("missing-artifact", "compaction_state_missing"),
+    ("model", "compaction_model_mismatch"),
+])
+def test_responses_carrier_failures_keep_structured_error_before_generation(
+    tmp_path, scope, stream, failure, code
+):
+    import json
+    namespace, Request = _http_routes()
+    runtime = _continuation_runtime(tmp_path)
+    response_id, record = _record(runtime, owner="qxk_aaaaaaaaaaaaaaaa", scope=scope,
+        key=None if scope == "shared" else "qxk_aaaaaaaaaaaaaaaa")
+    carrier = {"type": "compaction", "encrypted_content": record["opaque"]}
+    previous = None
+    if failure == "unknown":
+        carrier["encrypted_content"] = "qwen-exo-state-v2." + secrets.token_urlsafe(32)
+    elif failure == "expired":
+        record["expires_at"] = time.time() - 1
+    elif failure == "malformed":
+        carrier.pop("encrypted_content")
+    elif failure == "foreign":
+        carrier["encrypted_content"] = "other-provider-opaque-content"
+    elif failure == "lineage":
+        previous = "resp_other"
+    elif failure == "missing-artifact":
+        record["artifacts"][0][0].unlink()
+    elif failure == "model":
+        runtime.model_identity.fingerprint = "other-model"
+    items = [carrier, {"role": "user", "content": "continue"}]
+    if failure == "duplicate":
+        items.insert(0, dict(carrier))
+
+    async def scenario():
+        raw, observed = _continuation_context(namespace, runtime, scope=scope)
+        result = await namespace["v1_responses_request"](Request(
+            input=items, stream=stream, previous_response_id=previous), raw)
+        assert result.status_code == 400
+        error = json.loads(result.body)["error"]
+        assert error["type"] == "invalid_request_error"
+        assert error["code"] == code and error["param"] == "input"
+        assert "Unsupported Responses API" not in error["message"]
+        assert record["opaque"] not in result.body.decode()
+        assert "generation" not in observed
+        assert not runtime._compaction_state_leases
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope", ["shared", "private", "private_only"])
+def test_responses_rejects_other_compaction_owner_before_generation(tmp_path, scope):
+    import json
+    namespace, Request = _http_routes()
+    runtime = _continuation_runtime(tmp_path)
+    _, record = _record(runtime, owner="qxk_bbbbbbbbbbbbbbbb", scope=scope,
+        key=None if scope == "shared" else "qxk_bbbbbbbbbbbbbbbb")
+
+    async def scenario():
+        raw, observed = _continuation_context(namespace, runtime, scope=scope)
+        result = await namespace["v1_responses_request"](Request(input=[
+            {"type": "compaction", "encrypted_content": record["opaque"]}]), raw)
+        assert result.status_code == 403
+        assert json.loads(result.body)["error"]["code"] == "memory_scope_forbidden"
+        assert "generation" not in observed
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("carrier_type", ["compaction", "reasoning"])
+@pytest.mark.parametrize("scope", ["shared", "private_only"])
+def test_responses_valid_carrier_reaches_dispatch_with_native_binding(tmp_path, carrier_type, scope):
+    namespace, Request = _http_routes()
+    runtime = _continuation_runtime(tmp_path)
+    response_id, record = _record(runtime, owner="qxk_aaaaaaaaaaaaaaaa", scope=scope,
+        key=None if scope == "shared" else "qxk_aaaaaaaaaaaaaaaa")
+    carrier = {"type": carrier_type, "encrypted_content": record["opaque"]}
+    user = {"role": "user", "content": "continue"}
+    original = Request(input=[carrier, user])
+
+    class DispatchReached(Exception):
+        pass
+
+    async def scenario():
+        raw, _ = _continuation_context(namespace, runtime, scope=scope)
+
+        async def dispatch(request, raw_request):
+            assert request.input == [
+                {"type": "message", "role": "assistant", "content": record["summary"]}, user]
+            assert runtime._parent_response_ids[request.request_id] == response_id
+            assert runtime._compaction_state_leases[request.request_id] == response_id
+            assert runtime.initial_gdn_selection(response_id=request.request_id,
+                memory_key_id=None if scope == "shared" else "qxk_aaaaaaaaaaaaaaaa", memory_scope=scope,
+                compaction_owner="qxk_aaaaaaaaaaaaaaaa")["state_identity"] == record["selection"]["state_identity"]
+            raise DispatchReached()
+
+        raw.app.state.openai_serving_responses.create_responses = dispatch
+        with pytest.raises(DispatchReached):
+            await namespace["v1_responses_request"](original, raw)
+        assert original.input == [carrier, user]  # model_copy must not mutate the wire request.
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope", ["shared", "private_only"])
+@pytest.mark.parametrize("after_binding", [False, True])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("typed_failure", [False, True])
+def test_responses_failure_after_carrier_normalization_cannot_fallback(
+    tmp_path, scope, after_binding, cleanup_fails, typed_failure
+):
+    import json
+    namespace, Request = _http_routes()
+    runtime = _continuation_runtime(tmp_path)
+    response_id, record = _record(runtime, owner="qxk_aaaaaaaaaaaaaaaa", scope=scope,
+        key=None if scope == "shared" else "qxk_aaaaaaaaaaaaaaaa")
+    observed_inputs = []
+
+    def fail_after_normalization(request):
+        observed_inputs.append(request.input)
+        assert runtime.owns_request(request.request_id)
+        if after_binding:
+            assert runtime._compaction_state_leases[request.request_id] == response_id
+        if typed_failure:
+            raise ResponseCompactionError("compaction_state_expired", "State expired during preparation")
+        raise RuntimeError("private preparation details must not reach wire")
+
+    if after_binding:
+        runtime._attach_policy_data = fail_after_normalization
+    else:
+        runtime._canonical_response_identity = fail_after_normalization
+    if cleanup_fails:
+        async def failed_cleanup(request_id):
+            raise RuntimeError("private cleanup details must not reach wire")
+        runtime.internal_jobs.cancel_parent = failed_cleanup
+
+    async def scenario():
+        raw, observed = _continuation_context(namespace, runtime, scope=scope)
+        result = await namespace["v1_responses_request"](Request(input=[
+            {"type": "compaction", "encrypted_content": record["opaque"]}]), raw)
+        assert observed_inputs == [[
+            {"type": "message", "role": "assistant", "content": record["summary"]}]]
+        assert result.status_code == (400 if typed_failure else 500)
+        error = json.loads(result.body)["error"]
+        assert error["code"] == ("compaction_state_expired" if typed_failure else "compaction_failed")
+        assert error["type"] == ("invalid_request_error" if typed_failure else "server_error")
+        assert "private preparation details" not in result.body.decode()
+        assert "private cleanup details" not in result.body.decode()
+        assert "generation" not in observed
+        assert not runtime.owns_request("request")
+        assert "request" not in runtime._compaction_state_leases
+        assert "request" not in runtime._session_initial_gdn_pins
+        assert "request" not in runtime._pending_background_requests
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("route", ["v1_responses_compact_request", "v1_responses_request"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_v1_v2_unknown_native_carrier_keeps_error_without_summary_generation(tmp_path, route, stream):
+    import json
+    namespace, Request = _http_routes()
+    runtime = _continuation_runtime(tmp_path)
+
+    class NoModelWork:
+        def prepare_source(self, *args, **kwargs):
+            raise AssertionError("Unknown carrier must not reach compaction generation")
+
+    runtime.compaction_service = NoModelWork()
+    items = [{"type": "compaction", "encrypted_content":
+        "qwen-exo-state-v2." + secrets.token_urlsafe(32)}]
+    if route == "v1_responses_request":
+        items.append({"type": "compaction_trigger"})
+
+    async def scenario():
+        raw, observed = _continuation_context(namespace, runtime)
+        result = await namespace[route](Request(input=items, stream=stream), raw)
+        if route == "v1_responses_request" and stream:
+            chunks = [chunk async for chunk in result.body_iterator]
+            events = [json.loads(chunk.split("data: ", 1)[1]) for chunk in chunks if chunk.startswith("event:")]
+            assert len(events) == 1 and events[0]["type"] == "error"
+            assert events[0]["code"] == "compaction_state_expired"
+        else:
+            assert result.status_code == 400
+            assert json.loads(result.body)["error"]["code"] == "compaction_state_expired"
+        assert "generation" not in observed
+        assert not runtime._compaction_pending
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("conflict,status", [("duplicate", 409), ("capacity", 429)])
+def test_carrier_preparation_conflicts_preserve_existing_request_ownership(tmp_path, conflict, status):
+    namespace, Request = _http_routes()
+    runtime = _continuation_runtime(tmp_path)
+    response_id, record = _record(runtime, owner="qxk_aaaaaaaaaaaaaaaa")
+    if conflict == "duplicate":
+        runtime._request_questions["request"] = "existing request"
+        runtime._compaction_state_leases["request"] = response_id
+    else:
+        runtime._request_questions.update({f"active-{index}": "existing request"
+            for index in range(runtime.config.max_running_requests)})
+    questions = dict(runtime._request_questions)
+    leases = dict(runtime._compaction_state_leases)
+
+    async def scenario():
+        raw, observed = _continuation_context(namespace, runtime)
+        result = await namespace["v1_responses_request"](Request(input=[
+            {"type": "compaction", "encrypted_content": record["opaque"]}]), raw)
+        assert result.status_code == status
+        if conflict == "capacity":
+            assert result.headers["Retry-After"] == "1"
+        assert runtime._request_questions == questions
+        assert runtime._compaction_state_leases == leases
+        assert "generation" not in observed
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("carrier", [
+    {"type": "compaction"},
+    {"type": "compaction", "encrypted_content": "qwen-exo-state-v2." + "A" * 43},
+])
+def test_invalid_carrier_cannot_cancel_an_existing_same_id_request(tmp_path, carrier):
+    namespace, Request = _http_routes()
+    runtime = _continuation_runtime(tmp_path)
+    response_id, record = _record(runtime, owner="qxk_aaaaaaaaaaaaaaaa")
+    runtime._request_questions["request"] = "existing request"
+    runtime._compaction_state_leases["request"] = response_id
+    runtime._session_initial_gdn_pins["request"] = record["selection"]
+
+    async def scenario():
+        raw, observed = _continuation_context(namespace, runtime)
+        result = await namespace["v1_responses_request"](Request(input=[carrier]), raw)
+        assert result.status_code == 400
+        assert runtime._request_questions["request"] == "existing request"
+        assert runtime._compaction_state_leases["request"] == response_id
+        assert runtime._session_initial_gdn_pins["request"] == record["selection"]
+        assert "generation" not in observed
 
     asyncio.run(scenario())

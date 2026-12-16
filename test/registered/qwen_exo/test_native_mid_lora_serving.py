@@ -34,6 +34,43 @@ class AdapterValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             serving._execution_base_config(candidate)
 
+    def test_yarn_extension_preserves_original_adapter_identity_and_rope_geometry(self):
+        from copy import deepcopy
+        original = {"model_type": "qwen4_exp", "text_config": {
+            "hidden_size": 2560, "max_position_embeddings": 262144,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25, "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10]}}}
+        candidate = deepcopy(original)
+        candidate[serving._FIELD] = {"adapter_sha256": "a" * 64}
+        candidate["text_config"]["max_position_embeddings"] = 524288
+        candidate["text_config"]["rope_parameters"].update(
+            rope_type="yarn", factor=2.0, original_max_position_embeddings=262144)
+        untouched = deepcopy(candidate)
+        self.assertEqual(serving._execution_base_config(candidate, original), original)
+        self.assertEqual(candidate, untouched)
+        self.assertNotEqual(serving._execution_base_config(candidate), original)
+        mutations = (
+            lambda t: t.update(max_position_embeddings=500000),
+            lambda t: t.update(hidden_size=1280),
+            lambda t: t["rope_parameters"].update(factor=True),
+            lambda t: t["rope_parameters"].update(factor=1.0),
+            lambda t: t["rope_parameters"].update(factor=float("inf")),
+            lambda t: t["rope_parameters"].update(original_max_position_embeddings=131072),
+            lambda t: t["rope_parameters"].update(rope_theta=10000),
+            lambda t: t["rope_parameters"].update(mrope_section=[10, 11, 11]),
+            lambda t: t["rope_parameters"].update(partial_rotary_factor=0.5),
+            lambda t: t["rope_parameters"].update(attn_factor=1.1),
+        )
+        for mutation in mutations:
+            changed = deepcopy(candidate)
+            mutation(changed["text_config"])
+            with self.subTest(mutation=mutation):
+                self.assertNotEqual(serving._execution_base_config(changed, original), original)
+        scaled_original = deepcopy(original)
+        scaled_original["text_config"]["rope_parameters"]["rope_type"] = "yarn"
+        self.assertNotEqual(serving._execution_base_config(candidate, scaled_original), scaled_original)
+
     def test_serving_ple_preserves_identity_and_reads_its_own_scalar(self):
         from copy import deepcopy
         with tempfile.TemporaryDirectory() as directory:

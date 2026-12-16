@@ -2193,6 +2193,10 @@ class ServerArgs:
         str,
         Arg(help="Native Qwen4 PLE disk reader.", choices=["pread", "mmap"]),
     ] = "pread"
+    qwen4_rk_loop: A[
+        bool,
+        "Experimental Flash-Next target-only RK loop: two stages on layers 22-25, sharing native LoRA weights.",
+    ] = False
     qwen4_experimental_breakable_prefill: A[
         bool,
         "Opt in to Qwen4 TP1 breakable prefill for exact token buckets; unsupported requests run eagerly. Not full-prefill capture.",
@@ -3484,8 +3488,49 @@ class ServerArgs:
 
         materialize_declarations(self)
         self._validate_qwen4_experimental_prefill()
+        if self.qwen4_rk_loop:
+            self._validate_qwen4_rk_loop()
         self._handle_offload_compatibility()
         self._handle_host_kv_compatibility()
+
+    def _validate_qwen4_rk_loop(self):
+        from sglang.srt.layers.attention.qsa.config import (
+            QSA_VARIANT_COMPRESSED,
+            parse_qsa_profile,
+        )
+
+        hf = self.get_model_config().hf_config
+        profile = parse_qsa_profile(hf)
+        if (
+            hf.architectures != ["Qwen4ExpForConditionalGeneration"]
+            or profile is None or profile.variant != QSA_VARIANT_COMPRESSED
+        ):
+            raise ValueError("--qwen4-rk-loop requires the native compressed Qwen4-Exp QSA model")
+        if self.device != "cuda" or any(size != 1 for size in (
+            self.tp_size, self.pp_size, self.dp_size, self.ep_size, self.moe_dp_size, self.dcp_size
+        )):
+            raise ValueError("--qwen4-rk-loop requires single-rank CUDA inference")
+        if self.enable_lora or self.lora_paths:
+            raise ValueError("--qwen4-rk-loop supports native profile LoRA, not dynamic PEFT")
+        if self.speculative_algorithm not in (None, "EAGLE"):
+            raise ValueError("--qwen4-rk-loop supports ordinary decode and native EAGLE/MTP")
+        if self.speculative_algorithm == "EAGLE":
+            if self.speculative_draft_model_path not in (None, self.model_path):
+                raise ValueError("--qwen4-rk-loop requires the target checkpoint's native MTP draft")
+            if self.speculative_eagle_topk not in (None, 1):
+                raise ValueError("--qwen4-rk-loop requires linear-chain MTP (topk=1)")
+            draft_tokens = self.max_speculative_num_draft_tokens
+            if draft_tokens is not None and not 1 <= draft_tokens <= profile.compress_ratio:
+                raise ValueError(
+                    "--qwen4-rk-loop MTP verify window must fit the QSA candidate ring "
+                    f"(1..{profile.compress_ratio} tokens)"
+                )
+        if (
+            self.enable_unified_memory or self.enable_hierarchical_cache
+            or self.enable_page_major_kv_layout or self.disaggregation_mode != "null"
+            or self.qwen_exo_moe_cpu_offload or self.cpu_offload_gb > 0 or self.offload_group_size > 0
+        ):
+            raise ValueError("--qwen4-rk-loop requires local hybrid state and resident model layers")
 
     def _validate_qwen4_experimental_prefill(self):
         # Hardware defaults, graph config and topology overrides must be resolved.

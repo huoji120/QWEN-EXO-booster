@@ -207,6 +207,149 @@ class ServingChatTestCase(CustomTestCase):
         assert custom_params["qwen_exo_kind"] == "user"
         assert custom_params["qwen_exo_session_initial_gdn"] == selection
 
+    def _max_chat_setup(self):
+        from qwen_exo_booster.think_shaping_policy import think_shaping_params
+
+        runtime = self._qwen_exo_runtime(None)
+        runtime.reasoning_end_token_id = 99
+        runtime.max_output_tokens = 512
+        runtime.think_shaping_params = lambda cap, **kwargs: think_shaping_params(
+            config=None, end_token_id=99, suppress_ids=(), max_reasoning_tokens=cap, **kwargs,
+        )
+        self.chat.reasoning_parser = "qwen3"
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True,
+        )
+        self.tm.model_config.context_len = 20000
+        self.tm.num_reserved_tokens = 4
+        return runtime
+
+    def _convert_max_chat(self, **fields):
+        request = ChatCompletionRequest(
+            model="x", messages=[{"role": "user", "content": "task"}],
+            reasoning_effort="max", **fields,
+        )
+        with patch.object(self.chat, "_process_messages") as proc:
+            proc.return_value = MessageProcessingResult(
+                prompt="prompt<think>", prompt_ids=[1, 2, 3],
+                image_data=None, audio_data=None, video_data=None,
+                modalities=[], stop=request.stop or [],
+            )
+            return self.chat._convert_to_internal_request(request, self.fastapi_request)
+
+    def test_max_chat_uses_remaining_context_and_respects_both_output_aliases(self):
+        from sglang.srt.sampling.think_shaping import QWEN_EXO_THINK_SHAPING_KEY
+        from sglang.srt.sampling.sampling_params import QWEN_EXO_REASONING_BUDGET_KEY
+
+        self._max_chat_setup()
+        for fields, expected in (
+            ({}, 19993), ({"max_tokens": 10000}, 10000),
+            ({"max_completion_tokens": 9000, "max_tokens": 100}, 9000),
+            ({"max_completion_tokens": 30000}, 19993),
+            ({"max_completion_tokens": 8194}, 8194),
+            ({"chat_template_kwargs": {"reasoning_effort": "max"}}, 19993),
+        ):
+            with self.subTest(fields=fields):
+                adapted, request = self._convert_max_chat(**fields)
+                self.assertEqual(adapted.sampling_params["max_new_tokens"], expected)
+                self.assertEqual(request.reasoning_effort, "max")
+                self.assertTrue(adapted.require_reasoning)
+                custom = adapted.sampling_params["custom_params"]
+                self.assertEqual(custom[QWEN_EXO_THINK_SHAPING_KEY]["min_tokens"], 8192)
+                self.assertEqual(custom[QWEN_EXO_THINK_SHAPING_KEY]["landing_bias"], 0)
+                self.assertEqual(custom[QWEN_EXO_THINK_SHAPING_KEY]["suppress_after"], 0)
+                self.assertEqual(custom["thinking_budget"], -1)
+                self.assertNotIn(QWEN_EXO_REASONING_BUDGET_KEY, custom)
+        for fields in (
+            {"max_tokens": 0}, {"max_tokens": 8191}, {"max_tokens": 8193},
+            {"max_completion_tokens": 0, "max_tokens": 10000},
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "8194 available output"):
+                self._convert_max_chat(**fields)
+        self.tm.model_config.context_len = 8200  # 3 prompt + 4 speculative reserve leaves 8193.
+        with self.assertRaisesRegex(ValueError, "8194 available output"):
+            self._convert_max_chat()
+
+    def test_max_chat_rejects_incompatible_controls_but_keeps_answer_grammar(self):
+        self._max_chat_setup()
+        for fields, message in (
+            ({"stop": "done"}, "stop strings"),
+            ({"stop_regex": "done"}, "stop strings"),
+            ({"custom_logit_processor": "processor"}, "custom_logit_processor"),
+            ({"custom_params": {"thinking_budget": 8192}}, "custom reasoning token cap"),
+            ({"custom_params": {"qwen_exo_reasoning_budget": {"max_tokens": 8192}}}, "custom reasoning token cap"),
+            ({"logit_bias": {"99": float("-inf")}}, "finite logit_bias"),
+            ({"continue_final_message": True}, "new THINK turn"),
+            ({"separate_reasoning": False}, "separate_reasoning=true"),
+            ({"input_ids": [1, 2, 3]}, "rendered THINK prompt"),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, "enabled THINK parser"),
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, message):
+                self._convert_max_chat(**fields)
+        adapted, _ = self._convert_max_chat(
+            response_format={"type": "json_object"}, stop_token_ids=[99],
+            custom_params={"thinking_budget": -1}, logit_bias={"7": 0.5},
+        )
+        self.assertEqual(adapted.sampling_params["json_schema"], '{"type": "object"}')
+        self.assertEqual(adapted.sampling_params["stop_token_ids"], [99])
+        self.assertEqual(adapted.sampling_params["logit_bias"], {"7": 0.5})
+        for parser, runtime in ((None, self.fastapi_request.app.state.qwen_exo_runtime), ("qwen3", None)):
+            self.chat.reasoning_parser = parser
+            self.fastapi_request.app.state.qwen_exo_runtime = runtime
+            with self.assertRaisesRegex(ValueError, "enabled THINK parser"):
+                self._convert_max_chat()
+
+    def test_max_chat_rejects_unknown_reasoning_cap_in_effective_effort_schema(self):
+        from pydantic import ValidationError
+
+        for fields in (
+            {"reasoning_effort": "max"},
+            {"reasoning": {"effort": "max"}},
+            {"reasoning_effort": "low", "chat_template_kwargs": {"reasoning_effort": "max"}},
+        ):
+            for cap in (0, 1, 8192, 100000):
+                with self.subTest(fields=fields, cap=cap), self.assertRaisesRegex(
+                    ValidationError, "does not support qwen_exo.max_reasoning_tokens in Chat Completions"
+                ):
+                    ChatCompletionRequest(
+                        model="x", messages=[], qwen_exo={"max_reasoning_tokens": cap}, **fields,
+                    )
+            for controls in (None, {}, {"max_reasoning_tokens": None}):
+                request = ChatCompletionRequest(model="x", messages=[], qwen_exo=controls, **fields)
+                self.assertEqual(request.reasoning_effort, fields.get("reasoning_effort", "max"))
+        # The template override is the effective effort, matching conversion.
+        request = ChatCompletionRequest(
+            model="x", messages=[], reasoning_effort="max",
+            chat_template_kwargs={"reasoning_effort": "low"},
+            qwen_exo={"max_reasoning_tokens": 1},
+        )
+        self.assertEqual(request.chat_template_kwargs["reasoning_effort"], "low")
+        for effort in ("none", "min", "low", "medium", "high", "xhigh"):
+            request = ChatCompletionRequest(
+                model="x", messages=[], reasoning_effort=effort,
+                qwen_exo={"max_reasoning_tokens": 1},
+            )
+            self.assertEqual(request.reasoning_effort, effort)
+
+    def test_other_chat_efforts_do_not_acquire_max_controls(self):
+        from sglang.srt.sampling.think_shaping import QWEN_EXO_THINK_SHAPING_KEY
+
+        self._max_chat_setup()
+        for effort in (None, "none", "min", "minimal", "low", "medium", "high", "xhigh"):
+            request = ChatCompletionRequest(
+                model="x", messages=[{"role": "user", "content": "task"}],
+                reasoning_effort=effort, max_tokens=1,
+            )
+            with patch.object(self.chat, "_process_messages") as proc:
+                proc.return_value = MessageProcessingResult(
+                    prompt="prompt", prompt_ids=[1, 2, 3],
+                    image_data=None, audio_data=None, video_data=None, modalities=[], stop=[],
+                )
+                adapted, _ = self.chat._convert_to_internal_request(request, self.fastapi_request)
+            self.assertEqual(adapted.sampling_params["max_new_tokens"], 1)
+            self.assertNotIn(QWEN_EXO_THINK_SHAPING_KEY, adapted.sampling_params["custom_params"])
+            self.assertNotIn("thinking_budget", adapted.sampling_params["custom_params"])
+
     def test_chat_personality_renders_with_client_system_prompt(self):
         """Personality must not make a valid client prompt fail templating."""
         from transformers.utils.chat_template_utils import render_jinja_template
@@ -543,6 +686,18 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertTrue(rendered[-1].endswith(
                         "<think>\n\n</think>\n\n" if effort == "none" else "<think>\n"
                     ))
+                    if effort == "max":
+                        self._max_chat_setup()
+                        adapted, projected = self.chat._convert_to_internal_request(
+                            request, self.fastapi_request
+                        )
+                        self.assertEqual(projected.reasoning_effort, "max")
+                        self.assertEqual(
+                            adapted.sampling_params["custom_params"]["qwen_exo_think_shaping"]["min_tokens"],
+                            8192,
+                        )
+                        self.assertIn("Reasoning effort is set to xhigh.", rendered[-1])
+                        self.assertTrue(rendered[-1].endswith("<think>\n"))
 
     def test_automatic_budgets_share_the_exact_long_template_prefix(self):
         from jinja2 import Environment, TemplateError

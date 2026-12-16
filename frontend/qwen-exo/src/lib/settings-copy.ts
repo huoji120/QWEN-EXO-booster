@@ -60,7 +60,7 @@ export const SETTING_COPY: Record<string, readonly [string, string]> = {
   ],
   qwen_exo_reasoning_budget_xhigh: [
     "xhigh 思考预算",
-    "显式 xhigh（或 max）档位不受默认思考预算限制，仍受请求总输出与上下文限制；默认 8192。",
+    "显式 xhigh 不受默认思考预算限制。max 独立要求至少思考 8192 个 token，之后自然结束。",
   ],
   qwen_exo_think_suppress_after_tokens: [
     "压制“再想想”起点",

@@ -23,7 +23,10 @@ def compute_attention_and_moe_layers(layer_model: Any) -> AttentionAndMoeLayers:
     moe_fusions: list[Any] = []
     dsa_indexers: list[Any] = []
     mha_companion_layers: list[Any] = []
-    for layer in layer_model.layers:
+    layers = layer_model.layers
+    if stages := getattr(layer_model, "rk_loop_stages", ()):
+        layers = (*layers, *stages)
+    for layer in layers:
         attn_layer = None
         mha_companion_layer = None
         if hasattr(layer, "self_attn"):

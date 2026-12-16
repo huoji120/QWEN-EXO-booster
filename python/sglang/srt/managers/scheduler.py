@@ -265,7 +265,12 @@ from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import get_context, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.sampling.think_shaping import ThinkShapingWorkspace, build_think_shaping
+from sglang.srt.sampling.think_shaping import (
+    QWEN_EXO_THINK_SHAPING_KEY,
+    ThinkShapingConfig,
+    ThinkShapingWorkspace,
+    build_think_shaping,
+)
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.dflash_utils import (
@@ -2038,6 +2043,24 @@ class Scheduler(
         # would suppress EOS for the whole generation. Restore the invariant.
         if req.sampling_params.min_new_tokens > req.sampling_params.max_new_tokens:
             req.sampling_params.min_new_tokens = req.sampling_params.max_new_tokens
+
+        shaping = ThinkShapingConfig.from_params(
+            (req.sampling_params.custom_params or {}).get(QWEN_EXO_THINK_SHAPING_KEY)
+        )
+        if shaping is not None and shaping.min_tokens > 0 and req.to_finish is None:
+            from qwen_exo_booster.think_shaping_policy import (
+                validate_max_effort_output_tokens,
+            )
+
+            # Padding, page admission and deployment limits can shrink the cap
+            # after tokenizer validation. Abort this request through the existing
+            # 400 response path rather than weaken the floor or crash the batch.
+            try:
+                validate_max_effort_output_tokens(
+                    req.sampling_params.max_new_tokens, min_tokens=shaping.min_tokens
+                )
+            except ValueError as exc:
+                req.set_finish_with_abort(str(exc))
 
     def _process_and_broadcast_mm_inputs(
         self,
@@ -4924,7 +4947,7 @@ class Scheduler(
                 self._think_shaping_workspace = workspace
             batch.sampling_info = sched_sampling_info.copy_for_forward(
                 think_shaping=build_think_shaping(
-                    batch.reqs, device=batch.device, workspace=workspace
+                    batch.reqs, device=batch.device, workspace=workspace, seq_lens=batch.seq_lens
                 )
             )
 

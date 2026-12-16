@@ -1,4 +1,7 @@
+import math
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from utils import precision
@@ -23,6 +26,118 @@ torch.manual_seed(1234)
 
 
 class TestROPE(CustomTestCase):
+    def test_qwen_yarn_500k_positions_and_interleaved_tail(self):
+        self._check_qwen_yarn_500k_positions(cuda=False)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA YaRN positional gate")
+    def test_qwen_yarn_500k_cuda_positions_and_graph_replay(self):
+        for head_size, q_heads, k_heads in ((256, 2, 1), (64, 3, 2), (256, 3, 2)):
+            with self.subTest(head_size=head_size, q_heads=q_heads, k_heads=k_heads):
+                self._check_qwen_yarn_500k_positions(
+                    cuda=True, head_size=head_size, q_heads=q_heads, k_heads=k_heads,
+                )
+
+    def _check_qwen_yarn_500k_positions(self, *, cuda, head_size=256, q_heads=2, k_heads=1):
+        from sglang.srt.layers.rotary_embedding import factory
+        from sglang.srt.layers.rotary_embedding.mrope import YaRNScalingMRotaryEmbedding
+
+        samples = torch.tensor([0, 1, 262143, 262144, 499999, 500000, 500351, 524287])
+        # Compute the published YaRN equations independently of the implementation
+        # helpers, retaining FP32 phase arithmetic used by serving.
+        low = math.floor(64 * math.log(262144 / (32 * 2 * math.pi)) / (2 * math.log(10000000)))
+        high = math.ceil(64 * math.log(262144 / (2 * math.pi)) / (2 * math.log(10000000)))
+        pair = torch.arange(32, dtype=torch.float32)
+        wavelength = torch.pow(torch.tensor(10000000.0), pair / 32)
+        ramp = ((pair - low) / (high - low)).clamp(0, 1)
+        inverse = (1 / (2 * wavelength)) * ramp + (1 / wavelength) * (1 - ramp)
+        magnitude = 1 + 0.1 * math.log(2)
+        positions = (samples, torch.stack((samples, samples.roll(1), samples.roll(2))))
+        dtype = torch.bfloat16 if cuda else torch.float32
+        query = torch.linspace(-1, 1, samples.numel() * q_heads * head_size).reshape(
+            -1, q_heads * head_size,
+        ).to(dtype)
+        key = query[:, :k_heads * head_size].clone()
+
+        args = SimpleNamespace(rl_on_policy_target=None)
+        # Do not retain the 128 MiB table or replace another test's cached RoPE.
+        with patch.dict(factory._ROPE_DICT, clear=True), \
+                patch("sglang.srt.layers.rotary_embedding.base.get_server_args", return_value=args), \
+                patch("sglang.srt.layers.rotary_embedding.mrope.get_server_args", return_value=args):
+            rope = factory.get_rope(
+                head_size=head_size, rotary_dim=head_size, max_position=524288,
+                base=10000000, partial_rotary_factor=64 / head_size, dtype=dtype,
+                rope_scaling={"rope_type": "yarn", "factor": 2.0,
+                    "original_max_position_embeddings": 262144,
+                    "rope_theta": 10000000, "partial_rotary_factor": 64 / head_size,
+                    "mrope_section": [11, 11, 10], "mrope_interleaved": True},
+            )
+            self.assertIsInstance(rope, YaRNScalingMRotaryEmbedding)
+
+            def reference(position, value):
+                if position.ndim == 1:
+                    phase = position[:, None].float() * inverse
+                else:
+                    axes = torch.tensor([
+                        1 if i % 3 == 1 and i < 33 else
+                        2 if i % 3 == 2 and i < 30 else 0
+                        for i in range(32)
+                    ])
+                    phase = position[axes].T.float() * inverse
+                cosine, sine = phase.cos() * magnitude, phase.sin() * magnitude
+                value = value.float().reshape(samples.numel(), -1, head_size)
+                first, second = value[..., :32], value[..., 32:64]
+                rotated = torch.cat((
+                    first * cosine[:, None] - second * sine[:, None],
+                    second * cosine[:, None] + first * sine[:, None],
+                ), dim=-1)
+                return torch.cat((rotated, value[..., 64:]), dim=-1).reshape(samples.numel(), -1)
+
+            def check(position, actual_q, actual_k):
+                # The CUDA MRoPE kernel rounds its sin/cos table and output to
+                # BF16. Compare with the independent FP32 result within two
+                # BF16 ULPs at unit scale, not a long-context quality criterion.
+                tolerance = 0.016 if cuda else 2e-6
+                for actual, source in ((actual_q, query), (actual_k, key)):
+                    actual = actual.cpu()
+                    self.assertTrue(torch.isfinite(actual).all().item())
+                    torch.testing.assert_close(actual.float(), reference(position, source),
+                                               rtol=0 if cuda else 2e-6, atol=tolerance)
+                    torch.testing.assert_close(actual.reshape(-1, head_size)[:, 64:],
+                                               source.reshape(-1, head_size)[:, 64:], rtol=0, atol=0)
+
+            if cuda:
+                rope = rope.cuda()
+            for position in positions:
+                with self.subTest(multimodal=position.ndim == 2):
+                    if not cuda:
+                        check(position, *rope.forward_native(position, query, key))
+                        continue
+                    device_position = position.cuda()
+                    device_q, device_k = query.cuda(), key.cuda()
+                    check(position, *rope.forward_cuda(device_position, device_q, device_k))
+                    if position.ndim != 2:
+                        continue
+                    # Warm the actual fused kernel before capture; its Q/K are
+                    # in-place, so each replay must restore the original inputs.
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream):
+                        device_q.copy_(query)
+                        device_k.copy_(key)
+                        rope.forward_cuda(device_position, device_q, device_k)
+                    torch.cuda.current_stream().wait_stream(stream)
+                    device_q.copy_(query)
+                    device_k.copy_(key)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        captured_q, captured_k = rope.forward_cuda(device_position, device_q, device_k)
+                    for fresh_position in (position.roll(1, dims=1), position):
+                        device_position.copy_(fresh_position)
+                        device_q.copy_(query)
+                        device_k.copy_(key)
+                        graph.replay()
+                        check(fresh_position, captured_q, captured_k)
+
     def test_mrope(self):
         torch.manual_seed(100)
         head_size = 128

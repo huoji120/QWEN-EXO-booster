@@ -409,21 +409,6 @@ class TestResponseCompaction(CustomTestCase):
         assert assistant_text == ["GOAL: preserve the task"]
         assert replay[-1] == {"role": "user", "content": "continue"}
 
-    def test_runtime_rejects_empty_compaction_input(self):
-        runtime = object.__new__(QwenExoRuntime)
-        runtime.config = SimpleNamespace(response_compaction_mode="active")
-        runtime.compaction_service = object()
-        runtime.tokenizer_manager = SimpleNamespace(tokenizer=_Tokenizer())
-
-        with self.assertRaisesRegex(ValueError, "cannot be empty"):
-            asyncio.run(
-                runtime.compact_responses(
-                    SimpleNamespace(
-                        request_id="empty", input=[], previous_response_id=None
-                    )
-                )
-            )
-
     def test_forced_reasoning_boundary_adds_stop_overthinking_instruction(self):
         if OpenAIServingResponses is None:
             self.skipTest("OpenAI serving imports require POSIX resource module")

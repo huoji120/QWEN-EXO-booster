@@ -2028,6 +2028,7 @@ async def v1_responses_request(request: ResponsesRequest, raw_request: Request):
                 return cancelled_response
             raise
         except Exception as exc:
+            from qwen_exo_booster.compaction import ResponseCompactionError
             from qwen_exo_booster.runtime import (
                 MemoryScopeError,
                 QwenExoCapacityConflict,
@@ -2053,6 +2054,11 @@ async def v1_responses_request(request: ResponsesRequest, raw_request: Request):
                 )
                 response.headers["Retry-After"] = "1"
                 return response
+            if isinstance(exc, ResponseCompactionError) or qwen_exo_runtime._compaction_carriers(request.input):
+                # Opaque state is required context, not optional memory. Never
+                # send the original carrier to ordinary message conversion if
+                # validation or a later preparation step failed.
+                return _responses_compaction_error(exc, raw_request)
             if request._qwen_exo_memory_key_id is not None:
                 return serving.create_error_response(
                     "Private memory preparation failed; no generation was started",

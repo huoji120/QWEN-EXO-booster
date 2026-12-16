@@ -332,7 +332,9 @@ export function ChatPage() {
         stream: true,
         store: true,
         reasoning: { effort: reasoningEffort },
-        max_output_tokens: CONSOLE_MAX_OUTPUT_TOKENS,
+        ...(reasoningEffort === "max"
+          ? {}
+          : { max_output_tokens: CONSOLE_MAX_OUTPUT_TOKENS }),
         metadata: { client: "qwen-exo-console", local_session_id: sessionId },
       };
       if (previousResponseId) body.previous_response_id = previousResponseId;
@@ -518,6 +520,7 @@ export function ChatPage() {
                 <SelectItem value="low">{t("轻量")}</SelectItem>
                 <SelectItem value="medium">{t("标准")}</SelectItem>
                 <SelectItem value="high">{t("深入")}</SelectItem>
+                <SelectItem value="max">MAX</SelectItem>
               </SelectContent>
             </Select>
             <Button

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
@@ -244,10 +244,17 @@ def apply_dflash_verify_logits_adjustments(
             dtype=torch.float32,
             device=next_token_logits.device,
         )
-        sampling_info.apply_logits_bias(linear_penalty)
+        shaping = sampling_info.think_shaping
+        if shaping is not None and shaping.floor_until is not None:
+            # A single dense row cannot represent a block crossing the floor.
+            replace(sampling_info, think_shaping=None).apply_logits_bias(linear_penalty)
+        else:
+            sampling_info.apply_logits_bias(linear_penalty)
         get_logits_3d().add_(
             linear_penalty[:, None, :].to(dtype=next_token_logits.dtype)
         )
+        if shaping is not None and shaping.floor_until is not None:
+            shaping.apply_per_position(get_logits_3d())
         return
 
     if acc_linear_penalties is not None:
@@ -816,7 +823,11 @@ def dflash_think_acceptance_mask(
     relative_probability = torch.nan_to_num(
         relative_probability, nan=0.0, posinf=1.0, neginf=0.0
     )
-    force_accept_mask = think_mask.to(dtype=torch.bool) & (
+    # A masked candidate has zero target support, not exp(-80) support. This
+    # also excludes it at threshold zero in the relaxed greedy accept path.
+    supported = torch.isfinite(candidate_logits)
+    relative_probability.masked_fill_(~supported, 0.0)
+    force_accept_mask = think_mask.to(dtype=torch.bool) & supported & (
         relative_probability >= threshold
     )
     return force_accept_mask, relative_probability

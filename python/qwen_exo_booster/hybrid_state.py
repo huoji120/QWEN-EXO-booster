@@ -48,6 +48,7 @@ def qwen_exo_topology_key(
     dtype: str,
     quantization: str | None = None,
     kv_cache_dtype: str | None = None,
+    qwen4_rk_loop: bool = False,
 ) -> str:
     """Stable namespace for model-native artifacts that cannot cross topologies."""
 
@@ -59,7 +60,7 @@ def qwen_exo_topology_key(
             _topology_component(quantization),
             _topology_component(kv_cache_dtype),
         )
-    )
+    ) + ("-qwen4-rk2-22-25-b05" if qwen4_rk_loop else "")
 
 
 def qwen_exo_model_state_directory(server_args: Any) -> Path:
@@ -69,6 +70,7 @@ def qwen_exo_model_state_directory(server_args: Any) -> Path:
         dtype=str(getattr(server_args, "dtype", None) or "auto"),
         quantization=str(getattr(server_args, "quantization", None) or "none"),
         kv_cache_dtype=str(getattr(server_args, "kv_cache_dtype", None) or "auto"),
+        qwen4_rk_loop=getattr(server_args, "qwen4_rk_loop", False),
     )
     return Path(server_args.qwen_exo_state_dir).expanduser() / "model-native" / topology
 
@@ -151,6 +153,7 @@ class HybridRuntimePolicy:
     backend: str = "cuda"
     quantization: str = "none"
     kv_cache_dtype: str = "auto"
+    qwen4_rk_loop: bool = False
 
     @classmethod
     def from_server_args(cls, server_args: Any) -> HybridRuntimePolicy:
@@ -182,6 +185,7 @@ class HybridRuntimePolicy:
             backend=backend,
             quantization=str(getattr(server_args, "quantization", None) or "none"),
             kv_cache_dtype=str(getattr(server_args, "kv_cache_dtype", None) or "auto"),
+            qwen4_rk_loop=getattr(server_args, "qwen4_rk_loop", False),
             logprob_chunk_size=chunk_size,
             workspace_safety_reserve_bytes=reserve_mib << 20,
         )
@@ -269,6 +273,7 @@ class HybridRuntimePolicy:
             dtype=self.dtype,
             quantization=self.quantization,
             kv_cache_dtype=self.kv_cache_dtype,
+            qwen4_rk_loop=self.qwen4_rk_loop,
         )
 
     @staticmethod

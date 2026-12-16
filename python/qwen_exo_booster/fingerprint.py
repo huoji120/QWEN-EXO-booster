@@ -166,6 +166,40 @@ def _normalize_layer_type(value: Any, *, qwen4: bool = False) -> str:
     )
 
 
+def _qwen4_yarn_x2_extension(text: Any, base_length: int) -> bool:
+    """Accept only the verified Qwen4 partial-MRoPE YaRN x2 position extension."""
+    rope = _config_value(text, "rope_parameters", None)
+    if not isinstance(rope, dict):
+        return False
+    rope_scaling = _config_value(text, "rope_scaling", None)
+    if rope_scaling not in (None, {}) and rope_scaling != rope:
+        return False
+    factor = _config_value(rope, "factor", None)
+    expected = {
+        "mrope_interleaved": True,
+        "mrope_section": [11, 11, 10],
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 10_000_000,
+        "rope_type": "yarn",
+        "factor": 2.0,
+        "original_max_position_embeddings": base_length,
+    }
+    # SGLang's Transformers compatibility normalization may add only the
+    # legacy `type="yarn"` alias. It must not change or shadow any other field.
+    rope_without_alias = {key: value for key, value in rope.items() if key != "type"}
+    alias_ok = rope.get("type", "yarn") == "yarn"
+    return (
+        type(factor) in (int, float)
+        and not isinstance(factor, bool)
+        and factor == 2
+        and type(_config_value(text, "max_position_embeddings", None)) is int
+        and _config_value(text, "max_position_embeddings", None) == base_length * 2
+        and type(_config_value(rope, "original_max_position_embeddings", None)) is int
+        and alias_ok
+        and rope_without_alias == expected
+    )
+
+
 def _layout_mismatches(
     config: Any, text: Any, architecture: str, expected: dict[str, Any]
 ) -> list[str]:
@@ -199,6 +233,13 @@ def _layout_mismatches(
         ):
             continue
         if observed != wanted:
+            if (
+                architecture == _QWEN_EXO_QWEN4_ARCHITECTURE
+                and name == "max_position_embeddings"
+                and type(wanted) is int
+                and _qwen4_yarn_x2_extension(text, wanted)
+            ):
+                continue
             mismatches.append(f"{name}={observed!r} (expected {wanted!r})")
 
     expected_pattern = tuple(

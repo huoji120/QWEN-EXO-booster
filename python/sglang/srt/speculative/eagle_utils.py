@@ -680,7 +680,7 @@ def eagle_sample(
     if sampling_info.think_shaping is not None:
         # Rows are grouped per request: [bs * draft_token_num, vocab].
         sampling_info.think_shaping.apply_repeated(
-            next_token_logits, verify_input.draft_token_num
+            next_token_logits, verify_input.draft_token_num, positions=verify_input.positions
         )
 
     # Apply grammar mask if provided

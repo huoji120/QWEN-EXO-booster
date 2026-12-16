@@ -154,6 +154,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     def __init__(self, kvc: KVCacheConfigurator):
         # Determine effective number of layers for KV cache
         if mambaish := mambaish_config(kvc.model_config):
+            if getattr(kvc.server_args, "qwen4_rk_loop", False) and not kvc.is_draft_worker:
+                mambaish = kvc.mambaish_config
             effective_layer_ids = [
                 i
                 for i in mambaish.full_attention_layer_ids

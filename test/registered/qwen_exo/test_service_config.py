@@ -104,15 +104,25 @@ def test_default_thinking_settings_map_to_chat_template_kwargs():
     assert "--no-default-preserve-thinking" not in effective_args
 
 
+def test_managed_context_rejects_lengths_above_supported_capacity():
+    values = default_values()
+    values["context_length"] = 524289
+    with pytest.raises(ServiceConfigError) as error:
+        validate_values(values)
+    assert error.value.field == "context_length"
+    assert error.value.code == "above_maximum"
+
+
 def test_invalid_default_chat_template_kwargs_fail_closed():
     with pytest.raises(ServiceConfigError, match="必须是 JSON 对象"):
         values_from_args(["--default-chat-template-kwargs", "[]"])
 
 
-def test_values_round_trip_through_managed_server_args():
+@pytest.mark.parametrize("context_length", [131072, 500000, 524288])
+def test_values_round_trip_through_managed_server_args(context_length):
     values = default_values()
     values.update(
-        context_length=131072,
+        context_length=context_length,
         max_prefill_tokens=32768,
         qwen_exo_enable_policy_data=False,
         qwen_exo_telemetry_text_mode="all",

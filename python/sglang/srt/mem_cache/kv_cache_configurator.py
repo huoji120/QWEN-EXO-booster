@@ -188,6 +188,17 @@ class KVCacheConfigurator:
     def __post_init__(self) -> None:
         self.mambaish_config = mambaish_config(self.model_config)
         self.hybrid_gdn_config = hybrid_gdn_config(self.model_config)
+        if not self.is_draft_worker and getattr(self.server_args, "qwen4_rk_loop", False):
+            from sglang.srt.layers.qwen4_rk_loop import prepare_rk_loop
+
+            # The cache topology is private to this target runner. The shared HF
+            # config, MTP draft, weight loader and expert inventory stay physical.
+            cache = prepare_rk_loop(self.model, self.hybrid_gdn_config)
+            self.mambaish_config = self.hybrid_gdn_config = cache
+            self.layer_info = msgspec.structs.replace(
+                self.layer_info, end_layer=cache.num_hidden_layers,
+                num_effective_layers=cache.num_hidden_layers,
+            )
         # Each multi-layer EAGLE MTP head owns one transformer block at
         # layer_id=draft_model_idx; heads at a banded 's' depth route that layer
         # into the SWA ring sub-pool (draft_swa_full_capacity) so the SWA
