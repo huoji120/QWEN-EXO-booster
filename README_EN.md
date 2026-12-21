@@ -53,10 +53,41 @@ python3 scripts/qwen_exo/launch_local.py --low-resource --strata-root ../Strata 
 
 Native Windows and Linux x64 accept `--kv-offload auto|on|off`. Auto streams when the context exceeds the GPU window (4096 under `--low-resource`). `--kv-resident 8192` explicitly requests a window, at least 4096, divisible by four and smaller than the context. The full INT8 KV lives in pinned RAM; the window, indexer and GDN state still need VRAM. Host KV is budgeted before experts (about 1.75/3.5 GiB reserved at 128K/256K). Insufficient host space is rejected rather than silently truncating context. Check `engine.kv_resident` in `/metrics` after launch. No CUDA host streaming under WSL; Metal uses unified memory. `--ram-budget-gib 0` disables the host expert pool, not KV reservations.
 
-- Supply your **already merged and quantized Flash-Next IQ3_S GGUF** with its own tokenizer and chat template. Use the Strata `qwen/IQ3_S` mixed expert layout, or IQ3_S routed gate/up with IQ4_NL or Q8_0 down throughout. Prefer a complete trunk in shard one and PLE alone in shard two; an FP8 table needs Strata I8 packing with `strata.ple.scale`. No downloads, requantization or runtime LoRA.
+- Use **stock Strata with a merged Flash-Next IQ3_S GGUF**, or the **adapter engine with an unmerged IQ3_S base and a separate `.qxl`**. Keep the tokenizer and chat template. Use the Strata `qwen/IQ3_S` mixed expert layout, or IQ3_S routed gate/up with IQ4_NL or Q8_0 down throughout. Prefer a complete trunk in shard one and PLE alone in shard two; an FP8 table needs Strata I8 packing with `strata.ple.scale`. No downloads or requantization.
 - `--plan-only` reads headers and estimates budgets; `--prepare-only` builds the private cache. Neither starts a server or needs `--engine-path`. `--low-resource` defaults to an 8192-token context with smaller prompt buffers and no idle-session pool. `--context-length` is bounded by the model and 262144, not a guarantee of fit. CUDA uses the first visible GPU, with automatic VRAM expert caching and a host expert pool capped by `--ram-budget-gib` (0 means GPU + SSD). Low-resource Metal streams under the native unified-memory budget.
 - Keep `--cache-dir` on a local SSD outside both checkouts. `--contiguous-experts` trades an extra expert-sized disk copy for fewer random reads. Metal also repacks a trunk spread across shards. `--expert-profile` accepts a complete 48×512 Strata STRP or Basalt v1 ranking, not a `.basalt` model.
 - Single-slot text serving on `127.0.0.1:30000` only (`--port`), model `duckgpt`, Strata `/v1/chat/completions` and `/v1/responses`. Optionally set `STRATA_API_KEY`. No SGLang, MLX, online memory, RK Loop, MTP or QWEN-EXO-specific reasoning controls.
+
+#### Standalone LoRA (experimental)
+
+Distribute the `.qxl` and matching engine separately from the public **unmerged** IQ3_S base. Stock `--loop-adapter` cannot apply routed v7 projections. Prepare a separate source tree from a local Strata Git clone containing `1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2`; this leaves the original checkout intact. Use CMake 3.24+ and a C++20 toolchain (VS 2022 and CUDA 12.8 recommended on Windows). Run from QWEN-EXO:
+
+```bash
+# Windows / Linux NVIDIA
+python scripts/qwen_exo/prepare_local_engine.py --strata-root ../Strata --output ../Strata-QEXO --backend cuda
+cmake -S ../Strata-QEXO/engine -B ../Strata-QEXO/build -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native -DSTRATA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build ../Strata-QEXO/build --config Release --target strata
+
+# Instead on Mac, with METAL_CPP pointing to the metal-cpp headers
+python3 scripts/qwen_exo/prepare_local_engine.py --strata-root ../Strata --output ../Strata-QEXO --backend metal
+cmake -S ../Strata-QEXO/engine/metal -B ../Strata-QEXO/build -DMETAL_CPP_DIR="$METAL_CPP" -DCMAKE_BUILD_TYPE=Release
+cmake --build ../Strata-QEXO/build --target strata
+```
+
+Publisher: get trusted SHA-256 values for each GGUF or compute them with the first command. Run the second on a host with the native v7 inference profile, repeating `--base-sha256` in shard order. The adapter contains digests and layers 16–47 shared rank32, QSA/GDN rank16 and routed rank8 (two rank4 blocks) projections only. No base weights, training state or local paths. Default FP32; `--routed-dtype bf16` reduces routed storage with rounding.
+
+```bash
+python scripts/qwen_exo/launch_local.py --model-path "$GGUF" --plan-only --hash-base
+python scripts/qwen_exo/export_local_lora.py --profile "$PROFILE" --adapter-sha256 "$ADAPTER_SHA256" --base-sha256 "$SHARD1_SHA256" --base-sha256 "$SHARD2_SHA256" --output /mnt/export/duckgpt.qxl
+```
+
+Client: set `ENGINE` to `build/strata` or Windows `build/Release/strata.exe`. Keep the modified shaders on Mac. Every launch reads and verifies the adapter and all shards including PLE, adding cold-start I/O. `--plan-only` checks headers only. Restart to change adapters.
+
+```bash
+python scripts/qwen_exo/launch_local.py --strata-root ../Strata-QEXO --model-path "$GGUF" --engine-path "$ENGINE" --lora "$ADAPTER_QXL" --low-resource
+```
+
+One device, one text session, no rotated bases. CUDA shares pinned routed projections with the CPU; Metal uses unified memory. Routed storage is 4.69 GiB FP32 or 2.34 GiB BF16, plus dense projections and runtime costs. Verifier windows handle both prompt and decode, trading prompt throughput for identical adapter coverage. File identity does not establish quality parity with the NVFP4 training base.
 
 #### Offline native Flash-Next LoRA merge
 

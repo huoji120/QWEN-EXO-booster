@@ -62,7 +62,7 @@ class ModelFiles:
     source_stamp: list
 
 
-def inspect_model(first: Path, terminal: Path, metal: bool) -> ModelFiles:
+def inspect_model(first: Path, terminal: Path, metal: bool, *, adapter=False) -> ModelFiles:
     """Only GGUF headers and tensor directories are needed. Keep HF symlink names."""
     import iq_pack
 
@@ -70,7 +70,7 @@ def inspect_model(first: Path, terminal: Path, metal: bool) -> ModelFiles:
     split = _SHARD.search(first.name)
     if (first.suffix != '.gguf' or not first.is_file() or
             (split and (split[1] != '00001' or not 1 <= int(split[2]) <= 128))):
-        raise ValueError('Pass a local merged IQ3_S GGUF or its first -00001-of-0000N.gguf shard')
+        raise ValueError('Pass a local IQ3_S GGUF or its first -00001-of-0000N.gguf shard')
     model = iq_pack.Model(first)
     meta = model.files[0].metadata
     geometry = {'general.architecture': 'qwen4exp', 'qwen4exp.block_count': LAYERS,
@@ -85,11 +85,14 @@ def inspect_model(first: Path, terminal: Path, metal: bool) -> ModelFiles:
     template = meta.get('tokenizer.chat_template')
     if (not isinstance(tokens, list) or len(tokens) != 248320 or
             not isinstance(template, str) or not template.strip()):
-        raise ValueError('Flash-Next vocabulary and the merged model’s own chat template are required')
+        raise ValueError('Flash-Next vocabulary and the model’s own chat template are required')
     context = meta.get('qwen4exp.context_length')
     if type(context) is not int or context <= 0:
         raise ValueError('Missing or invalid qwen4exp.context_length')
     for shard in model.files:
+        if adapter and ('prism.hadamard.version' in shard.metadata or
+                        shard.metadata.get('qwen4exp.dense_rot') in (1, '1')):
+            raise ValueError('Independent LoRA requires unrotated GGUF projections')
         if shard.metadata.get('general.architecture', 'qwen4exp') != 'qwen4exp':
             raise ValueError(f'{shard.path}: conflicting architecture')
         end = 0

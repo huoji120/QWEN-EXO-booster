@@ -301,6 +301,7 @@ internal-docs/
 /checkpoints/
 /training-data/
 *.safetensors
+*.qxl
 *.training.pt
 **/grpo-batch.json
 /.qwen_exo_*

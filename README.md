@@ -39,7 +39,7 @@ cd QWEN-EXO-booster
 
 [独立入口](scripts/qwen_exo/launch_local.py) 仅面向 **x64 NVIDIA 独显 PC（Windows／Linux，SM75+）和 Apple Silicon Mac（原生 arm64，macOS 15+）**。使用本地 [Strata](https://github.com/Niko1221/Strata) 源码和对应的 `flash_next` CUDA／Metal 引擎（按 Strata 0.2.35 源码适配），不走 SGLang、MLX 或线上服务配置。此路径尚未用自有成品权重实测。
 
-使用安装了 Strata `terminal/requirements.txt` 的 Python 环境。输入是**你自己已合并 LoRA 并量化好的 Flash-Next IQ3_S GGUF**，不是 NVFP4 目录或单独的 adapter。保留 GGUF 内的 tokenizer 和聊天模板。接受与 Strata `qwen/IQ3_S` 一致的混合专家布局，或所有路由 gate/up 为 IQ3_S、down 为 IQ4_NL 或 Q8_0 的自有布局。推荐第一分片放完整主干、第二分片只放 PLE；原 FP8 表须按 Strata 的 I8＋`strata.ple.scale` 格式封装。不会下载、重新量化或再挂一次 LoRA。
+使用安装了 Strata `terminal/requirements.txt` 的 Python 环境。可选**原版 Strata + 已合并的 IQ3_S**，或**专用引擎 + 未合并的 IQ3_S + 独立 `.qxl`**。保留 GGUF 内的 tokenizer 和聊天模板。接受与 Strata `qwen/IQ3_S` 一致的混合专家布局，或所有路由 gate/up 为 IQ3_S、down 为 IQ4_NL 或 Q8_0 的自有布局。推荐第一分片放完整主干、第二分片只放 PLE；原 FP8 表须按 Strata 的 I8＋`strata.ple.scale` 格式封装。不会下载或重新量化底座。
 
 ```powershell
 python scripts/qwen_exo/launch_local.py --low-resource --strata-root F:\project\Strata --model-path D:\models\duckgpt-IQ3_S-00001-of-00002.gguf --engine-path F:\project\Strata\build\Release\strata.exe
@@ -59,6 +59,37 @@ Windows 原生和 Linux x64 都使用 `--kv-offload auto|on|off`。`auto` 在上
 - `--low-resource` 默认 8192 总上下文，减少预填充和空闲会话缓存。`--context-length` 可显式指定，最高为模型声明与 262144 中较小值，实际容量取决于设备。CUDA 自动分配显存热专家，`--ram-budget-gib` 限制主机专家池（0 为 GPU＋SSD，不代表进程零内存）；Metal 自动控制统一内存，低资源模式强制流式读取。
 - `--cache-dir` 指向仓库外的本机 SSD。默认原位读取专家；`--contiguous-experts` 可用约一套专家大小的额外磁盘空间减少随机读。Metal 主干跨分片时还需要重排主干的磁盘空间。可用 `--expert-profile` 指定完整 48×512 的 Strata STRP 或 Basalt v1 热度表，不能传 `.basalt` 权重。
 - 单会话文本服务，仅监听 `127.0.0.1:30000`（`--port` 可改），模型名 `duckgpt`，使用 Strata 的 `/v1/chat/completions`、`/v1/responses` 接口。可通过 `STRATA_API_KEY` 设置本机密钥。无在线记忆、RK Loop、MTP 或 QWEN-EXO 专属思考策略。
+
+#### 独立挂载 LoRA（实验性）
+
+只分发 `.qxl` 和配套引擎。使用者另备发布者指定的、**未合并**的 Flash-Next IQ3_S GGUF 全部分片。原版 Strata 的 `--loop-adapter` 不支持这种路由专家 LoRA。使用包含 `1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2` 的 Strata Git 仓库准备专用源码，不修改原仓库。需要 CMake 3.24+ 和 C++20 工具链，Windows 建议 VS 2022 与 CUDA 12.8。以下命令在 QWEN-EXO 根目录执行：
+
+```bash
+# Windows / Linux NVIDIA
+python scripts/qwen_exo/prepare_local_engine.py --strata-root ../Strata --output ../Strata-QEXO --backend cuda
+cmake -S ../Strata-QEXO/engine -B ../Strata-QEXO/build -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native -DSTRATA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build ../Strata-QEXO/build --config Release --target strata
+
+# Mac 改用下列命令，METAL_CPP 指向 metal-cpp 头文件目录
+python3 scripts/qwen_exo/prepare_local_engine.py --strata-root ../Strata --output ../Strata-QEXO --backend metal
+cmake -S ../Strata-QEXO/engine/metal -B ../Strata-QEXO/build -DMETAL_CPP_DIR="$METAL_CPP" -DCMAKE_BUILD_TYPE=Release
+cmake --build ../Strata-QEXO/build --target strata
+```
+
+发布者：先从可信来源取得每个 GGUF 的 SHA-256，或用第一条命令计算。在能读取原生 v7 推理目录的机器上执行第二条，按分片顺序重复 `--base-sha256`。发布包只含摘要和第 16–47 层的共享 rank32、QSA/GDN rank16、路由 rank8（两个 rank4 块）投影，不含底座、训练状态或本机路径。默认 FP32；`--routed-dtype bf16` 仅缩小路由投影，存储舍入会改变结果。
+
+```bash
+python scripts/qwen_exo/launch_local.py --model-path "$GGUF" --plan-only --hash-base
+python scripts/qwen_exo/export_local_lora.py --profile "$PROFILE" --adapter-sha256 "$ADAPTER_SHA256" --base-sha256 "$SHARD1_SHA256" --base-sha256 "$SHARD2_SHA256" --output /mnt/export/duckgpt.qxl
+```
+
+使用者：`ENGINE` 指向上面构建的 `build/strata` 或 Windows `build/Release/strata.exe`。Mac 保留专用源码目录中的着色器。每次启动校验包和所有底座分片（含 PLE），大文件读取会增加冷启动耗时。`--plan-only` 仅检查包头，不代表校验完成。更换 adapter 需重启本机进程。
+
+```bash
+python scripts/qwen_exo/launch_local.py --strata-root ../Strata-QEXO --model-path "$GGUF" --engine-path "$ENGINE" --lora "$ADAPTER_QXL" --low-resource
+```
+
+单卡、单会话、纯文本；不支持旋转底座。CUDA 路由投影使用锁页内存，CPU 和 GPU 共用；Metal 使用统一内存。路由 FP32 约 4.69 GiB，BF16 约 2.34 GiB，另加稠密投影和运行时开销。提示词与生成共用验证窗口，比批量预填充慢。哈希只能确认文件身份，不能保证 NVFP4 上训练的 LoRA 在 IQ3_S 底座上效果不变。
 
 #### 离线合并原生 Flash-Next LoRA
 
