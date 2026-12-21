@@ -6,7 +6,7 @@
   <img src="banner.png" alt="QWEN-EXO booster" width="640">
 </div>
 
-基于 SGLang，提供 OpenAI 兼容 API、文件知识库、反思／工作记忆和可观测控制台。支持 Linux CUDA 与 Apple Silicon MLX；Windows 使用 WSL。不同模型、量化与硬件的支持范围需要分别确认。
+基于 SGLang，提供 OpenAI 兼容 API、文件知识库、反思／工作记忆和可观测控制台。通用服务支持 Linux CUDA 与 Apple Silicon MLX，Windows 使用 WSL。另有独立的[本机 IQ3_S 入口](#本机-iq3_s)，可直接使用 Windows。
 
 [快速开始](#快速开始) · [控制台与API](#控制台与api) · [训练](#训练) · [文档](#文档)
 
@@ -34,6 +34,42 @@
 git clone https://github.com/huoji120/QWEN-EXO-booster.git
 cd QWEN-EXO-booster
 ```
+
+### 本机 IQ3_S
+
+[独立入口](scripts/qwen_exo/launch_local.py) 仅面向 **x64 NVIDIA 独显 PC（Windows／Linux，SM75+）和 Apple Silicon Mac（原生 arm64，macOS 15+）**。使用本地 [Strata](https://github.com/Niko1221/Strata) 源码和对应的 `flash_next` CUDA／Metal 引擎（按 Strata 0.2.35 源码适配），不走 SGLang、MLX 或线上服务配置。此路径尚未用自有成品权重实测。
+
+使用安装了 Strata `terminal/requirements.txt` 的 Python 环境。输入是**你自己已合并 LoRA 并量化好的 Flash-Next IQ3_S GGUF**，不是 NVFP4 目录或单独的 adapter。保留 GGUF 内的 tokenizer 和聊天模板。接受与 Strata `qwen/IQ3_S` 一致的混合专家布局，或所有路由 gate/up 为 IQ3_S、down 为 IQ4_NL 或 Q8_0 的自有布局。推荐第一分片放完整主干、第二分片只放 PLE；原 FP8 表须按 Strata 的 I8＋`strata.ple.scale` 格式封装。不会下载、重新量化或再挂一次 LoRA。
+
+```powershell
+python scripts/qwen_exo/launch_local.py --low-resource --strata-root F:\project\Strata --model-path D:\models\duckgpt-IQ3_S-00001-of-00002.gguf --engine-path F:\project\Strata\build\Release\strata.exe
+```
+
+```bash
+# Linux x64 / NVIDIA
+python3 scripts/qwen_exo/launch_local.py --low-resource --strata-root ../Strata --model-path ~/Models/duckgpt-IQ3_S-00001-of-00002.gguf --engine-path ../Strata/build/strata --context-length 65536 --kv-offload on --kv-resident 8192
+
+# macOS / Apple Silicon
+python3 scripts/qwen_exo/launch_local.py --low-resource --strata-root ../Strata --model-path ~/Models/duckgpt-IQ3_S-00001-of-00002.gguf --engine-path ../Strata/engine/build-metal/strata
+```
+
+Windows 原生和 Linux x64 都使用 `--kv-offload auto|on|off`。`auto` 在上下文超过显存窗口时启用；`--low-resource` 默认窗口 4096，`--kv-resident 8192` 可指定窗口并强制卸载（至少 4096、4 的倍数且小于上下文）。完整 INT8 KV 放在锁页主机内存，显卡只保留窗口；索引和 GDN 状态仍占显存。启动前先按整个上下文预留 KV，再分配专家池；例如 128K／256K 分别预留约 1.75／3.5 GiB。主机空间不足会拒绝启动，不自动缩短上下文。实际以 `/metrics` 的 `engine.kv_resident` 为准。WSL 不启用此卸载路径，Mac 使用统一内存。`--ram-budget-gib 0` 只取消主机专家池，不取消 KV 预留。
+
+- 先用 `--plan-only` 只读查看包布局和内存计划，或 `--prepare-only` 只制作缓存；这两种模式可省略 `--engine-path`，不启动服务。正式启动需保留引擎的组件清单、`BUILD.json` 或 CMake 构建目录。CUDA 使用第一张可见卡，可通过 `CUDA_VISIBLE_DEVICES` 选择。
+- `--low-resource` 默认 8192 总上下文，减少预填充和空闲会话缓存。`--context-length` 可显式指定，最高为模型声明与 262144 中较小值，实际容量取决于设备。CUDA 自动分配显存热专家，`--ram-budget-gib` 限制主机专家池（0 为 GPU＋SSD，不代表进程零内存）；Metal 自动控制统一内存，低资源模式强制流式读取。
+- `--cache-dir` 指向仓库外的本机 SSD。默认原位读取专家；`--contiguous-experts` 可用约一套专家大小的额外磁盘空间减少随机读。Metal 主干跨分片时还需要重排主干的磁盘空间。可用 `--expert-profile` 指定完整 48×512 的 Strata STRP 或 Basalt v1 热度表，不能传 `.basalt` 权重。
+- 单会话文本服务，仅监听 `127.0.0.1:30000`（`--port` 可改），模型名 `duckgpt`，使用 Strata 的 `/v1/chat/completions`、`/v1/responses` 接口。可通过 `STRATA_API_KEY` 设置本机密钥。无在线记忆、RK Loop、MTP 或 QWEN-EXO 专属思考策略。
+
+#### 离线合并原生 Flash-Next LoRA
+
+在能读取完整绑定路径的服务器上，使用现有 QWEN-EXO Python 环境。`--profile` 指向包含 `qwen_exo_native_mid_lora` 的推理目录，非训练分片目录。第一条只估算容量；第二条才写入新盘上的独立 BF16 模型，`ADAPTER_SHA256` 取自已核对的适配器回执。
+
+```bash
+python scripts/qwen_exo/merge_flash_next_lora.py --profile "$PROFILE"
+python scripts/qwen_exo/merge_flash_next_lora.py --profile "$PROFILE" --adapter-sha256 "$ADAPTER_SHA256" --output /mnt/export/flash-next-merged --write
+```
+
+v7 导出在 CPU 上逐投影解码，按独立 rank 块用 FP32 合并，保留视觉和 MTP，按当前 profile 的逐行或全局尺度恢复 PLE；不会改源文件或附加运行时 LoRA。默认使用底座原生 RoPE；`--rope profile` 才保留推理目录的 YaRN。`--shard-mib` 默认为 2048，单个大张量不会拆开。输出回执记录目标覆盖、BF16 舍入后有变化的元素数及各分片 SHA-256。此输出是后续 IQ3_S 校准和量化的输入，**不能直接传给本机 GGUF 启动器**。不保证与运行时 LoRA 逐位等价。
 
 ### Linux / CUDA
 

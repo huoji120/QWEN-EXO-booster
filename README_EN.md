@@ -6,7 +6,7 @@
   <img src="banner.png" alt="QWEN-EXO booster" width="640">
 </div>
 
-Built on SGLang, with OpenAI-compatible APIs, a file-based knowledge store, reflection/work memory and an observable console. Supports Linux CUDA and Apple Silicon MLX; use WSL on Windows. Model, quantization and hardware compatibility must be checked separately.
+Built on SGLang, with OpenAI-compatible APIs, a file-based knowledge store, reflection/work memory and an observable console. The general server supports Linux CUDA and Apple Silicon MLX; use WSL on Windows. The separate [local IQ3_S path](#local-iq3_s) runs on native Windows too.
 
 [Quick start](#quick-start) · [Console and API](#console-and-api) · [Training](#training) · [Documentation](#documentation)
 
@@ -34,6 +34,40 @@ The earlier Q×K / Tensor Bank retrieval stack has been retired. Current memory 
 git clone https://github.com/huoji120/QWEN-EXO-booster.git
 cd QWEN-EXO-booster
 ```
+
+### Local IQ3_S
+
+The [standalone launcher](scripts/qwen_exo/launch_local.py) targets x64 PCs with a discrete NVIDIA GPU (Windows/Linux, SM75+) and native Apple Silicon Macs (macOS 15+). Use a trusted local [Strata](https://github.com/Niko1221/Strata) checkout, its `terminal/requirements.txt` Python environment and a `flash_next` CUDA or Metal engine, with its component manifest, `BUILD.json` or CMake build directory. This path targets Strata 0.2.35 sources and has not been validated against the custom model yet.
+
+```powershell
+python scripts/qwen_exo/launch_local.py --low-resource --strata-root F:\project\Strata --model-path D:\models\duckgpt-IQ3_S-00001-of-00002.gguf --engine-path F:\project\Strata\build\Release\strata.exe
+```
+
+```bash
+# Linux x64 / NVIDIA
+python3 scripts/qwen_exo/launch_local.py --low-resource --strata-root ../Strata --model-path ~/Models/duckgpt-IQ3_S-00001-of-00002.gguf --engine-path ../Strata/build/strata --context-length 65536 --kv-offload on --kv-resident 8192
+
+# macOS / Apple Silicon
+python3 scripts/qwen_exo/launch_local.py --low-resource --strata-root ../Strata --model-path ~/Models/duckgpt-IQ3_S-00001-of-00002.gguf --engine-path ../Strata/engine/build-metal/strata
+```
+
+Native Windows and Linux x64 accept `--kv-offload auto|on|off`. Auto streams when the context exceeds the GPU window (4096 under `--low-resource`). `--kv-resident 8192` explicitly requests a window, at least 4096, divisible by four and smaller than the context. The full INT8 KV lives in pinned RAM; the window, indexer and GDN state still need VRAM. Host KV is budgeted before experts (about 1.75/3.5 GiB reserved at 128K/256K). Insufficient host space is rejected rather than silently truncating context. Check `engine.kv_resident` in `/metrics` after launch. No CUDA host streaming under WSL; Metal uses unified memory. `--ram-budget-gib 0` disables the host expert pool, not KV reservations.
+
+- Supply your **already merged and quantized Flash-Next IQ3_S GGUF** with its own tokenizer and chat template. Use the Strata `qwen/IQ3_S` mixed expert layout, or IQ3_S routed gate/up with IQ4_NL or Q8_0 down throughout. Prefer a complete trunk in shard one and PLE alone in shard two; an FP8 table needs Strata I8 packing with `strata.ple.scale`. No downloads, requantization or runtime LoRA.
+- `--plan-only` reads headers and estimates budgets; `--prepare-only` builds the private cache. Neither starts a server or needs `--engine-path`. `--low-resource` defaults to an 8192-token context with smaller prompt buffers and no idle-session pool. `--context-length` is bounded by the model and 262144, not a guarantee of fit. CUDA uses the first visible GPU, with automatic VRAM expert caching and a host expert pool capped by `--ram-budget-gib` (0 means GPU + SSD). Low-resource Metal streams under the native unified-memory budget.
+- Keep `--cache-dir` on a local SSD outside both checkouts. `--contiguous-experts` trades an extra expert-sized disk copy for fewer random reads. Metal also repacks a trunk spread across shards. `--expert-profile` accepts a complete 48×512 Strata STRP or Basalt v1 ranking, not a `.basalt` model.
+- Single-slot text serving on `127.0.0.1:30000` only (`--port`), model `duckgpt`, Strata `/v1/chat/completions` and `/v1/responses`. Optionally set `STRATA_API_KEY`. No SGLang, MLX, online memory, RK Loop, MTP or QWEN-EXO-specific reasoning controls.
+
+#### Offline native Flash-Next LoRA merge
+
+Use the QWEN-EXO Python environment on a machine with all bound files. `--profile` is the inference directory declaring `qwen_exo_native_mid_lora`, not the training shards. The first command estimates storage; only the second writes to a new directory. Pin the adapter SHA-256 from its verified receipt.
+
+```bash
+python scripts/qwen_exo/merge_flash_next_lora.py --profile "$PROFILE"
+python scripts/qwen_exo/merge_flash_next_lora.py --profile "$PROFILE" --adapter-sha256 "$ADAPTER_SHA256" --output /mnt/export/flash-next-merged --write
+```
+
+The CPU exporter decodes one projection at a time, merges independent v7 rank blocks in FP32, retains vision and MTP, and materializes the selected per-row or global-scale PLE. No original weights are changed or runtime LoRA retained. Native RoPE is the default; `--rope profile` keeps serving YaRN. `--shard-mib` defaults to 2048 without splitting a tensor. The receipt includes target coverage, changed element counts after BF16 rounding and shard digests. This is input to a later IQ3_S calibration and quantization step, **not** a GGUF to pass to the local launcher. Runtime LoRA is not guaranteed bit-identical.
 
 ### Linux / CUDA
 
