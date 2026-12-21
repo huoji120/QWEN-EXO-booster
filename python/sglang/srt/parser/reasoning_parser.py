@@ -371,6 +371,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         self._buffer += new_text
         if self._implicit_end_pending:
             return StreamingParseResult(normal_text=self._consume_late_end())
+        if self._guard_answer:
+            return StreamingParseResult(normal_text=self._guarded_answer_delta())
         text = self._buffer
         position = 0
         reasoning = []
@@ -405,38 +407,19 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             if text.startswith(self.think_end_token, position) and (
                 not quoted_close or verified_close or forced_close
             ):
-                if quoted_close and not forced_close:
-                    if self._request is None:
-                        self._verified_think_end = None
-                        continue
-                    # Provenance fixes the lexical ambiguity, not tool
-                    # authorization. Newly recovered calls retain the same
-                    # request/schema gate as implicit recovery.
-                    after_close = text[position + len(self.think_end_token) :].lstrip()
-                    if after_close and (
-                        self.tool_start_token.startswith(after_close)
-                        or after_close.startswith(self.tool_start_token)
-                    ):
-                        self._saw_tool_candidate = True
-                    if not after_close or self.tool_start_token.startswith(after_close):
-                        break
-                    if not after_close.startswith(self.tool_start_token):
-                        self._verified_think_end = None
-                        continue
-                    status, _ = self._complete_tool_call(after_close)
-                    if status == "pending":
-                        break
-                    self._candidate_search_from = 0
-                    if status != "valid":
-                        self._verified_think_end = None
-                        continue
-                self._buffer = ""
                 self._in_reasoning = False
-                return self._recovery_result(
-                    "".join(reasoning),
-                    text[position + len(self.think_end_token) :],
-                    complete=True,
-                )
+                normal = text[position + len(self.think_end_token) :]
+                self._buffer = ""
+                if quoted_close and not forced_close:
+                    # A verified control ID closes THINK independently of what
+                    # follows it. Discard stale quote state, not tool admission.
+                    self._guard_answer = True
+                    self._quote = self._line_context = self._last_char = ""
+                    self._escaped = False
+                    self._code_ticks = self._candidate_search_from = 0
+                    self._buffer = normal
+                    normal = self._guarded_answer_delta()
+                return self._recovery_result("".join(reasoning), normal, complete=True)
             if text.startswith(self.tool_start_token, position):
                 self._saw_tool_candidate = True
             if text.startswith(self.tool_start_token, position) and not (
@@ -468,6 +451,74 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             position += 1
         self._buffer = text[position:]
         return self._recovery_result("".join(reasoning))
+
+    # The streaming coder also recognizes bare <function=...> without a wrapper.
+    # Do not hand it any protocol fragments from a rejected/quoted candidate.
+    _answer_markers = (
+        "<tool_call>", "</tool_call>", "<function=", "</function>",
+        "<parameter=", "</parameter>",
+    )
+
+    def _guarded_answer_delta(self, *, final=False) -> str:
+        """Stream prose after a verified quote override; gate each call separately."""
+        text = self._buffer
+        start = pos = 0
+        parts = []
+        while pos < len(text):
+            char = text[pos]
+            if char != "`":
+                self._finish_tick_run()
+            if char == "<":
+                tail = text[pos:]
+                if not final and any(
+                    token.startswith(tail) and token != tail for token in self._answer_markers
+                ):
+                    break
+                if tail.startswith(self.tool_start_token):
+                    status, end = self._complete_tool_call(tail)
+                    if not end and status == "invalid":
+                        close = tail.find(self.tool_call_end_token)
+                        if close >= 0:
+                            end = close + len(self.tool_call_end_token)
+                    if not end and not final:
+                        break
+                    self._candidate_search_from = 0
+                    block = tail[:end] if end else tail
+                    if (
+                        status == "valid"
+                        and self._request is not None
+                        and not self._quote
+                        and not self._code_ticks
+                        and not self._answer_example
+                        and not self._inline_example()
+                        and not (
+                            block[len(self.tool_start_token):].lstrip().startswith("{")
+                            and "<function=" in block
+                        )
+                    ):
+                        # Arguments are opaque; their quotes must not affect
+                        # the next call, even with multiple calls in one delta.
+                        pos += end
+                        self._line_context = ""
+                        continue
+                    parts.extend((text[start:pos], block.replace("<", "&lt;")))
+                    pos += len(block)
+                    start = pos
+                    continue
+                if tail.startswith(self._answer_markers[1:]):
+                    parts.extend((text[start:pos], "&lt;"))
+                    start = pos + 1
+            if char == "\n" and self._line_context.strip():
+                self._answer_example = self._inline_example()
+            elif not char.isspace():
+                self._answer_example = False
+            self._advance_quote(char)
+            pos += 1
+        self._buffer = text[pos:]
+        if not parts:
+            return text[:pos]
+        parts.append(text[start:pos])
+        return "".join(parts)
 
     def _recovery_result(
         self, reasoning: str, normal: str = "", complete: bool = False
@@ -731,6 +782,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
     def finish(self) -> StreamingParseResult:
         if not self._recover_tools:
             return super().finish()
+        if self._guard_answer:
+            return StreamingParseResult(normal_text=self._guarded_answer_delta(final=True))
         text, self._buffer = self._buffer, ""
         if self._implicit_end_pending:
             self._implicit_end_pending = False
@@ -808,6 +861,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         # This is separate from evidence about model-generated token IDs.
         self._forced_think_end = None
         self._recover_tools = recover_tools and type(self) is Qwen3Detector
+        self._guard_answer = False
+        self._answer_example = False
         self._request = request
         self._tool_schemas = {}
         self._forced_tool = None

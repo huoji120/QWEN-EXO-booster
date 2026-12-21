@@ -753,7 +753,42 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
                         self.assertEqual([item["type"] for item in items], ["reasoning"])
                         self.assertEqual(items[0]["content"][0]["text"], raw)
 
-    def test_verified_override_keeps_admission_and_immediate_boundary(self):
+    def test_verified_close_with_prose_then_tool(self):
+        text = "\n我先核对 `version`，再汇报结果。\n"
+        for prefix in (self.PREFIX, "Unclosed `tick\n", "Unclosed ```fence\n"):
+            raw = prefix + "</think>" + text + self.CALL
+            for incremental in (False, True):
+                splits = [[raw[:i], raw[i:]] for i in range(len(raw) + 1)]
+                for parts in [*splits, list(raw)]:
+                    with self.subTest(prefix=prefix, incremental=incremental, chunks=len(parts)):
+                        events, full = self._token_replay(parts, incremental=incremental)
+                        self.assertEqual(events[-1]["type"], "response.completed")
+                        for items in (events[-1]["response"]["output"], full):
+                            self.assertEqual([i["type"] for i in items], ["reasoning", "message", "function_call"])
+                            self.assertEqual(items[0]["content"][0]["text"], prefix)
+                            self.assertEqual(items[1]["content"][0]["text"].strip(), text.strip())
+                            self.assertEqual(items[2]["name"], "run_shell")
+                            self.assertEqual(json.loads(items[2]["arguments"]), {"command": "printf safe"})
+                        self.assertEqual("".join(e["delta"] for e in events
+                                                 if e["type"] == "response.output_text.delta").strip(), text.strip())
+                        self.assertEqual([e["item"]["type"] for e in events
+                                          if e["type"] == "response.output_item.done"],
+                                         ["reasoning", "message", "function_call"])
+
+    def test_verified_close_streams_answer_without_waiting_for_a_tool(self):
+        from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+        tokenizer = ExactQwenBoundaryTokenizer()
+        parser = ReasoningParser("qwen3", force_reasoning=True, request=self._request(),
+                                 tokenizer=tokenizer)
+        raw = self.PREFIX + "</think>"
+        ids, _ = tokenizer.tokens_with_ends(raw)
+        r, n = parser.parse_stream_chunk(raw, output_ids=ids)
+        self.assertEqual((r, n), (self.PREFIX, ""))
+        self.assertEqual(parser.parse_stream_chunk("Done.", output_ids=list(b"Done.")), ("", "Done."))
+        self.assertEqual(parser.parse_stream_end(), ("", ""))
+
+    def test_verified_override_keeps_tool_admission_after_prose(self):
         cases = [
             (self.CALL, {"tool_choice": "none"}),
             (self.CALL, {"tools": []}),
@@ -763,16 +798,32 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
             (self.CALL.removesuffix("</tool_call>"), {}),
             ("Here is an example:\n" + self.CALL, {}),
             ("```xml\n" + self.CALL + "\n```", {}),
+            (self.CALL.removeprefix("<tool_call>"), {}),
+            ('"' + self.CALL + '"', {}),
+            ('<tool_call>{"name":"run_shell","arguments":{"command":"<function=other>"}}</tool_call>', {}),
         ]
         for suffix, overrides in cases:
-            raw = self.PREFIX + "</think> \n" + suffix
-            for incremental in (False, True):
-                with self.subTest(suffix=suffix, overrides=overrides, incremental=incremental):
-                    events, full = self._token_replay(list(raw), incremental=incremental, **overrides)
-                    self.assertEqual(events[-1]["type"], "response.completed")
-                    for items in (events[-1]["response"]["output"], full):
-                        self.assertEqual([item["type"] for item in items], ["reasoning"])
-                        self.assertEqual(items[0]["content"][0]["text"], raw)
+            for intro in ("", "Checking now.\n"):
+                raw = self.PREFIX + "</think> \n" + intro + suffix
+                for incremental in (False, True):
+                    with self.subTest(suffix=suffix, overrides=overrides, incremental=incremental):
+                        events, full = self._token_replay(list(raw), incremental=incremental, **overrides)
+                        self.assertEqual(events[-1]["type"], "response.completed")
+                        self.assertFalse(any(e["type"].startswith("response.function_call") for e in events))
+                        for items in (events[-1]["response"]["output"], full):
+                            self.assertEqual([item["type"] for item in items], ["reasoning", "message"])
+                            self.assertEqual(items[0]["content"][0]["text"], self.PREFIX)
+                            self.assertIn("&lt;function=", items[1]["content"][0]["text"])
+
+    def test_verified_override_validates_each_parallel_call(self):
+        bad = self.CALL.replace("function=run_shell", "function=undeclared")
+        for suffix in (bad + self.CALL, self.CALL + bad, self.CALL * 2):
+            raw = self.PREFIX + "</think>\nReady.\n" + suffix
+            for parts in ([raw], list(raw)):
+                events, full = self._token_replay(parts)
+                for items in (events[-1]["response"]["output"], full):
+                    calls = [i["name"] for i in items if i["type"] == "function_call"]
+                    self.assertEqual(calls, ["run_shell"] * suffix.count("function=run_shell"))
 
     def test_verified_override_preserves_forced_chat_tool_name(self):
         from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -789,7 +840,9 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
         )
         parser = ReasoningParser("qwen3", force_reasoning=True,
                                  request=request, tokenizer=tokenizer)
-        self.assertEqual(parser.parse_non_stream(raw, output_ids=ids), (raw, ""))
+        reasoning, normal = parser.parse_non_stream(raw, output_ids=ids)
+        self.assertEqual(reasoning, self.PREFIX)
+        self.assertNotIn("<function=", normal)
 
     def test_ids_ahead_of_utf8_text_buffered_reasoning_and_repeated_cumulative(self):
         from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -840,8 +893,12 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
                 parser.parse_stream_chunk("", output_ids=None)
             first = parser.parse_stream_chunk(raw, output_ids=ids)
             last = parser.parse_stream_end()
-            self.assertEqual((first[0] or "") + (last[0] or ""), raw)
-            self.assertFalse((first[1] or "") + (last[1] or ""))
+            r, n = first[0] + last[0], first[1] + last[1]
+            if missing:
+                self.assertEqual((r, n), (raw, ""))
+            else:
+                self.assertEqual(r, reasoning)
+                self.assertEqual(n, self.CALL.replace("<", "&lt;"))
 
     def test_chat_and_memory_rounds_use_actual_generated_ids(self):
         raw = self.PREFIX + "</think>" + self.CALL
