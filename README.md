@@ -116,6 +116,26 @@ python3 scripts/qwen_exo/launch_local.py "${local_args[@]}"
 
 CUDA 可用 `--kv-resident 8192` 将完整 KV 放在主机内存，显存保留 8,192 个位置。Mac 由 Metal 管理统一内存，不传 CUDA 的 KV、线程、PCIe 或热缓存参数。
 
+#### 可选：训练版 PLE（FP8 逐行缩放）
+
+默认读取第二份 GGUF 内的 PLE。要使用独立训练表，仍保留两份原始 GGUF 和所选 `.qxl`，另准备约 52.48 GB 的分片。目录结构如下：
+
+```text
+DuckGPT-9218-PLE-FP8/
+  native-ple.portable.json
+  table/
+    shard_0.safetensors
+    ...
+    shard_127.safetensors
+```
+
+在上面的参数数组里加一项，再运行准备和启动命令：
+
+- PowerShell：`$localArgs += @("--ple-dir", "D:/models/DuckGPT-9218-PLE-FP8")`
+- Bash / Zsh：`local_args+=(--ple-dir "$HOME/models/DuckGPT-9218-PLE-FP8")`
+
+`--plan-only` 只检查清单和张量头。准备和启动时校验全部分片的 SHA-256 与逐行缩放，失败即停止。清单也可使用原始 `native-ple.json`，文件始终从本地 `table/` 读取。引擎按需映射原始分片，不生成转换副本。启动输出的 `ple.source` 应为 `fp8_e4m3_rowscale`。移除 `--ple-dir` 即可切回 GGUF。MTP 和 LoRA 开关独立于 PLE。
+
 ### 5. 连接客户端
 
 打开[本地聊天](http://127.0.0.1:30000/)或[性能监控](http://127.0.0.1:30000/#monitor)。Pi / OMP 选择 `openai-responses`，地址 `http://127.0.0.1:30000/v1`，模型 `cyberduck-mini`，上下文 `262144`，建议单次输出上限 `32768`。思考档位：`none`、`low`、`medium`、`xhigh`。

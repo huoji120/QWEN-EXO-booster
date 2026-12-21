@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 from local_iq3s_pack import GIB, ModelFiles, Pack, expert_profile, inspect_model
 from local_lora import Adapter, DENSE_ELEMENTS, base_hashes
 from local_draft import METAL_GGUF, draft_args
+from local_ple import NativePle
 
 REPO = Path(__file__).resolve().parents[2]
 LOCAL = REPO / 'local'
@@ -33,6 +34,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument('--model-path', required=True, type=Path, help='Local IQ3_S GGUF (first shard)')
     ap.add_argument('--model-name', help='Public model ID and persona name (internal API default: duckgpt)')
     ap.add_argument('--lora', type=Path, help='QEXOLR01 v7 adapter; requires its exact unmerged IQ3_S base')
+    ap.add_argument('--ple-dir', type=Path,
+                    help='Optional native FP8 row-scale PLE directory containing a manifest and table/; default: GGUF')
     ap.add_argument('--drafting', choices=('off', 'mtp', 'dflash2'), default='off',
                     help='Use MTP on Metal/CUDA or DFlash2 on CUDA. With --prepare-only, fetch and verify its weights')
     ap.add_argument('--lora-cache-mib', type=int, help='CUDA memory for the hottest routed adapter rows (0: mapped only)')
@@ -208,9 +211,11 @@ def runtime_options(opts, model: ModelFiles, pack: Pack, memory, gpu_bytes: int 
     # The Metal backend selects a window after choosing resident or SSD mode.
     args += ['--expert-profile', str(pack.folder / 'expert-profile.bin'),
              '--expert-cache', '64' if pack.metal else 'auto',
-             '--max-context', str(ctx), '--ple-io', 'direct',
+             '--max-context', str(ctx), '--ple-io', 'mmap' if opts.ple_dir else 'direct',
              '--ple-row-cache', '131072' if tight or small else '1048576',
              '--prompt-cache', '1' if tight or small else '2']
+    if opts.ple_dir:
+        args += ['--ple-rowscale', str(opts.ple_dir / 'table')]
     reserve, host = _host_budget(memory)
     low_vram = gpu_bytes is not None and gpu_bytes <= 12 * GIB
     kv = _kv_plan(opts, ctx, pack.metal, max(0, host), low_vram)
@@ -397,6 +402,12 @@ def main() -> int:
     adapter = Adapter.inspect(opts.lora, model, headers_only=opts.plan_only) if opts.lora else None
     if opts.hash_base:
         print(json.dumps({'base_sha256': [x.hex() for x in base_hashes(model)]}), flush=True)
+    external = None
+    if opts.ple_dir:
+        if not opts.plan_only:
+            print('Checking native PLE: 128 FP8 shards and per-row scales...', file=sys.stderr, flush=True)
+        external = NativePle.inspect(opts.ple_dir, verify=not opts.plan_only)
+        opts.ple_dir = external.table.parent
     seed = opts.expert_profile or (terminal / 'data/expert-profile.bin')
     pack = Pack.plan(model, root, cache, seed.expanduser(), kind == 'metal', opts.contiguous_experts)
     env = engine_env()
@@ -424,6 +435,10 @@ def main() -> int:
     print(json.dumps({'model': str(model.shards[0]), 'quant': 'IQ3_S', 'backend': kind,
                       'mode': mode, 'pack': str(pack.folder), 'shards': len(model.shards),
                       'expert_bytes': model.expert_bytes, 'cache_payload_estimate': pack.extra_bytes,
+                      'ple': {'source': 'gguf'} if external is None else {
+                          'source': 'fp8_e4m3_rowscale', 'table': str(external.table),
+                          'shard_digest': external.digest, 'bytes': external.size,
+                          'verification': 'headers only' if opts.plan_only else 'all shards and scales'},
                       'adapter': None if not adapter else {
                           'id': adapter.digest, 'source_sha256': adapter.source,
                           'verification': 'header only' if opts.plan_only else 'adapter and all base shards',

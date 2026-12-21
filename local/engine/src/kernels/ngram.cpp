@@ -8,6 +8,7 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/rdna23_opt.hpp"
+#include "ple_rowscale.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cerrno>
@@ -311,6 +312,62 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    std::unique_ptr<RowScaleShard[]> shards;
+    bool mapped() const { return data || shards; }
+
+    void decode_mapped(uint32_t id, float* dst) const {
+        if (!shards) {
+            decode(data + size_t(id) * rb, dst);
+            return;
+        }
+        const auto& shard = shards[id / RowScaleShard::rows];
+        const uint32_t index = id % RowScaleShard::rows;
+        float row_scale;
+        std::memcpy(&row_scale, shard.scale(index), sizeof row_scale);
+        fp8_e4m3_dequant_row(shard.data(index), row_scale, dst);
+        // Native rows are FP8 -> FP32 product -> BF16 (nearest, ties to even).
+        // Widen exactly for the existing CUDA/Metal float embedding interface.
+        for (int j = 0; j < PLE_HEAD_DIM; ++j) {
+            uint32_t bits;
+            std::memcpy(&bits, dst + j, sizeof bits);
+            bits += 0x7fffu + ((bits >> 16) & 1u);
+            bits &= 0xffff0000u;
+            std::memcpy(dst + j, &bits, sizeof bits);
+        }
+    }
+
+    template<size_t Capacity>
+    void hint(const uint32_t* ids, size_t count) const {
+        if (!mapped() || !g_ple_prefetch || locked || faulted) return;
+#if defined(_WIN32)
+        WIN32_MEMORY_RANGE_ENTRY ranges[Capacity * 2];
+        ULONG_PTR used = 0;
+        auto add = [&](const uint8_t* ptr, size_t len) {
+            ranges[used++] = {const_cast<uint8_t*>(ptr), len};
+        };
+#else
+        const auto page = uintptr_t(sysconf(_SC_PAGESIZE));
+        auto add = [&](const uint8_t* ptr, size_t len) {
+            const auto start = uintptr_t(ptr) & ~(page - 1);
+            madvise(reinterpret_cast<void*>(start), uintptr_t(ptr) - start + len, MADV_WILLNEED);
+        };
+#endif
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t id = ids[i];
+            if (id >= n_rows) continue;
+            if (shards) {
+                const auto& shard = shards[id / RowScaleShard::rows];
+                const uint32_t index = id % RowScaleShard::rows;
+                add(shard.data(index), RowScaleShard::dim);
+                add(shard.scale(index), sizeof(float));
+            } else {
+                add(data + size_t(id) * rb, rb);
+            }
+        }
+#if defined(_WIN32)
+        if (used) (void) PrefetchVirtualMemory(GetCurrentProcess(), used, ranges, 0);
+#endif
+    }
     // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
@@ -371,6 +428,26 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
 
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
     close();
+    if (!io.rowscale_dir.empty()) {
+        if (PLE_HEAD_DIM != RowScaleShard::dim || io.mode != PleIo::Mmap || io.lock) {
+            err = "FP8 row-scale PLE requires Flash-Next with --ple-io mmap";
+            return false;
+        }
+        auto maps = std::make_unique<RowScaleShard[]>(RowScaleShard::count);
+        const auto dir = std::filesystem::u8path(io.rowscale_dir);
+        for (uint32_t i = 0; i < RowScaleShard::count; ++i) {
+            const auto name = "shard_" + std::to_string(i) + ".safetensors";
+            if (!maps[i].open(dir / name)) {
+                err = "Cannot map FP8 row-scale PLE or invalid tensor layout: " + name;
+                return false;
+            }
+        }
+        impl_->shards = std::move(maps);
+        impl_->fmt = &ple_format_info(PleFormat::F8_E4M3);
+        impl_->rb = RowScaleShard::dim + sizeof(float);
+        impl_->n_rows = uint64_t(RowScaleShard::count) * RowScaleShard::rows;
+        return true;
+    }
     try {
         impl_->file = new GgufFile(gguf_path);
     } catch (const std::exception& e) {
@@ -575,17 +652,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+    impl_->hint<PLE_N_HEADS>(rows16, PLE_N_HEADS);
 #endif
 }
 
@@ -608,6 +675,7 @@ void PleTable::close() {
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
+    impl_->shards.reset();
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
@@ -615,7 +683,7 @@ void PleTable::close() {
     impl_->bytes_read = 0;
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
+bool PleTable::is_open() const { return impl_->mapped() || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
@@ -624,7 +692,7 @@ bool PleTable::unlock() {
     impl_->locked = false;
     return true;
 }
-const char* PleTable::format() const { return impl_->fmt->name; }
+const char* PleTable::format() const { return impl_->shards ? "fp8_e4m3_rowscale" : impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
@@ -645,11 +713,11 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         impl_->bytes_read += impl_->rb;
         return;
     }
-    if (impl_->data == nullptr || row >= impl_->n_rows) {
+    if (!impl_->mapped() || row >= impl_->n_rows) {
         std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
         return;
     }
-    impl_->decode(impl_->data + (size_t) row * impl_->rb, out160);
+    impl_->decode_mapped(row, out160);
     impl_->bytes_read += impl_->rb;
 }
 
@@ -664,17 +732,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+    impl_->hint<PLE_N_HEADS>(rows16, PLE_N_HEADS);
 #endif
     impl_->pending = true;
     return true;
@@ -823,40 +881,19 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // is what the stall watchdog stops.  Ask the OS for the next window's pages in one go (PrefetchVirtualMemory /
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
-    auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
-#if defined(_WIN32)
-        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
-            ranges[k].NumberOfBytes = impl_->rb;
-            ++k;
-        }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
-#else
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
-#endif
-    };
+    auto hint = [&](size_t a, size_t b) { impl_->hint<kWin>(rows + a, b - a); };
     // Parallelize large in-memory/mmap prompt batches (n >= 2048 rows = >= 128 tokens) across up to 8 CPU threads:
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
     // decoded floats are bit-for-bit identical to the serial loop while eliminating the ~40 ms single-thread FP8/BF16
     // PLE dequant stall on NVFP4 and non-IQ4_NL tables.
     const unsigned max_thr = std::thread::hardware_concurrency();
-    const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    const unsigned n_thr = (impl_->mapped() && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
         // Only a LOCKED table is sure to be in RAM. One touched at open but not locked (RLIMIT_MEMLOCK too small) is
         // reclaimable, and on a unified-memory box the expert fill right after open evicts most of it: skipping the
         // WILLNEED hints then turns every row into a synchronous major fault (Strix Halo: 1.6-8 GB of faults per
         // prompt for the first minutes after a start, 16K prompt 14.2 s vs 9.3 s). Keep the hinted path for it.
         const bool in_ram = impl_->locked;
-        const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
         const auto decode_fn = [&](uint32_t row, float* dst) {
@@ -864,7 +901,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
                 return false;
             }
-            impl_->decode(data + (size_t) row * rb, dst);
+            impl_->decode_mapped(row, dst);
             return true;
         };
         std::atomic<uint64_t> valid_rows{0};
@@ -1147,18 +1184,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+    impl_->hint<PLE_N_HEADS>(rows16, PLE_N_HEADS);
 #endif
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs

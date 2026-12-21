@@ -1010,6 +1010,7 @@ struct Options {
     /// from the manifest.  If Python agrees with the engine on the same `R`, the head is right and the layers
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
+    std::string ple_rowscale;          // optional verified directory replacing only the GGUF lookup rows
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
@@ -4389,6 +4390,11 @@ int main(int argc, char** argv) {
         else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
+        else if (a == "--ple-rowscale") {
+            if (!o.ple_rowscale.empty()) { std::fprintf(stderr, "duplicate --ple-rowscale\n"); return 2; }
+            o.ple_rowscale = next("--ple-rowscale");
+            if (o.ple_rowscale.empty()) { std::fprintf(stderr, "empty --ple-rowscale\n"); return 2; }
+        }
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
@@ -6021,6 +6027,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
         return 2;
     }
+    if (!o.ple_rowscale.empty() && (o.no_ple || o.native_preset.empty() || o.ple_gguf.empty() ||
+        std::strcmp(strata::core::kGeometryName, "flash_next") || o.ple_io != "mmap")) {
+        std::fprintf(stderr, "--ple-rowscale requires a Flash-Next base, --ple-gguf and --ple-io mmap\n");
+        return 2;
+    }
     if (o.no_ple && !o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --no-ple and --ple-gguf are mutually exclusive\n");
         return 2;
@@ -7366,6 +7377,16 @@ int main(int argc, char** argv) {
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        if (!o.ple_rowscale.empty()) {
+            const auto trained = strata::kernels::ple_artifact_consts();
+            if (!std::equal(std::begin(trained.mult), std::end(trained.mult), ple_consts_run.mult) ||
+                !std::equal(std::begin(trained.vocab), std::end(trained.vocab), ple_consts_run.vocab) ||
+                !std::equal(std::begin(trained.offset), std::end(trained.offset), ple_consts_run.offset)) {
+                std::fprintf(stderr, "QWEN-EXO: incompatible n-gram hash for external PLE\n");
+                return 1;
+            }
+            pio.rowscale_dir = o.ple_rowscale;
+        }
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -9206,8 +9227,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: the PLE run is not ready after construction\n");
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: PLE on, table %llu rows of %s\n",
-                         (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
+            std::fprintf(stderr, "strata generate: PLE on, table %llu rows of %s (%s)\n",
+                         (unsigned long long) ple_table.rows(),
+                         o.ple_rowscale.empty() ? o.ple_gguf.c_str() : o.ple_rowscale.c_str(), ple_table.format());
         }
     }
     mem_mark("the session (KV, GDN state, PLE history)");
@@ -17026,6 +17048,12 @@ int main(int argc, char** argv) {
                 in.mtp = o.mtp;
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
+                if (!o.ple_rowscale.empty()) {
+                    for (int i = 0; i < 128; ++i) {
+                        const auto name = "shard_" + std::to_string(i) + ".safetensors";
+                        files.push_back({"PLE row-scale " + name, o.ple_rowscale + "/" + name});
+                    }
+                }
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
                 if (!o.pack.empty()) {
                     for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});

@@ -116,6 +116,26 @@ python3 scripts/qwen_exo/launch_local.py "${local_args[@]}"
 
 On CUDA, `--kv-resident 8192` keeps the full KV cache in host RAM and 8,192 positions on the GPU. Metal manages unified memory. Omit CUDA's KV, CPU worker, PCIe and adapter-cache flags on Mac.
 
+#### Optional: trained PLE with per-row FP8 scales
+
+The default is the PLE in the second GGUF. For a separately trained table, keep both original GGUF shards and the selected `.qxl`. Allow another 52.48 GB for this directory:
+
+```text
+DuckGPT-9218-PLE-FP8/
+  native-ple.portable.json
+  table/
+    shard_0.safetensors
+    ...
+    shard_127.safetensors
+```
+
+Extend the argument array above before running the preparation and launch commands:
+
+- PowerShell: `$localArgs += @("--ple-dir", "D:/models/DuckGPT-9218-PLE-FP8")`
+- Bash / Zsh: `local_args+=(--ple-dir "$HOME/models/DuckGPT-9218-PLE-FP8")`
+
+`--plan-only` checks the manifest and tensor headers. Preparation and startup verify every SHA-256 and row scale and reject invalid packages. The original `native-ple.json` is also accepted; shards always come from the local `table/` directory. The engine maps the shards on demand without creating a converted copy. Look for `fp8_e4m3_rowscale` in `ple.source`. Omit `--ple-dir` to revert to the GGUF. MTP and LoRA are independent of this option.
+
 ### 5. Connect clients
 
 Open [Chat](http://127.0.0.1:30000/) or [Monitor](http://127.0.0.1:30000/#monitor). Configure Pi or OMP with `openai-responses`, base URL `http://127.0.0.1:30000/v1`, model `cyberduck-mini`, context `262144` and a suggested output limit of `32768`. Reasoning levels: `none`, `low`, `medium`, `xhigh`.

@@ -179,6 +179,8 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    // Verified external Flash-Next Safetensors directory. Empty uses the GGUF table.
+    std::string rowscale_dir;
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every
