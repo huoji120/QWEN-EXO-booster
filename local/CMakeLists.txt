@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.24)
+project(qwen_exo_local LANGUAGES CXX)
+
+# The public build always uses the in-tree Flash-Next engine, never a second checkout.
+set(STRATA_GEOMETRY flash_next CACHE STRING "Local model shape" FORCE)
+set(STRATA_BUILD_TESTS OFF CACHE BOOL "Build only the local runtime" FORCE)
+set(STRATA_BUILD_INKLING OFF CACHE BOOL "" FORCE)
+set(STRATA_BUILD_INKLING2 OFF CACHE BOOL "" FORCE)
+if(APPLE)
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version")
+  add_subdirectory(engine/metal EXCLUDE_FROM_ALL)
+  set(qexo_backend metal)
+else()
+  set(STRATA_ENABLE_CUDA ON CACHE BOOL "" FORCE)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES native CACHE STRING "Target NVIDIA architecture")
+  endif()
+  add_subdirectory(engine EXCLUDE_FROM_ALL)
+  set(qexo_backend cuda)
+endif()
+set_target_properties(strata PROPERTIES OUTPUT_NAME qwen-exo-local
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<0:>")
+add_custom_target(qwen-exo-local ALL DEPENDS strata)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/bin/BUILD.json"
+  CONTENT "{\"backend\":\"${qexo_backend}\",\"architecture\":\"flash_next\",\"cuda_compiler\":\"${CMAKE_CUDA_COMPILER}\"}\n")

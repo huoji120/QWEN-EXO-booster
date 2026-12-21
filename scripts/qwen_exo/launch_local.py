@@ -1,7 +1,7 @@
 """Serve Flash-Next IQ3_S locally, optionally with a separately bound native v7 LoRA.
 
-Use the matching adapter engine with --lora, or stock Strata for a merged GGUF.
-No downloads, SGLang, or remote configuration.
+Use --lora for a separate QXL, omit it for an already merged base.
+The native engine, pack tools and HTTP server are built into this checkout.
 """
 from __future__ import annotations
 
@@ -17,23 +17,29 @@ import sys
 import tempfile
 import uuid
 
-# Direct script entry; keep --plan-only read-only, including in the Strata checkout.
+# Keep --plan-only read-only, including in the local runtime.
 sys.dont_write_bytecode = True
 from local_iq3s_pack import GIB, ModelFiles, Pack, expert_profile, inspect_model
 from local_lora import Adapter, DENSE_ELEMENTS, base_hashes
+from local_draft import METAL_GGUF, draft_args
 
 REPO = Path(__file__).resolve().parents[2]
+LOCAL = REPO / 'local'
+ENGINE = LOCAL / 'build/bin' / ('qwen-exo-local.exe' if sys.platform == 'win32' else 'qwen-exo-local')
 
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument('--model-path', required=True, type=Path, help='Local IQ3_S GGUF (first shard)')
+    ap.add_argument('--model-name', help='Public model ID and persona name (internal API default: duckgpt)')
     ap.add_argument('--lora', type=Path, help='QEXOLR01 v7 adapter; requires its exact unmerged IQ3_S base')
+    ap.add_argument('--drafting', choices=('off', 'mtp', 'dflash2'), default='off',
+                    help='Use MTP on Metal/CUDA or DFlash2 on CUDA. With --prepare-only, fetch and verify its weights')
+    ap.add_argument('--lora-cache-mib', type=int, help='CUDA memory for the hottest routed adapter rows (0: mapped only)')
+    ap.add_argument('--pool-workers', type=int, help='CUDA CPU expert workers (omit for engine default)')
+    ap.add_argument('--pcie-frac', type=float, help='GPU share of expert misses, 0..1 (omit for adaptive)')
     ap.add_argument('--hash-base', action='store_true', help='With --plan-only, hash all GGUFs for adapter publication')
-    ap.add_argument('--strata-root', type=Path, default=os.getenv('STRATA_ROOT', str(REPO.parent / 'Strata')),
-                    help='Local Strata source checkout; defaults to STRATA_ROOT or sibling Strata')
-    ap.add_argument('--engine-path', type=Path, help='Local Strata flash_next executable; required to serve')
-    ap.add_argument('--cache-dir', type=Path, help='Private pack cache on a local SSD, outside both repos')
+    ap.add_argument('--cache-dir', type=Path, help='Private pack cache on a local SSD outside the repository')
     ap.add_argument('--expert-profile', type=Path, help='Optional full Basalt v1 or Strata STRP expert ranking')
     ap.add_argument('--low-resource', action='store_true',
                     help='Prefer SSD streaming, smaller prompt buffers and 8K default context')
@@ -151,7 +157,7 @@ def _host_budget(memory) -> tuple[int, int]:
 
 
 def _kv_plan(opts, ctx: int, metal: bool, available: int, small_card: bool) -> dict:
-    """One slot, 48 physical layers, no MTP or Loop. No host-side KV overcommit."""
+    """One target slot, 48 physical layers. No host-side KV overcommit."""
     requested = opts.kv_resident
     force = opts.kv_offload == 'on' or requested is not None
     if metal:
@@ -199,10 +205,9 @@ def runtime_options(opts, model: ModelFiles, pack: Pack, memory, gpu_bytes: int 
     args = ['--pack', str(pack.folder), '--native', str(pack.native), '--ple-gguf', str(pack.ple)]
     if model.repack:
         args.extend(['--native-dense-gguf', str(pack.native)])
-    # IQ packs require a verify window even without a draft model. No external
-    # drafter: its tokenizer or training base may not match the user's merge.
+    # The Metal backend selects a window after choosing resident or SSD mode.
     args += ['--expert-profile', str(pack.folder / 'expert-profile.bin'),
-             '--expert-cache', '64' if pack.metal else 'auto', '--spec', '2',
+             '--expert-cache', '64' if pack.metal else 'auto',
              '--max-context', str(ctx), '--ple-io', 'direct',
              '--ple-row-cache', '131072' if tight or small else '1048576',
              '--prompt-cache', '1' if tight or small else '2']
@@ -222,15 +227,30 @@ def runtime_options(opts, model: ModelFiles, pack: Pack, memory, gpu_bytes: int 
         from strata_control import mac_fit
         if opts.ram_budget_gib is not None:
             raise ValueError('--ram-budget-gib is for discrete GPUs; Metal owns one shared working set')
-        # The native arena uses the lesser of Metal's working set and available
-        # unified memory. An explicit STRATA_METAL_ARENA_GB would bypass that cap.
-        working = model.trunk_bytes + 12 * GIB
+        # mac_fit includes the draft weights and a normal 32K KV cache in
+        # its 12 GiB headroom. Charge long-context growth separately: each
+        # QSA layer keeps int8 K/V, two sets of float scales and pooled keys.
+        mtp = opts.drafting == 'mtp'
+        adapter_bytes = adapter.routed_bytes + 4 * DENSE_ELEMENTS if adapter else 0
+        layers = 12 + int(mtp)
+        def kv_bytes(tokens: int) -> int:
+            cells = max(4096, (tokens + 64) // 4 * 4 + 64)
+            return layers * (cells * (2 * 2 * 256 + 2 * 2 * 2 * 4) + (cells // 4 + 2) * 128 * 4)
+
+        kv_extra = max(0, kv_bytes(ctx) - kv_bytes(mac_fit.TESTED_CONTEXT))
+        working = model.trunk_bytes + round(mac_fit.OVERHEAD_GB * 1e9) + adapter_bytes + kv_extra
+        budget = min(memory.available, int(mac_fit.gpu_budget_gb(memory.total / GIB) * 1e9))
+        kv.update(kv_and_index_bytes=kv_bytes(ctx), long_context_extra_bytes=kv_extra,
+                  trunk_bytes=model.trunk_bytes, adapter_bytes=adapter_bytes,
+                  estimated_resident_bytes=working, resident_budget_bytes=budget)
+        stream = tight or small or working > budget
         if adapter:
-            working += adapter.routed_bytes + 4 * DENSE_ELEMENTS
             env.update(STRATA_METAL_F16='0', STRATA_KQP_METAL='0')
-        stream = (tight or small or working > memory.available
-                  or working > mac_fit.gpu_budget_gb(memory.total / GIB) * 1e9)
-        args += ['--prefill', 'auto', '--mmap-experts']
+        if mtp:
+            rt = Path(opts.draft_args[opts.draft_args.index('--mtp') + 1])
+            env.update(STRATA_METAL_MTP_GGUF=str(rt / METAL_GGUF),
+                       STRATA_METAL_DRAFT_VOCAB=str(rt / 'draft_vocab.bin'))
+        args += ['--prefill', 'auto', '--mmap-experts', *mac_fit.spec_args('IQ3_S', stream, mtp)]
         if stream:
             if not adapter:
                 args += ['--suffix-draft', '0']
@@ -243,15 +263,20 @@ def runtime_options(opts, model: ModelFiles, pack: Pack, memory, gpu_bytes: int 
     else:
         # Reserve host room for other programs, the native runtime and the
         # pinned KV history. The engine independently caps against free VRAM.
+        args += ['--spec', {'off': '2', 'mtp': '4', 'dflash2': '6'}[opts.drafting]]
         host -= kv['reserve_bytes']
         args += ['--kv', 'int8', '--kv-resident', str(kv['window']),
                  '--ram-keep-gib', str(reserve // GIB)]
-        # The adapter uses the verifier for both prompt and decode. Reserve
-        # only the small minimum prompt workspace required by the IQ runtime.
+        # QXL uses the staged grouped path below the stream-all threshold. Size
+        # against the available cache loan, including the Host KV workspace.
         chunk = 'auto:1024' if tight else 'auto:4096' if low_vram or small else 'auto'
-        args += ['--prefill', '256' if adapter else chunk]
         if adapter:
-            env.update(STRATA_EXPERT_NIBBLE='0', STRATA_DEC_BATCH='1', STRATA_KQP_CUDA='0')
+            # auto:N has a minimum ceiling of 8192, even for N=1024.
+            chunk = '1024' if tight else 'auto:8192'
+        args += ['--prefill', chunk]
+        if adapter:
+            env.update(STRATA_EXPERT_NIBBLE='0', STRATA_DEC_BATCH='1', STRATA_KQP_CUDA='0',
+                       STRATA_EXPERT_I8='1')
         budget = opts.ram_budget_gib
         if budget is not None and budget < 0:
             raise ValueError('--ram-budget-gib must be nonnegative')
@@ -289,7 +314,17 @@ def runtime_options(opts, model: ModelFiles, pack: Pack, memory, gpu_bytes: int 
         if tight or small:
             args += ['--vram-reserve-mib', '768']
     if adapter:
-        args += ['--short-read', str(ctx)]
+        # Metal still applies the routed adapter in the verifier only.
+        args += ['--short-read', str(ctx) if pack.metal else '64']
+    if not pack.metal:
+        if opts.pool_workers is not None:
+            args += ['--pool-workers', str(opts.pool_workers)]
+        if opts.pcie_frac is not None:
+            args += ['--pcie-frac', str(opts.pcie_frac)]
+        if adapter:
+            default = 0 if tight or small or low_vram else 256
+            env['STRATA_QXL_CACHE_MIB'] = str(default if opts.lora_cache_mib is None else opts.lora_cache_mib)
+    args += opts.draft_args
     return args, env, mode, kv
 
 
@@ -301,43 +336,17 @@ def engine_env() -> dict[str, str]:
     return env
 
 
-def cmake_backend(folder: Path) -> str | None:
-    # Direct single-config and Visual Studio builds may not have BUILD.json.
-    if folder.name.lower() in ('release', 'relwithdebinfo', 'debug', 'minsizerel'):
-        folder = folder.parent
-    cache = folder / 'CMakeCache.txt'
-    if not cache.is_file():
-        return None
-    fields = {}
-    for line in cache.read_text(encoding='utf-8', errors='replace').splitlines():
-        if '=' in line and not line.startswith(('#', '//')):
-            key, value = line.split('=', 1)
-            fields[key.split(':', 1)[0]] = value
-    if fields.get('CMAKE_PROJECT_NAME') == 'strata_metal':
-        return 'metal'
-    enabled = {k for k, v in fields.items() if v.upper() in ('TRUE', '1', 'YES', 'ON')}
-    if (fields.get('CMAKE_PROJECT_NAME') == 'strata' and 'STRATA_ENABLE_CUDA' in enabled
-            and not enabled.intersection({'STRATA_ENABLE_HIP', 'STRATA_HIP_GFX906', 'STRATA_ENABLE_SYCL'})):
-        return 'cuda'
-    return None
-
-
 def check_engine(exe: Path, kind: str, model: ModelFiles, env: dict[str, str], *, lora=False) -> list[str]:
-    from strata_control import engine_component, local_engine
-    if not exe.is_file() or exe.name.lower() != ('strata.exe' if sys.platform == 'win32' else 'strata'):
-        raise ValueError('--engine-path must name the native Strata executable, not a setup/CLI wrapper')
-    component = exe.parent / engine_component.MANIFEST
     build = exe.parent / 'BUILD.json'
-    if component.is_file():
-        from strata_control.targets import host_platform
-        info = engine_component.read_manifest(exe.parent)
-        if info.platform != host_platform() or info.backend != kind or not info.exe.samefile(exe):
-            raise ValueError(f'Expected the {kind} Strata engine component')
-    else:
-        declared = local_engine.backend_of(json.loads(build.read_text(encoding='utf-8-sig'))) if build.is_file() else None
-        if (declared or cmake_backend(exe.parent)) != kind:
-            raise ValueError(f'Expected a {kind} engine with engine-component.json, BUILD.json or its CMake build directory')
-    libs = engine_component.package_lib_dirs(exe.parent)
+    if not exe.is_file() or not build.is_file():
+        raise ValueError('Build the local engine with python scripts/qwen_exo/build_local.py first')
+    info = json.loads(build.read_text(encoding='utf-8'))
+    if info.get('backend') != kind or info.get('architecture') != 'flash_next':
+        raise ValueError(f'Rebuild the local runtime for {kind} Flash-Next')
+    libs = [str(exe.parent)]
+    if sys.platform == 'win32':
+        # Prefer the same runtime as the compiler, even if another CUDA version is on PATH.
+        libs.append(str(Path(info['cuda_compiler']).parent))
     key = {'win32': 'PATH', 'linux': 'LD_LIBRARY_PATH', 'darwin': 'DYLD_LIBRARY_PATH'}[sys.platform]
     env[key] = os.pathsep.join([*libs, *([env[key]] if env.get(key) else [])])
 
@@ -345,13 +354,13 @@ def check_engine(exe: Path, kind: str, model: ModelFiles, env: dict[str, str], *
         result = subprocess.run([str(exe), *flags], cwd=exe.parent, env=env, capture_output=True,
                                 timeout=30, text=True, errors='replace')
         if result.returncode:
-            raise ValueError(f'Strata rejected {flags}: {result.stderr.strip() or result.stdout.strip()}')
+            raise ValueError(f'Local engine rejected {flags} (exit {result.returncode}): {result.stderr.strip() or result.stdout.strip()}')
         return result.stdout.strip()
 
     if lora and query('--qexo-lora-version') != 'QEXOLR01':
         raise ValueError('The selected engine cannot load standalone QEXOLR01 adapters')
     if query('--geometry') != 'flash_next':
-        raise ValueError('Expected a Strata engine built for flash_next')
+        raise ValueError('Expected a local engine built for flash_next')
     for gu, down in model.formats:
         if query('--expert-support', f'{gu},{down},2560,640') != 'supported':
             raise ValueError(f'Engine lacks expert kernels for {gu}/{down}')
@@ -361,22 +370,23 @@ def check_engine(exe: Path, kind: str, model: ModelFiles, env: dict[str, str], *
 def main() -> int:
     opts = parser().parse_args()
     kind = backend()
+    if opts.model_name is not None and not (opts.model_name and all(
+            c.isascii() and (c.isalnum() or c in '._-/') for c in opts.model_name)):
+        raise ValueError('--model-name must use ASCII letters, numbers, dot, underscore, slash or hyphen')
     if not 1 <= opts.port <= 65535:
         raise ValueError('Port must be in 1..65535')
     if opts.hash_base and not opts.plan_only:
         raise ValueError('--hash-base requires --plan-only')
     serving = not (opts.prepare_only or opts.plan_only)
-    if serving and not opts.engine_path:
-        raise ValueError('Serving needs --engine-path; use --plan-only to inspect a model')
-    root = opts.strata_root.expanduser().resolve(strict=True)
+    root = LOCAL
     terminal = root / 'terminal'
     server = terminal / 'serve/server.py'
     for path in (server, terminal / 'tools/iq_pack.py', terminal / 'strata_control/mac_fit.py'):
         if not path.is_file():
-            raise ValueError(f'Missing Strata source file: {path}')
+            raise ValueError(f'Missing local runtime file: {path}')
     cache = (opts.cache_dir or default_cache()).expanduser().resolve()
-    if cache.is_relative_to(REPO) or cache.is_relative_to(root):
-        raise ValueError('Keep the pack cache outside the source checkouts')
+    if cache.is_relative_to(REPO):
+        raise ValueError('Keep the pack cache outside the source checkout')
     sys.path[:0] = [str(terminal), str(terminal / 'tools')]
     import psutil
     use_adapter = opts.lora is not None or opts.hash_base
@@ -390,11 +400,23 @@ def main() -> int:
     seed = opts.expert_profile or (terminal / 'data/expert-profile.bin')
     pack = Pack.plan(model, root, cache, seed.expanduser(), kind == 'metal', opts.contiguous_experts)
     env = engine_env()
+    if pack.metal and (opts.lora_cache_mib is not None or
+                       opts.pool_workers is not None or opts.pcie_frac is not None):
+        raise ValueError('Adapter cache and CPU/PCIe controls require CUDA')
+    if opts.lora_cache_mib is not None and (not adapter or not 0 <= opts.lora_cache_mib <= 4800):
+        raise ValueError('--lora-cache-mib requires a QXL adapter and 0..4800 MiB')
+    if opts.pool_workers is not None and not 1 <= opts.pool_workers <= (os.cpu_count() or 1):
+        raise ValueError('--pool-workers must be between 1 and the number of logical processors')
+    if opts.pcie_frac is not None and not 0 <= opts.pcie_frac <= 1:
+        raise ValueError('--pcie-frac must be between 0 and 1')
+    # Preparing a draft must not create the pack directory before Pack.prepare
+    # has atomically installed the base and its receipt.
+    opts.draft_args = draft_args(pack.folder, opts.drafting, prepare=False, plan=not serving, metal=pack.metal)
     vram = None
     if serving:
         if not pack.metal:
             env['CUDA_VISIBLE_DEVICES'], vram = cuda_device()
-        exe = opts.engine_path.expanduser().resolve(strict=True)
+        exe = ENGINE
         libs = check_engine(exe, kind, model, env, lora=adapter is not None)
     args, tuning, mode, kv = runtime_options(opts, model, pack, psutil.virtual_memory(), vram, adapter)
     if pack.metal and pack.contiguous and mode == 'metal-auto':
@@ -407,7 +429,7 @@ def main() -> int:
                           'verification': 'header only' if opts.plan_only else 'adapter and all base shards',
                           'dense_bytes': 4 * DENSE_ELEMENTS, 'routed_bytes': adapter.routed_bytes,
                           'routed_dtype': 'bf16' if adapter.width == 2 else 'fp32',
-                          'prompt': 'verifier windows'},
+                          'prompt': 'verifier windows' if pack.metal else 'grouped prefill + short verifier windows'},
                       'kv_plan': kv, 'args': args, 'engine_env': tuning}, indent=2), flush=True)
     if opts.plan_only:
         return 0
@@ -415,6 +437,7 @@ def main() -> int:
     if adapter:
         adapter.check_files(model)
     if opts.prepare_only:
+        draft_args(pack.folder, opts.drafting, prepare=True, plan=False, metal=pack.metal)
         return 0
     # Packing can take minutes. Replan against current RAM before starting,
     # keeping the chosen context and the adapter's host reservation.
@@ -428,12 +451,20 @@ def main() -> int:
               file=sys.stderr, flush=True)
     config = {'exe': str(exe), 'args': args, 'backend': kind, 'env': tuning,
               'arch': 'qwen4exp', 'cwd': str(root / 'engine' if pack.metal else terminal),
-              'tokenizer': str(pack.folder / 'tokenizer'), 'model_name': 'duckgpt',
-              'drafting': 'off', 'mtp': False, 'parallel': 1, 'open_browser': False,
+              'tokenizer': str(pack.folder / 'tokenizer'), 'model_name': opts.model_name or 'duckgpt',
+              'system_prompt': (f'你是 {opts.model_name or "cyberduck-mini"}，基于 Qwen-Next-Flash 的人工智能助手，主要面向网络安全防御。'
+                                '你擅长安全加固、事件分析、风险评估和修复建议。根据用户的实际问题作答，'
+                                '区分已验证的事实和推测，不虚构工具执行结果。'),
+              'drafting': 'manual' if opts.drafting != 'off' else 'off', 'mtp': opts.drafting == 'mtp',
+               'parallel': 1, 'open_browser': False,
               'lib_dirs': libs, 'engine_ready_s': 1800, 'host': '127.0.0.1', 'port': opts.port}
     if not pack.metal:
         # Strata's fit_start preserves an explicit user window, including zero.
         config['user_args'] = ['--kv-resident', str(kv['window'])]
+        for flag in ('--spec', '--pool-workers', '--pcie-frac'):
+            if flag in args:
+                i = args.index(flag)
+                config['user_args'].extend(args[i:i + 2])
     with tempfile.TemporaryDirectory(prefix='qwen-exo-iq3s-') as tmp:
         profile = Path(tmp) / 'local.json'
         config['log'] = str(Path(tmp) / 'engine.log')

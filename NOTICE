@@ -1,3 +1,13 @@
+QWEN-EXO local Flash-Next inference
+
+The native runtime and local API in local/ include portions of Strata
+(https://github.com/Niko1221/Strata, 1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2),
+Copyright (c) 2026 Niko1221 and the Strata contributors, under the MIT license
+(see local/LICENSE). This project integrates the CUDA, CPU and Metal QEXOLR01
+projection paths, local model selection, and the build and launch entry points.
+Third-party components retain their accompanying licenses. No model weights
+are distributed with the runtime.
+
 QWEN-EXO-booster PRO6000 kernel adaptations
 
 Portions of the SM120 persistent MoE, grouped INT8 dense/HC, GDN output,
