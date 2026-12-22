@@ -159,6 +159,22 @@ int main() {
     check(auto_conversation_cache_mib(GiB(40), 2560) == 8192, "capped at 8 GiB");
     check(auto_conversation_cache_mib(GiB(1000), 0) == 8192, "a big server: still the cap");
     check(auto_conversation_cache_mib(GiB(40), 1000000) == 0, "a floor above the RAM: off, no underflow");
+    // LXCFS containers virtualize MemTotal to equal the cgroup limit (limit == mem_total):
+    // clean active_file + inactive_file must still be credited instead of falling back to inactive_file only.
+    {
+        const CacheCredit c{GiB(2), GiB(100)};
+        check(cache_credit_for_limit(c, GiB(115), GiB(115), false, GiB(1)) == GiB(99),
+              "LXCFS limit == MemTotal credits active+inactive clean cache");
+        check(cache_credit_for_limit(c, GiB(116), GiB(115), false, GiB(1)) == GiB(2),
+              "limit above MemTotal stays inactive-only");
+        check(cache_credit_for_limit(c, GiB(115), GiB(115), true, GiB(1)) == GiB(2),
+              "inactive_only still forces inactive-only under limit == MemTotal");
+        const std::string stat = "inactive_file 2147483648\nactive_file 105226698752\nfile_dirty 0\nfile_writeback 0\n";
+        const ArenaCgroupRoom r_eq = arena_cgroup_room(GiB(115), GiB(114), stat, GiB(115), false);
+        check(r_eq.applies && r_eq.room > GiB(90), "arena_cgroup_room applies when limit == MemTotal (LXCFS)");
+        const ArenaCgroupRoom r_gt = arena_cgroup_room(GiB(116), GiB(114), stat, GiB(115), false);
+        check(!r_gt.applies, "arena_cgroup_room skips limit > MemTotal");
+    }
     // Test the real provider without assuming any particular amount of free RAM.
     const auto available = available_host_bytes();
     check(!available || conversation_memory_admit(available, 0, 0), "provider returns bytes or unknown");

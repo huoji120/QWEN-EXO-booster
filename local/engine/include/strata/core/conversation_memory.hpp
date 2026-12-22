@@ -20,8 +20,8 @@ namespace strata::core {
 //     cgroup files cannot be read.  For a container whose real limit sits on a parent cgroup it cannot see.
 //
 // Usage is memory.current as the kernel reports it, less the group's clean file cache, which the kernel gives back at
-// memory.high or the limit before it kills anything (cache_credit_from_stat below).  Under a limit below MemTotal (a
-// container) every clean page on the evictable file lists counts (active_file + inactive_file) except this process's
+// memory.high or the limit before it kills anything (cache_credit_from_stat below).  Under a limit at or below MemTotal (a
+// container, including LXCFS) every clean page on the evictable file lists counts (active_file + inactive_file) except this process's
 // own resident file mappings (the PLE table, mapped model files, the libraries: the engine reads them, so planning their
 // RAM for something else would push them out); otherwise, and with STRATA_MEM_CREDIT_INACTIVE=1, only inactive_file
 // does, as before.  The lists are list state, not page types

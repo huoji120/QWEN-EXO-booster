@@ -75,14 +75,14 @@ bool mem_credit_inactive_only(const char* env_value) {
 
 uint64_t cache_credit_for_limit(const CacheCredit& credit, uint64_t limit, std::optional<uint64_t> mem_total, bool inactive_only,
                                 std::optional<uint64_t> own_mapped) {
-    if (inactive_only || !mem_total || limit >= *mem_total || !own_mapped) return credit.inactive;
+    if (inactive_only || !mem_total || limit > *mem_total || !own_mapped) return credit.inactive;
     return credit.lists > *own_mapped ? credit.lists - *own_mapped : 0;
 }
 
 ArenaCgroupRoom arena_cgroup_room(uint64_t limit, uint64_t current, const std::string& stat_text, std::optional<uint64_t> mem_total,
                                   bool inactive_only) {
     ArenaCgroupRoom r;
-    if (inactive_only || !mem_total || limit >= *mem_total) return r;
+    if (inactive_only || !mem_total || limit > *mem_total) return r;
     r.applies = true;
     uint64_t credit = cache_credit_from_stat(stat_text, current, false).lists;   // <= current
     credit -= std::min(credit / 2, limit / 64);
