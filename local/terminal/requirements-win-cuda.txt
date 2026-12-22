@@ -1,0 +1,4 @@
+-r requirements.txt
+# Official runtime DLLs for the Windows x64 release; no compiler or toolkit needed.
+nvidia-cuda-runtime-cu12==12.8.90; sys_platform == "win32"
+nvidia-cublas-cu12==12.8.5.5; sys_platform == "win32"

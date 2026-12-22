@@ -344,14 +344,33 @@ def engine_env() -> dict[str, str]:
 def check_engine(exe: Path, kind: str, model: ModelFiles, env: dict[str, str], *, lora=False) -> list[str]:
     build = exe.parent / 'BUILD.json'
     if not exe.is_file() or not build.is_file():
-        raise ValueError('Build the local engine with python scripts/qwen_exo/build_local.py first')
+        option = ' --prebuilt' if sys.platform == 'win32' else ''
+        raise ValueError(f'Install the local engine with python scripts/qwen_exo/build_local.py{option} first')
     info = json.loads(build.read_text(encoding='utf-8'))
     if info.get('backend') != kind or info.get('architecture') != 'flash_next':
         raise ValueError(f'Rebuild the local runtime for {kind} Flash-Next')
     libs = [str(exe.parent)]
     if sys.platform == 'win32':
-        # Prefer the same runtime as the compiler, even if another CUDA version is on PATH.
-        libs.append(str(Path(info['cuda_compiler']).parent))
+        if info.get('cuda_compiler'):
+            # Prefer the build toolkit over other CUDA versions on PATH.
+            libs.append(str(Path(info['cuda_compiler']).parent))
+        elif info.get('prebuilt') == 'windows-x64-cu128':
+            from importlib.metadata import PackageNotFoundError, distribution
+
+            for package, folder, dlls in (
+                ('nvidia-cuda-runtime-cu12', 'cuda_runtime', ('cudart64_12.dll',)),
+                ('nvidia-cublas-cu12', 'cublas', ('cublas64_12.dll', 'cublasLt64_12.dll')),
+            ):
+                try:
+                    dist = distribution(package)
+                except PackageNotFoundError:
+                    raise ValueError(f'Install {package} from local/terminal/requirements-win-cuda.txt') from None
+                directory = Path(dist.locate_file(f'nvidia/{folder}/bin'))
+                if not dist.version.startswith('12.8.') or not all((directory / lib).is_file() for lib in dlls):
+                    raise ValueError(f'Expected the Windows CUDA 12.8 runtime from {package} in {directory}')
+                libs.append(str(directory))
+        else:
+            raise ValueError(f'Unrecognized Windows runtime metadata: {build}')
     key = {'win32': 'PATH', 'linux': 'LD_LIBRARY_PATH', 'darwin': 'DYLD_LIBRARY_PATH'}[sys.platform]
     env[key] = os.pathsep.join([*libs, *([env[key]] if env.get(key) else [])])
 

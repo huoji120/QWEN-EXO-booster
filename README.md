@@ -86,18 +86,27 @@ modelscope download huoji120/cyberduck-mini-preview --local-dir . --include "Duc
 
 FP32 文件 SHA-256：`942a3f7d9a722777541e10e900b2843f3706f2ec19d9e713949c7016ba7c1ad0`。已有原生 v7 权重可用[导出工具](scripts/qwen_exo/export_local_lora.py)生成 `.qxl`。仅运行底座时删掉 `--lora` 和对应路径；只改模型名不会加载 LoRA。
 
-### 3. 编译 Local
+### 3. 安装 Local 引擎
 
-在仓库根目录使用 Python 3.11+、CMake 3.24+、Ninja 和 C++20 工具链。
+**Windows x64 免编译**：使用 64 位 Python 3.11+、支持 AVX2 的 CPU 和支持 CUDA 12.8 的 NVIDIA 驱动。在仓库根目录运行：
 
-**Windows / Linux**：CUDA 12.8+，Windows 安装 VS 2022 的“使用 C++ 的桌面开发”，Linux 使用与 CUDA 匹配的 GCC。
+```powershell
+python -m pip install -r local/terminal/requirements-win-cuda.txt
+python scripts/qwen_exo/build_local.py --prebuilt
+```
+
+第一条命令安装 Python 依赖和 NVIDIA 运行库，第二条从 [GitHub Release](https://github.com/huoji120/QWEN-EXO-booster/releases/tag/local-win64-cu128-eec21bf3a5) 下载并校验引擎。无需安装 Visual Studio、CMake 或 CUDA Toolkit。也可以先下载 ZIP，再把本地 ZIP 路径传给 `--prebuilt`。不会覆盖已有的本机编译版本。
+
+包内含 SM75、80、86、89、90、120 的原生内核。RTX 4080（SM89）已在 Windows 验证，其他 GPU 未实机验证。若 RTX 50 系在长输入下出现问题，建议使用 CUDA 13+ 从源码编译。
+
+**Windows / Linux 源码编译**：使用 Python 3.11+、CMake 3.24+、Ninja、CUDA 12.8+ 和 C++20 工具链。Windows 安装 VS 2022 的“使用 C++ 的桌面开发”，Linux 使用与 CUDA 匹配的 GCC。
 
 ```bash
 python -m pip install -r local/terminal/requirements.txt
 python scripts/qwen_exo/build_local.py
 ```
 
-**Mac**：安装 Xcode 命令行工具和 [metal-cpp](https://developer.apple.com/metal/cpp/)，把路径换成包含 `Metal/Metal.hpp` 的目录。
+**Mac 源码编译**：安装 Python 3.11+、CMake 3.24+、Ninja、Xcode 命令行工具和 [metal-cpp](https://developer.apple.com/metal/cpp/)，把路径换成包含 `Metal/Metal.hpp` 的目录。
 
 ```bash
 python3 -m pip install -r local/terminal/requirements.txt

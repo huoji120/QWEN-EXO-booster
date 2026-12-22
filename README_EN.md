@@ -86,18 +86,27 @@ Return to the code repository root to build and launch.
 
 FP32 file SHA-256: `942a3f7d9a722777541e10e900b2843f3706f2ec19d9e713949c7016ba7c1ad0`. Owners of a native v7 profile can [export a QXL](scripts/qwen_exo/export_local_lora.py). To use the base alone, omit `--lora` and its path. Changing the API model name alone does not load the adapter.
 
-### 3. Build Local
+### 3. Install the Local engine
 
-Run these commands from the repository root. Use Python 3.11+, CMake 3.24+, Ninja and a C++20 compiler.
+**Windows x64 prebuilt**: use 64-bit Python 3.11+, an AVX2 CPU and an NVIDIA driver compatible with CUDA 12.8. Run from the repository root:
 
-**Windows / Linux**: install CUDA 12.8+ and either VS 2022 with Desktop development with C++ or a CUDA-compatible GCC on Linux.
+```powershell
+python -m pip install -r local/terminal/requirements-win-cuda.txt
+python scripts/qwen_exo/build_local.py --prebuilt
+```
+
+The first command installs Python dependencies and NVIDIA runtime libraries. The second downloads and verifies the engine from [GitHub Releases](https://github.com/huoji120/QWEN-EXO-booster/releases/tag/local-win64-cu128-eec21bf3a5). No Visual Studio, CMake or CUDA Toolkit is required. For offline installation, pass the downloaded ZIP path to `--prebuilt`. Existing local builds are preserved.
+
+The package includes native kernels for SM75, 80, 86, 89, 90 and 120. Hardware verification covers the RTX 4080 (SM89) on Windows. If long prompts cause problems on RTX 50 series GPUs, build from source with CUDA 13+.
+
+**Windows / Linux source build**: install Python 3.11+, CMake 3.24+, Ninja, CUDA 12.8+ and a C++20 toolchain. Use VS 2022 with Desktop development with C++ on Windows or a CUDA-compatible GCC on Linux.
 
 ```bash
 python -m pip install -r local/terminal/requirements.txt
 python scripts/qwen_exo/build_local.py
 ```
 
-**Mac**: install the Xcode command line tools and [metal-cpp](https://developer.apple.com/metal/cpp/). Use the directory containing `Metal/Metal.hpp`.
+**Mac source build**: install Python 3.11+, CMake 3.24+, Ninja, the Xcode command line tools and [metal-cpp](https://developer.apple.com/metal/cpp/). Use the directory containing `Metal/Metal.hpp`.
 
 ```bash
 python3 -m pip install -r local/terminal/requirements.txt
