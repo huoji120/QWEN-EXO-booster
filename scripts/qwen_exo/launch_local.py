@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,15 @@ def default_cache() -> Path:
     return parent / 'QWEN-EXO' / 'local-iq3s'
 
 
+def _linux_cgroup_ram() -> tuple[int | None, int | None]:
+    """Read Linux cgroup v1/v2 memory limits with clean file cache credited."""
+    terminal = str(LOCAL / 'terminal')
+    if terminal not in sys.path:
+        sys.path.insert(0, terminal)
+    from strata_control import cgroup_memory
+    return cgroup_memory.ram_bytes()
+
+
 def _available_ram(memory) -> int:
     """Cap physical RAM by the Windows commit limit or the current Linux cgroup."""
     available = memory.available
@@ -133,30 +143,36 @@ def _available_ram(memory) -> int:
             raise ctypes.WinError()
         available = min(available, status.avail_commit)
     elif sys.platform == 'linux':
-        root = Path('/sys/fs/cgroup')
-        for line in Path('/proc/self/cgroup').read_text().splitlines():
-            if not line.startswith('0::'):
-                continue
-            group = (root / line[3:].lstrip('/')).resolve()
-            if not group.is_relative_to(root) or not group.is_dir():
-                group = root
-            while True:
-                limit = group / 'memory.max'
-                if limit.is_file():
-                    cap = limit.read_text().strip()
-                    if cap != 'max':
-                        current = int((group / 'memory.current').read_text())
-                        available = min(available, max(0, int(cap) - current))
-                if group == root:
-                    break
-                group = group.parent
+        _, cg_avail = _linux_cgroup_ram()
+        if cg_avail is not None:
+            available = min(available, cg_avail)
     return available
 
 
 def _host_budget(memory) -> tuple[int, int]:
     # Do not reserve an eighth of the physical host on a small cgroup.
-    reserve = max(6 * GIB, min(memory.total // 8, 12 * GIB))
+    total = memory.total
+    if sys.platform == 'linux':
+        cg_total, _ = _linux_cgroup_ram()
+        if cg_total is not None:
+            total = min(total, cg_total)
+    reserve = max(6 * GIB, min(total // 8, 12 * GIB))
     return reserve, _available_ram(memory) - reserve - 4 * GIB
+
+
+def _default_lora_cache_mib(gpu_bytes: int | None, model: ModelFiles, kv: dict, adapter: Adapter,
+                            *, tight: bool, small: bool, low_vram: bool) -> int:
+    """Size hot QXL LoRA VRAM cache; expand when high-VRAM GPUs hold all experts with headroom."""
+    if tight or small or low_vram:
+        return 0
+    if gpu_bytes is None:
+        return 256
+    base_vram = model.expert_bytes + model.dense_bytes + kv.get('gpu_kv_payload_bytes', 0) + 8 * GIB
+    spare_mib = (gpu_bytes - base_vram) >> 20
+    if spare_mib <= 256:
+        return 256
+    adapter_mib = math.ceil(adapter.routed_bytes / (1 << 20))
+    return min(4800, adapter_mib, spare_mib)
 
 
 def _kv_plan(opts, ctx: int, metal: bool, available: int, small_card: bool) -> dict:
@@ -327,7 +343,8 @@ def runtime_options(opts, model: ModelFiles, pack: Pack, memory, gpu_bytes: int 
         if opts.pcie_frac is not None:
             args += ['--pcie-frac', str(opts.pcie_frac)]
         if adapter:
-            default = 0 if tight or small or low_vram else 256
+            default = _default_lora_cache_mib(gpu_bytes, model, kv, adapter,
+                                              tight=tight, small=small, low_vram=low_vram)
             env['STRATA_QXL_CACHE_MIB'] = str(default if opts.lora_cache_mib is None else opts.lora_cache_mib)
     args += opts.draft_args
     return args, env, mode, kv
@@ -371,6 +388,10 @@ def check_engine(exe: Path, kind: str, model: ModelFiles, env: dict[str, str], *
                 libs.append(str(directory))
         else:
             raise ValueError(f'Unrecognized Windows runtime metadata: {build}')
+    elif sys.platform == 'linux' and info.get('cuda_compiler'):
+        cuda_lib = Path(info['cuda_compiler']).parents[1] / 'lib64'
+        if cuda_lib.is_dir():
+            libs.append(str(cuda_lib))
     key = {'win32': 'PATH', 'linux': 'LD_LIBRARY_PATH', 'darwin': 'DYLD_LIBRARY_PATH'}[sys.platform]
     env[key] = os.pathsep.join([*libs, *([env[key]] if env.get(key) else [])])
 
@@ -503,9 +524,29 @@ def main() -> int:
         profile = Path(tmp) / 'local.json'
         config['log'] = str(Path(tmp) / 'engine.log')
         profile.write_text(json.dumps(config, indent=2), encoding='utf-8')
-        return subprocess.call([sys.executable, str(server), '--engine', 'strata', '--config',
-                                str(profile), '--host', '127.0.0.1', '--port', str(opts.port),
-                                '--offline', '--max-queue', '1'], cwd=terminal, env=env)
+        proc = subprocess.Popen([sys.executable, str(server), '--engine', 'strata', '--config',
+                                 str(profile), '--host', '127.0.0.1', '--port', str(opts.port),
+                                 '--offline', '--max-queue', '1'], cwd=terminal, env=env)
+        def _forward(signum, _frame):
+            if proc.poll() is None:
+                proc.terminate()
+        prev_term = signal.signal(signal.SIGTERM, _forward) if hasattr(signal, 'SIGTERM') else None
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            if proc.poll() is None:
+                proc.terminate()
+            return proc.wait()
+        finally:
+            if prev_term is not None:
+                signal.signal(signal.SIGTERM, prev_term)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
 
 
 if __name__ == '__main__':

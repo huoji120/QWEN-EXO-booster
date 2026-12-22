@@ -86,12 +86,41 @@ def windows_env(env: dict[str, str]) -> tuple[dict[str, str], Path]:
     return result, Path(result['LOCALAPPDATA']) / 'QWEN-EXO/tools/cuda-12.8'
 
 
+
+def _cuda_version_key(path: Path) -> tuple[int, ...]:
+    suffix = path.name.removeprefix('cuda-')
+    parts = suffix.split('.')
+    if parts and all(part.isdigit() for part in parts):
+        return tuple(int(part) for part in parts)
+    return (0,)
+
+
+def _default_linux_cuda(env: dict[str, str], root: Path = Path('/usr/local')) -> Path | None:
+    """Locate an installed Linux CUDA toolkit when nvcc is not already on PATH."""
+    candidates: list[Path] = []
+    for var in ('CUDA_PATH', 'CUDA_HOME'):
+        raw = env.get(var)
+        if raw:
+            candidates.append(Path(raw))
+    if root.is_dir():
+        versioned = sorted(
+            (p for p in root.iterdir() if p.name.startswith('cuda-') and p.is_dir()),
+            key=_cuda_version_key,
+            reverse=True,
+        )
+        candidates.extend(versioned)
+        candidates.append(root / 'cuda')
+    for cand in candidates:
+        if (cand / 'bin/nvcc').is_file():
+            return cand
+    return None
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--prebuilt', nargs='?', const=True, type=Path, metavar='ZIP',
                     help='Install the pinned Windows x64 CUDA release, optionally from an offline ZIP')
     ap.add_argument('--cuda-root', type=Path, help='CUDA toolkit directory, e.g. v12.8')
-    ap.add_argument('--arch', default='native', help='CUDA architecture (89 for RTX 4080)')
+    ap.add_argument('--arch', default='native', help='CUDA architecture (e.g. 80 for A100, 89 for RTX 4080)')
     ap.add_argument('--metal-cpp', type=Path, help='Apple metal-cpp headers')
     ap.add_argument('--jobs', type=int, default=min(6, os.cpu_count() or 1))
     args = ap.parse_args()
@@ -117,6 +146,8 @@ def main():
             env, private = windows_env(env)
             if cuda is None and private.is_dir():
                 cuda = private
+        elif cuda is None and not shutil.which('nvcc', path=env.get('PATH', '')):
+            cuda = _default_linux_cuda(env)
         if cuda is not None:
             cuda = cuda.resolve(strict=True)
             env['CUDA_PATH'] = str(cuda)
