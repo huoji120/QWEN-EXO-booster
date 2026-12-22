@@ -791,10 +791,12 @@ class TestDFlashPriorityYield(CustomTestCase):
         req.set_extend_range(cached, cached + tail)
         return req
 
-    def _warm_prefill(self, scheduler, *, before_add=None):
+    def _warm_prefill(self, scheduler, *, before_add=None, mamba=False):
         # Keep real PrefillAdder construction, including held-owner/output/KV
         # reservations and a fresh adder on the denied-probe recursive pass.
-        scheduler.tree_cache.supports_mamba.return_value = False
+        scheduler.tree_cache.supports_mamba.return_value = mamba
+        if mamba:
+            scheduler.tree_cache.full_evictable_size.return_value = 0
         adders = []
 
         def make_adder(*args, **kwargs):
@@ -858,6 +860,66 @@ class TestDFlashPriorityYield(CustomTestCase):
                 sequences.append(sequence)
         self.assertEqual(*sequences)
 
+    def test_warm_probe_only_copies_admitted_prefix(self):
+        for algorithm in (SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.EAGLE):
+            scheduler, owner, _, _ = self._single_device_qwen4_scheduler(algorithm)
+            large = self._warm_request("long", tail=4200)
+            short = self._warm_request("short", tail=1119)
+            scheduler.waiting_queue = [large, short]
+            batch, _ = self._warm_prefill(scheduler, mamba=True)
+            self.assertEqual(batch.reqs, [short])
+            large.init_next_round_input.assert_called_once_with(scheduler.tree_cache, cow_mamba=False)
+            self.assertEqual(short.init_next_round_input.call_count, 2)
+            short.init_next_round_input.assert_called_with(scheduler.tree_cache)
+            self.assertIs(scheduler.chunked_req, owner)
+
+    def test_overlap_commits_only_the_completed_decode_boundary(self):
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            SchedulerBatchResultProcessor,
+        )
+        worker = object.__new__(SchedulerBatchResultProcessor)
+        req = SimpleNamespace(kv_committed_len=200192, mamba_next_track_idx=0,
+                              mamba_last_track_seqlen=199936, mamba_ping_pong_track_buffer=(5, 6))
+        batch = SimpleNamespace(spec_algorithm=SpeculativeAlgorithm.NONE,
+                                req_to_token_pool=SimpleNamespace(get_mamba_ping_pong_other_idx=lambda i: 1-i))
+        with patch('sglang.srt.managers.scheduler_components.batch_result_processor.get_server_args') as args:
+            args.return_value.mamba_track_interval = 256
+            args.return_value.enable_mamba_extra_buffer_lazy.return_value = False
+            for n, expected in ((200191, 0), (200192, 1), (200193, 1)):
+                req.kv_committed_len = max(n, 200192)
+                batch.seq_lens_cpu = torch.tensor([n])
+                worker._mamba_prefix_cache_update(req, batch, None, 0)
+                self.assertEqual(req.mamba_next_track_idx, expected)
+            self.assertEqual(req.mamba_last_track_seqlen, 200192)
+            batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
+            req.seqlen = 200451
+            self.assertEqual(worker._mamba_check_track_boundary(
+                req, batch, SimpleNamespace(num_correct_drafts_per_req_cpu=[3]), 0), (True, 200448))
+
+    def test_chunk_reuse_does_not_evict_other_mamba_prefixes(self):
+        from sglang.srt.mem_cache.allocation import alloc_req_slots
+        from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+        pool = object.__new__(HybridReqToTokenPool)
+        pool.enable_mamba_extra_buffer = True
+        pool.enable_mamba_extra_buffer_lazy = False
+        pool.mamba_ping_pong_track_buffer_size = 2
+        pool.mamba_allocator = MagicMock()
+        pool.mamba_allocator.schedulable_available_size.return_value = 2
+        pool.alloc = lambda reqs: list(range(len(reqs)))
+        tree = MagicMock()
+        tree.supports_mamba.return_value = True
+        owner = SimpleNamespace(mamba_pool_idx=0, mamba_ping_pong_track_buffer=(1, 2))
+        warm = SimpleNamespace(mamba_pool_idx=3, mamba_ping_pong_track_buffer=None)
+        alloc_req_slots(pool, [owner, warm], tree)
+        tree.evict.assert_not_called()
+        warm.mamba_pool_idx = None
+        alloc_req_slots(pool, [owner, warm], tree)
+        self.assertEqual(tree.evict.call_args.args[0].mamba_num, 1)
+        pool.enable_mamba_extra_buffer_lazy = True
+        tree.evict.reset_mock()
+        alloc_req_slots(pool, [owner, warm], tree)
+        tree.evict.assert_not_called()
+
     def test_none_and_eagle_warm_credit_reserves_owner_then_requires_progress(self):
         for algorithm in (SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.EAGLE):
             with self.subTest(algorithm=algorithm):
@@ -912,8 +974,28 @@ class TestDFlashPriorityYield(CustomTestCase):
                 self.assertEqual(allocator.alloc_group_begin.call_count, 2)
                 self.assertEqual(allocator.alloc_group_end.call_count, 2)
 
+    def test_warm_detour_can_complete_4k_with_a_1k_owner(self):
+        for algorithm in (SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.EAGLE):
+            for tail in (1025, 1119, 4096):
+                with self.subTest(algorithm=algorithm, tail=tail):
+                    scheduler, owner, _, _ = self._single_device_qwen4_scheduler(algorithm)
+                    scheduler.chunked_prefill_size = 1024
+                    scheduler.page_size = 64
+                    warm = self._warm_request("cached", tail=tail)
+                    scheduler.waiting_queue = [warm]
+                    batch, adders = self._warm_prefill(scheduler)
+                    self.assertEqual(batch.reqs, [warm])
+                    self.assertEqual(warm.extend_range.length, tail)
+                    self.assertIsNone(batch.chunked_req)
+                    self.assertIs(scheduler.chunked_req, owner)
+                    self.assertEqual(adders[0].parked_requests, (owner,))
+                    resumed, _ = self._warm_prefill(scheduler)
+                    self.assertEqual(resumed.reqs, [owner])
+                    self.assertEqual(owner.extend_range.length, 1024)
+                    self.assertEqual(owner.retraction_count, 0)
+
     def test_none_warm_probe_bound_and_complete_page_tail(self):
-        for tail, page_size in ((513, 1), (500, 192)):
+        for tail, page_size in ((4097, 1), (4096, 192)):
             with self.subTest(tail=tail, page_size=page_size):
                 scheduler, owner, _, _ = self._single_device_qwen4_scheduler(SpeculativeAlgorithm.NONE)
                 scheduler.page_size = page_size

@@ -108,6 +108,28 @@ def test_background_runs_without_useful_foreground_work():
     assert not policy.should_yield(foreground_waiting=False, foreground_decoding=False)
 
 
+def test_decode_service_clock_excludes_prefill_wait_and_bounds_fast_turns(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr("qwen_exo_booster.scheduler_fairness.time.monotonic", lambda: now[0])
+    policy = BackgroundPrefillFairness(decode_turns=2, service_seconds=0.2)
+    policy.record_prefill([request("owner")])
+    policy.record_decode()
+    now[0] = 30.0  # outstanding overlapped prefill
+    policy.decode_completed()
+    policy.record_decode()
+    now[0] += 0.15
+    policy.decode_completed()
+    assert not policy.should_yield_to_decode(decoding=False)
+    assert policy.should_yield_to_decode(decoding=True)
+    now[0] += 0.06
+    assert not policy.should_yield_to_decode(decoding=True)
+    policy.record_prefill([request("owner")])
+    for _ in range(6):
+        assert policy.should_yield_to_decode(decoding=True)
+        policy.record_decode()
+        policy.decode_completed()
+    assert not policy.should_yield_to_decode(decoding=True)
+
 def test_decode_quantum_preserves_prefill_progress_and_rearms_without_accumulating():
     policy = BackgroundPrefillFairness(decode_turns=3)
     assert not policy.should_yield_to_decode(decoding=True)

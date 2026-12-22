@@ -1566,6 +1566,8 @@ class ResponsesRequest(BaseModel):
     # Shallow server model_copy calls retain it; its source identities are
     # checked before reuse, and each create_responses lifecycle resets it.
     _responses_conversation: Any = PrivateAttr(default=None)
+    # Authorized, request-local replay lease. Never accepted from the wire.
+    _responses_parent_messages: Any = PrivateAttr(default=None)
 
     # SGLang sampling extras. ``None`` defers to ``--preferred-sampling-params``.
     frequency_penalty: float = 0.0

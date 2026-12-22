@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -78,21 +79,37 @@ class BackgroundPrefillFairness:
 
     Native MTP gets several decode turns per prefill: equal iteration counts do
     not give equal service when a prefill chunk takes much longer than decode.
-    A turn budget avoids charging an overlapping prefill's wait to decode time.
+    Time starts only on the first completed decode, not on submission of
+    an overlapped prefill. The turn ceiling also guarantees owner progress.
     No request, cache, or token ownership lives here. An unscheduled chunk stays
     in Scheduler.chunked_req and uses the existing resume/abort/pause paths.
     """
 
-    def __init__(self, *, decode_turns: int = 8) -> None:
+    def __init__(self, *, decode_turns: int = 8, service_seconds: float = 0.0) -> None:
         if decode_turns < 1:
             raise ValueError("decode_turns must be positive")
+        if service_seconds < 0:
+            raise ValueError("service_seconds must be non-negative")
         self.last_was_background_prefill = False
         self._decode_turns = decode_turns
         self._decode_turns_remaining = 0
+        self._service_seconds = service_seconds
+        self._service_deadline = None
+        self._extra_turns = 0
 
     def should_yield_to_decode(self, *, decoding: bool) -> bool:
-        """Bound decode service without inserting idle turns or starving prefill."""
-        return self._decode_turns_remaining > 0 and decoding
+        """Preserve the initial quantum. Extend fast decode, at most 3x."""
+        if not decoding:
+            return False
+        return self._decode_turns_remaining > 0 or (
+            self._extra_turns > 0 and self._service_deadline is not None
+            and time.monotonic() < self._service_deadline
+        )
+
+    def decode_completed(self) -> None:
+        if (self._service_seconds and self._service_deadline is None
+                and self._decode_turns_remaining < self._decode_turns and self._extra_turns):
+            self._service_deadline = time.monotonic() + self._service_seconds
 
     def should_yield(self, *, foreground_waiting: bool, foreground_decoding: bool) -> bool:
         return self.last_was_background_prefill and (
@@ -102,11 +119,15 @@ class BackgroundPrefillFairness:
     def record_prefill(self, reqs: Iterable[Any]) -> None:
         self.last_was_background_prefill = any(is_background_request(req) for req in reqs)
         self._decode_turns_remaining = self._decode_turns
+        self._service_deadline = None
+        self._extra_turns = 2 * self._decode_turns if self._service_seconds else 0
 
     def record_decode(self) -> None:
         self.last_was_background_prefill = False
         if self._decode_turns_remaining > 0:
             self._decode_turns_remaining -= 1
+        elif self._extra_turns:
+            self._extra_turns -= 1
 
 
 def fits_complete_prefill(req: Any, *, remaining_chunk_tokens: int, page_size: int) -> bool:

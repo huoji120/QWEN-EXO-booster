@@ -1031,7 +1031,7 @@ class Scheduler(
             else None
         )
         self._qwen_exo_prefill_fairness = (
-            BackgroundPrefillFairness() if self.server_args.enable_qwen_exo else None
+            BackgroundPrefillFairness(service_seconds=0.20) if self.server_args.enable_qwen_exo else None
         )
         # At most one short warm prefill between progress by the same chunk.
         # Keep only its ID, never an additional request/KV/GDN owner.
@@ -3958,11 +3958,12 @@ class Scheduler(
             active_mode is False
             and fairness is not None
             and fairness.should_yield_to_decode(
-                decoding=not running_batch.is_prefill_only
-                and any(
-                    not owner.finished()
+                decoding=any(
+                    owner is not self.chunked_req and not owner.finished()
                     and getattr(owner, "to_finish", None) is None
-                    for owner in running_batch.reqs
+                    for batch in (running_batch, last_batch)
+                    if batch is not None and not batch.is_prefill_only
+                    for owner in batch.reqs
                 )
             )
         )
@@ -4355,7 +4356,9 @@ class Scheduler(
                 running_batch,
                 self.new_token_ratio_tracker.current,
                 self.max_prefill_tokens,
-                chunked_prefill_size,
+                # Detours must finish in one forward even with 1K normal chunks.
+                # The parked owner above reserves its original chunk, not 4K.
+                min(self.max_prefill_tokens, 4096) if yield_owner else chunked_prefill_size,
                 running_bs if self.is_mixed_chunk else 0,
                 self.priority_scheduling_preemption_threshold,
                 max_prefill_bs=self.max_prefill_bs,
@@ -4527,9 +4530,19 @@ class Scheduler(
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
 
-            req.init_next_round_input(self.tree_cache)
             if yield_warm_chunk:
                 warm_matches += 1
+                # Matching with COW can evict a valid checkpoint even if this
+                # candidate is too long. Probe without allocating, then redo the
+                # real match and all identity checks only for eligible tails.
+                if self.tree_cache.supports_mamba() and req.mamba_pool_idx is None:
+                    req.init_next_round_input(self.tree_cache, cow_mamba=False)
+                    if (not len(req.prefix_indices) or req.host_hit_length
+                            or len(req.full_untruncated_fill_ids) <= len(req.prefix_indices)
+                            or not fits_complete_prefill(req, remaining_chunk_tokens=adder.rem_chunk_tokens,
+                                                         page_size=self.page_size)):
+                        continue
+            req.init_next_round_input(self.tree_cache)
             try:
                 self._validate_qwen_exo_cached_reuse(req)
                 bind_session_gdn = getattr(
@@ -4545,11 +4558,7 @@ class Scheduler(
                 continue
             if yield_warm_chunk:
                 uncached = len(req.full_untruncated_fill_ids) - len(req.prefix_indices)
-                if (uncached <= 0 or len(req.prefix_indices) == 0
-                        or req.host_hit_length
-                        or not fits_complete_prefill(
-                            req, remaining_chunk_tokens=min(512, adder.rem_chunk_tokens),
-                            page_size=self.page_size)):
+                if uncached <= 0 or len(req.prefix_indices) == 0 or req.host_hit_length:
                     self._clear_unadmitted_mamba_match(req)
                     continue
             if (
@@ -5226,6 +5235,9 @@ class Scheduler(
 
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
+            fairness = getattr(self, "_qwen_exo_prefill_fairness", None)
+            if fairness is not None:
+                fairness.decode_completed()
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():
                 self.process_batch_result_dllm(batch, result)

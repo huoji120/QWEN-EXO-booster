@@ -25,7 +25,7 @@ from sglang.srt.mem_cache.common import (
     available_and_evictable_str,
     evict_from_tree_cache,
 )
-from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
 from sglang.srt.runtime_context import get_server_args
 from sglang.srt.utils import (
     is_cpu,
@@ -272,17 +272,28 @@ def alloc_req_slots(
         # Byte-coordinated for the shared allocator (accounts for the peer full
         # sub-pool's bytes); plain slot free count for the non-shared one.
         mamba_available_size = mamba_allocator.schedulable_available_size()
-        # Eviction headroom factor: 3x (or lazy variant) for radix COW, 1x for chunk.
         supports_mamba = tree_cache is not None and tree_cache.supports_mamba()
-        if supports_mamba:
-            factor = (
+        if supports_mamba and isinstance(req_to_token_pool, HybridReqToTokenPool):
+            # Mirrors HybridReqToTokenPool.alloc. A resumed chunk owns both
+            # buffers; charging it again needlessly evicts another GDN prefix.
+            track_slots = (
+                1 if req_to_token_pool.enable_mamba_extra_buffer_lazy
+                else req_to_token_pool.mamba_ping_pong_track_buffer_size
+            ) if req_to_token_pool.enable_mamba_extra_buffer else 0
+            mamba_state_needed = sum(
+                int(req.mamba_pool_idx is None)
+                + (track_slots if req.mamba_ping_pong_track_buffer is None else 0)
+                for req in reqs
+            )
+        elif supports_mamba:
+            # Other backends (including MLX) expose only the slot contract.
+            mamba_state_needed = num_reqs * (
                 MAMBA_STATE_PER_REQ_PREFIX_CACHE_LAZY
                 if req_to_token_pool.enable_mamba_extra_buffer_lazy
                 else MAMBA_STATE_PER_REQ_PREFIX_CACHE
             )
         else:
-            factor = MAMBA_STATE_PER_REQ_NO_CACHE
-        mamba_state_needed = num_reqs * factor
+            mamba_state_needed = num_reqs * MAMBA_STATE_PER_REQ_NO_CACHE
         if mamba_available_size < mamba_state_needed:
             if supports_mamba:
                 mamba_num = max(0, mamba_state_needed - mamba_available_size)

@@ -108,15 +108,17 @@ class RequestDecompressionMiddleware:
             )(scope, receive, send)
 
         # Collect request body.
-        body = b""
+        chunks = []
         more_body = True
         while more_body:
             message = await receive()
             # Incomplete body (e.g. client disconnect); hand off to later stages.
             if message["type"] != "http.request":
                 return await self.app(scope, receive, send)
-            body += message.get("body", b"")
+            chunks.append(message.get("body", b""))
             more_body = message.get("more_body", False)
+        body = b"".join(chunks)
+        del chunks
 
         # Decompress off the event loop by releasing the GIL around the C decompress.
         try:

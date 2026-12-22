@@ -98,6 +98,30 @@ class PreviousResponseChainingTestCase(CustomTestCase):
         ]
         self.assertEqual(system_messages, [{"role": "system", "content": INSTRUCTIONS}])
 
+    def test_parent_history_eviction_before_and_after_admission(self):
+        serving = make_serving()
+        parent = ResponsesResponse(id="resp_a", model="m", output=[], status="completed")
+        serving.response_store = {parent.id: parent}
+        req = ResponsesRequest(model="m", input="next", previous_response_id=parent.id)
+        messages = [{"role": "user", "content": "original"}]
+        serving.msg_store[parent.id] = messages
+        self.assertIsNone(serving._replay_parent(req, pin=False)[1])
+        del serving.msg_store[parent.id]
+        self.assertEqual(serving._replay_parent(req, pin=True)[1].status_code, 409)
+        serving.msg_store[parent.id] = messages
+        self.assertIs(serving._replay_parent(req, pin=True)[0], parent)
+        del serving.msg_store[parent.id]
+        self.assertEqual(serving._conversation_messages(req, parent)[0], messages[0])
+        self.assertNotIn('_responses_parent_messages', req.model_dump())
+        serving.msg_store[parent.id] = messages
+        other = ResponsesRequest(model="m", input="next", previous_response_id=parent.id)
+        other._qwen_exo_memory_key_id = "other"
+        self.assertEqual(serving._replay_parent(other, pin=True)[1].status_code, 404)
+        self.assertIsNone(other._responses_parent_messages)
+        other._qwen_exo_memory_key_id = None
+        other.request_id = parent.id
+        self.assertEqual(serving._replay_parent(other, pin=True)[1].status_code, 409)
+
     def test_pending_parent_output_and_replaced_store_do_not_reuse_stale_history(self):
         serving = make_serving()
         parent = ResponsesResponse(

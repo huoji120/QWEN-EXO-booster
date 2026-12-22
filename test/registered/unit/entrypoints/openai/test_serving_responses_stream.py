@@ -444,7 +444,7 @@ class ExactQwenBoundaryTokenizer:
         self.decode_calls = 0
 
     def get_added_vocab(self):
-        return {"</think>": self.close_id, "<|im_end|>": self.eos_id}
+        return {"</think>": self.close_id, "<|im_end|>": self.eos_id, "<tool_call>": 500002}
 
     def convert_tokens_to_ids(self, token):
         return self.get_added_vocab().get(token)
@@ -455,6 +455,8 @@ class ExactQwenBoundaryTokenizer:
         for token in ids:
             if token == self.close_id:
                 data.extend(b"</think>")
+            elif token == 500002:
+                data.extend(b"<tool_call>")
             elif token == self.eos_id:
                 data.extend(b"<|im_end|>")
             else:
@@ -468,6 +470,10 @@ class ExactQwenBoundaryTokenizer:
             if control and text.startswith("</think>", index):
                 index += len("</think>")
                 tokens.append(self.close_id)
+                ends.append(index)
+            elif control and text.startswith("<tool_call>", index):
+                index += len("<tool_call>")
+                tokens.append(500002)
                 ends.append(index)
             else:
                 for token in text[index].encode("utf-8"):
@@ -731,6 +737,32 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
         )
         return payloads, [item.model_dump() for item in nonstream]
 
+    def test_mismatched_inline_before_verified_standalone_call(self):
+        prefix = 'Check `key int\n \\`json:"key". The tag `key json:"key"`` looks cut.\n\n '
+        raw = prefix + self.CALL
+        for incremental in (False, True):
+            for parts in ([raw], list(raw), [prefix, "<tool_call>", self.CALL[len("<tool_call>"):]]):
+                events, items = self._token_replay(parts, incremental=incremental)
+                self._assert_one_call(events, items, prefix)
+            for before, call, options in (
+                (prefix, self.CALL, {"control": False}),
+                (prefix, self.CALL, {"mismatch": True}),
+                (prefix, self.CALL, {"synthetic": True}),
+                (prefix, self.CALL, {"tool_choice": "none"}),
+                (prefix, self.CALL, {"tools": []}),
+                (prefix, self.CALL.replace("parameter=command", "parameter=bad"), {}),
+                (prefix, self.CALL.removesuffix("</tool_call>"), {}),
+                ('An example: `name`` follows.\n\n', self.CALL, {}),
+                ('`name`` Here is an example.\n\n', self.CALL, {}),
+                ('```xml\n`name`` follows.\n\n', self.CALL, {}),
+                ('"`name`` follows.\n\n', self.CALL, {}),
+                ('`name`` inline ', self.CALL, {}),
+            ):
+                events, items = self._token_replay(list(before + call), incremental=incremental, **options)
+                for output in (items, events[-1]["response"]["output"]):
+                    self.assertEqual([v["type"] for v in output], ["reasoning"])
+                    self.assertEqual(output[0]["content"][0]["text"], before + call)
+
     def test_verified_control_all_text_splits_and_stream_modes(self):
         for prefix in (self.PREFIX, "An unmatched ` in prose.\n", "An unmatched ``` fence.\n"):
             raw = prefix + "</think> \n" + self.CALL
@@ -752,6 +784,21 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
                     for items in (events[-1]["response"]["output"], full):
                         self.assertEqual([item["type"] for item in items], ["reasoning"])
                         self.assertEqual(items[0]["content"][0]["text"], raw)
+
+    def test_stream_tool_delimiters_are_not_replayed_as_messages(self):
+        for incremental in (False, True):
+            for space in (" ", "\n\n", "\n  \t"):
+                raw = "Check.</think>" + space + self.CALL
+                events, full = self._token_replay(list(raw), incremental=incremental)
+                self._assert_one_call(events, full, "Check.")
+                for items in (full, events[-1]["response"]["output"]):
+                    self.assertEqual([v["type"] for v in items], ["reasoning", "function_call"])
+                self.assertFalse(any(e["type"] == "response.output_text.delta" for e in events))
+            raw = "Check.</think>\n  Output with indentation"
+            events, _ = self._token_replay(list(raw), incremental=incremental)
+            self.assertEqual("".join(e["delta"] for e in events
+                                      if e["type"] == "response.output_text.delta"),
+                             "\n  Output with indentation")
 
     def test_verified_close_with_prose_then_tool(self):
         text = "\n我先核对 `version`，再汇报结果。\n"

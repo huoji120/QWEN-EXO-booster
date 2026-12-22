@@ -420,10 +420,11 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     self._buffer = normal
                     normal = self._guarded_answer_delta()
                 return self._recovery_result("".join(reasoning), normal, complete=True)
-            if text.startswith(self.tool_start_token, position):
+            tool_start = text.startswith(self.tool_start_token, position)
+            if tool_start:
                 self._saw_tool_candidate = True
-            if text.startswith(self.tool_start_token, position) and not (
-                self._quote or self._code_ticks or self._inline_example()
+            if tool_start and not self._quote and not self._inline_example() and (
+                not self._code_ticks or self._recover_mismatched_inline(buffer_start + position)
             ):
                 status, end = self._complete_tool_call(remaining)
                 if status == "pending":
@@ -532,9 +533,25 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 reasoning, self._pending_reasoning = self._pending_reasoning, ""
         return StreamingParseResult(reasoning_text=reasoning, normal_text=normal)
 
+    def _recover_mismatched_inline(self, position):
+        # A lone inline opener followed by an accidental double closer can
+        # swallow a subsequent standalone call. Never promote an ordinary XML
+        # spelling, quoted example, or a fenced block to a tool boundary.
+        tail = self._mismatched_tail
+        return (
+            self._code_ticks == 1 and self._verified_tool_start == position
+            and self._tool_schemas and tail is not None
+            and re.fullmatch(r"[^`\"'<>\r\n]*[.!?。！？][ \t]*\r?\n[ \t]*\r?\n[ \t]*", tail)
+            and not re.search(r"\b(example|format|syntax|template|literal|quote|quoted)\b|示例|举例|例如", tail, re.I)
+        )
+
     def _finish_tick_run(self):
         if self._tick_run:
             if not self._quote:
+                if self._code_ticks == 1 and self._tick_run == 2:
+                    self._mismatched_tail = "" if not self._inline_example() else None
+                else:
+                    self._mismatched_tail = None
                 if not self._code_ticks:
                     self._code_ticks = self._tick_run
                 elif self._code_ticks == self._tick_run:
@@ -549,6 +566,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             self._tick_run += 1
         else:
             self._finish_tick_run()
+            if self._mismatched_tail is not None:
+                tail = self._mismatched_tail
+                self._mismatched_tail = tail + char if len(tail) < 256 else None
             if not self._code_ticks:
                 if self._escaped:
                     self._escaped = False
@@ -771,6 +791,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             request=self._request,
         )
         detector._verified_think_end = self._verified_think_end
+        detector._verified_tool_start = self._verified_tool_start
         detector._forced_think_end = self._forced_think_end
         first = detector.parse_streaming_increment(text)
         last = detector.finish()
@@ -857,6 +878,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         self._reasoning_in_backticks = False
         self._input_length = 0
         self._verified_think_end = None
+        self._verified_tool_start = None
+        self._mismatched_tail = None
         # Only the serving layer may attest its own injected cutoff boundary.
         # This is separate from evidence about model-generated token IDs.
         self._forced_think_end = None
@@ -1979,6 +2002,9 @@ class _QwenThinkEndEvidence:
         self.expected_end = None
         self.expected_digest = None
         self.done = False
+        self.tool_id = None
+        self.tool_prefix = None
+        self.tool_position = None
         try:
             token_id = tokenizer.convert_tokens_to_ids(self.marker)
             added = tokenizer.get_added_vocab()
@@ -1988,6 +2014,7 @@ class _QwenThinkEndEvidence:
                 == self.marker
             ):
                 self.token_id = token_id
+                self.tool_id = added.get("<tool_call>")
         except (AttributeError, TypeError, ValueError, KeyError):
             pass
 
@@ -2009,6 +2036,16 @@ class _QwenThinkEndEvidence:
             for index in range(start, len(output_ids)):
                 token_id = output_ids[index]
                 self.ids.append(token_id)
+                if token_id == self.tool_id:
+                    self.tool_id = None  # only the first independently aligned start
+                    try:
+                        tool_prefix = self.tokenizer.decode(
+                            self.ids, skip_special_tokens=False, spaces_between_special_tokens=False
+                        )
+                    except (TypeError, ValueError, UnicodeError):
+                        tool_prefix = ""
+                    if tool_prefix.endswith("<tool_call>"):
+                        self.tool_prefix = (len(tool_prefix), hashlib.sha256(tool_prefix.encode()).digest())
                 if token_id != self.token_id:
                     continue
                 try:
@@ -2030,6 +2067,16 @@ class _QwenThinkEndEvidence:
                 self.ids.clear()
         if self.done:
             return None
+        if self.tool_prefix is not None:
+            end, expected = self.tool_prefix
+            remaining = end - self.text_count
+            if remaining <= len(text):
+                self.tool_prefix = None
+                if remaining >= 0:
+                    check = self.digest.copy()
+                    check.update(text[:remaining].encode())
+                    if check.digest() == expected:
+                        self.tool_position = end - len("<tool_call>")
         if self.expected_end is None:
             self.digest.update(text.encode("utf-8"))
             self.text_count += len(text)
@@ -2152,6 +2199,7 @@ class ReasoningParser:
     def _observe_output_ids(self, text, output_ids, incremental):
         if self._think_end_evidence is not None:
             position = self._think_end_evidence.observe(text, output_ids, incremental)
+            self.detector._verified_tool_start = self._think_end_evidence.tool_position
             if position is not None:
                 self.detector._verified_think_end = position
 

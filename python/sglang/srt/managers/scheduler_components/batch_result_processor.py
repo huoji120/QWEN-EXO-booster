@@ -1067,11 +1067,9 @@ class SchedulerBatchResultProcessor:
 
         Returns (at_boundary, track_seqlen).  The boundary condition
         matches what the forward's tracking mask used:
-        ``prepare_for_decode`` increments both ``seq_lens_cpu`` and
-        ``kv_committed_len`` by 1, then checks
-        ``seq_lens_cpu % interval == 0``.  Using ``kv_committed_len``
-        here reproduces that check exactly, and the value is always a
-        multiple of ``interval`` (hence page-aligned).
+        The next overlapped forward can already have incremented the shared
+        req.kv_committed_len. Use this result's CPU length snapshot, the same
+        one that produced the forward tracking mask, not a later step's length.
 
         For spec decode, the boundary is detected by comparing the
         accepted seq_len range against interval boundaries.
@@ -1079,8 +1077,9 @@ class SchedulerBatchResultProcessor:
         interval = get_server_args().mamba_track_interval
 
         if batch.spec_algorithm.is_none():
-            if req.kv_committed_len % interval == 0:
-                return True, req.kv_committed_len
+            step_length = int(batch.seq_lens_cpu[i])
+            if step_length % interval == 0:
+                return True, step_length
         elif result.num_correct_drafts_per_req_cpu is not None:
             cur = req.seqlen - 1
             prev = cur - result.num_correct_drafts_per_req_cpu[i] - 1

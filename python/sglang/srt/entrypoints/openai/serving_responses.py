@@ -325,30 +325,39 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(
                 "MCP tool server is not supported in background or streaming mode"
             )
-        previous_response_id = request.previous_response_id
-        if previous_response_id is not None:
-            if not previous_response_id.startswith("resp_"):
-                return self._make_invalid_id_error(previous_response_id)
+        if request.previous_response_id is not None:
             async with self.response_store_lock:
-                previous_response = self.response_store.get(previous_response_id)
-                if previous_response is None:
-                    return self._make_not_found_error(previous_response_id)
-                if (
-                    previous_response._qwen_exo_memory_key_id != request._qwen_exo_memory_key_id
-                    or previous_response._qwen_exo_memory_scope != request._qwen_exo_memory_scope
-                ):
-                    return self._make_not_found_error(previous_response_id)
-                if (
-                    previous_response.status != "completed"
-                    or previous_response_id not in self.msg_store
-                ):
-                    return self.create_error_response(
-                        "previous_response_id is not a completed, replayable response",
-                        err_type="response_not_replayable",
-                        status_code=HTTPStatus.CONFLICT,
-                        param="previous_response_id",
-                    )
+                _, error = self._replay_parent(request, pin=False)
+                return error
         return None
+
+    def _replay_parent(self, request, *, pin):
+        """Resolve under response_store_lock; a message eviction is not a 500."""
+        parent_id = request.previous_response_id
+        if not parent_id.startswith("resp_"):
+            return None, self._make_invalid_id_error(parent_id)
+        previous = self.response_store.get(parent_id)
+        if (previous is None or previous._qwen_exo_memory_key_id != request._qwen_exo_memory_key_id
+                or previous._qwen_exo_memory_scope != request._qwen_exo_memory_scope):
+            return None, self._make_not_found_error(parent_id)
+        messages = self.msg_store.get(parent_id)
+        if previous.status != "completed" or messages is None or parent_id == request.request_id:
+            return None, self.create_error_response(
+                "previous_response_id is not a completed, replayable response",
+                err_type="response_not_replayable", status_code=HTTPStatus.CONFLICT,
+                param="previous_response_id",
+            )
+        if pin:
+            # Independent byte/TTL eviction may run while reasoning admission
+            # awaits. Keep an immutable reference, not another 200K-token copy.
+            request._responses_parent_messages = (previous, messages)
+        return previous, None
+
+    def _parent_messages(self, request, previous):
+        held = request._responses_parent_messages
+        if held is not None and held[0] is previous:
+            return held[1]
+        return self.msg_store[previous.id]
 
     # error helpers dedicated for v1/responses
     def create_error_response(
@@ -599,6 +608,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         # carry normalized history across separate serving lifecycles.
         request._responses_conversation = None
         request._qwen_exo_reasoning_tokens_consumed = 0
+        request._responses_parent_messages = None
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
@@ -628,21 +638,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         # Handle the previous response ID
-        prev_response_id = request.previous_response_id
-        if prev_response_id is not None:
-            if not prev_response_id.startswith("resp_"):
-                return self._make_invalid_id_error(prev_response_id)
+        prev_response = None
+        if request.previous_response_id is not None:
             async with self.response_store_lock:
-                prev_response = self.response_store.get(prev_response_id)
-            if prev_response is None:
-                return self._make_not_found_error(prev_response_id)
-            if (
-                prev_response._qwen_exo_memory_key_id != request._qwen_exo_memory_key_id
-                or prev_response._qwen_exo_memory_scope != request._qwen_exo_memory_scope
-            ):
-                return self._make_not_found_error(prev_response_id)
-        else:
-            prev_response = None
+                prev_response, error = self._replay_parent(request, pin=True)
+                if error is not None:
+                    return error
         qwen_exo_runtime = (
             getattr(raw_request.app.state, "qwen_exo_runtime", None)
             if raw_request is not None
@@ -1639,7 +1640,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             except Exception as e:
                 logger.error("Required tool JSON parse error: %s", e)
 
-        if content:
+        if content and (not tool_call_items or content.strip()):
             output_text = ResponseOutputText(
                 text=content,
                 annotations=[],  # TODO
@@ -2149,7 +2150,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         and server model copies with changed history are checked by identity.
         """
         parent_messages = (
-            self.msg_store[prev_response.id] if prev_response is not None else None
+            self._parent_messages(request, prev_response) if prev_response is not None else None
         )
         parent_output = prev_response.output if prev_response is not None else None
         # Keep the actual sources alive rather than using id(input): replacement
@@ -2229,7 +2230,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Continue the previous conversation.
             # FIXME: Currently, request params like reasoning and
             # instructions are ignored.
-            prev_msgs = self.msg_store[prev_response.id]
+            prev_msgs = list(self._parent_messages(request, prev_response))
             # Remove the previous chain-of-thoughts if there is a new "final"
             # message.
             if (
@@ -3380,6 +3381,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
             return events
 
+        # A delimiter between THINK and a tool (or between tools) must not
+        # become an extra assistant item that disappears on client replay.
+        pending_space = []
         try:
             async for ctx in result_generator:
                 if isinstance(ctx, dict):
@@ -3391,6 +3395,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 meta = chunk.get("meta_info") or {}
                 memory_round = meta.get(MEMORY_ROUND_META_KEY)
                 if memory_round is not None:
+                    pending_space.clear()
                     # A server-side memory round ended this model turn: close
                     # its items, report the calls, and parse the continuation
                     # turn (which reopens ``<think>``) from scratch.
@@ -3510,15 +3515,28 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
 
                 if not delta:
-                    continue
-
-                if isinstance(tool_parser, JsonArrayParser):
+                    if not (finish_reason and pending_space and not tool_call_states):
+                        continue
+                    normal_text, tool_calls = "".join(pending_space), []
+                    pending_space.clear()
+                elif isinstance(tool_parser, JsonArrayParser):
                     sp = tool_parser.parse_streaming_increment(delta, chat_tools)
                     normal_text, tool_calls = sp.normal_text or "", sp.calls
                 elif tool_parser is not None:
                     normal_text, tool_calls = tool_parser.parse_stream_chunk(delta)
                 else:
                     normal_text, tool_calls = delta, []
+
+                if tool_parser is not None and not message_state["open"]:
+                    if normal_text and not normal_text.strip():
+                        pending_space.append(normal_text)
+                        normal_text = ""
+                    if normal_text or (finish_reason and not tool_calls and not tool_call_states):
+                        if pending_space:
+                            normal_text = "".join(pending_space) + normal_text
+                            pending_space.clear()
+                    elif tool_calls:
+                        pending_space.clear()
 
                 # The parser does not order normal text against calls within
                 # one chunk. A multi-token chunk (speculative decoding) can end

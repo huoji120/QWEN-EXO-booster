@@ -50,6 +50,16 @@ def _drive(scope, body_chunks):
 
 
 class TestRequestDecompressionMiddleware(unittest.TestCase):
+    def test_gateway_zstd_large_split_history_preserves_content_and_length(self):
+        payload = b'{"input":"' + b'abcde' * 240000 + b'"}'
+        data = zstandard.ZstdCompressor().compress(payload)
+        parts = [(data[i:i+3], i+3 < len(data)) for i in range(0, len(data), 3)]
+        seen, sent = _drive({"type": "http", "headers": [
+            (b"content-encoding", b"zstd"), (b"content-length", str(len(data)).encode()),
+        ]}, parts)
+        self.assertFalse(sent)
+        self.assertEqual(seen['body'], payload)
+        self.assertEqual(seen['scope']['headers'], [(b'content-length', str(len(payload)).encode())])
     def test_passthrough_when_header_absent(self):
         scope = {"type": "http", "headers": [(b"content-length", b"4")]}
         seen, sent = _drive(scope, [(b"abcd", False)])
