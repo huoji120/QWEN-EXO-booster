@@ -2,11 +2,12 @@ ARG SGLANG_BASE_IMAGE=lmsysorg/sglang@sha256:30d09acc893b5647ea69fb63d5b30302e3f
 FROM ${SGLANG_BASE_IMAGE}
 
 ARG QWEN_EXO_REVISION=local
+ARG QWEN_EXO_CUDA_FAMILY=12.6-mvc-driver550
 LABEL org.opencontainers.image.title="QWEN-EXO-booster" \
       org.opencontainers.image.description="SGLang Qwen hybrid-memory inference runtime" \
       org.opencontainers.image.revision="${QWEN_EXO_REVISION}" \
       ai.qwen-exo.upstream.commit="fdebc938f7f4d16fe6b9f55dcd9a767cf0899ea1" \
-      ai.qwen-exo.cuda.family="12.6-mvc-driver550"
+      ai.qwen-exo.cuda.family="${QWEN_EXO_CUDA_FAMILY}"
 
 ARG QWEN_EXO_TRITON_VERSION=3.6.0
 
@@ -14,9 +15,10 @@ ENV QWEN_EXO_REVISION=${QWEN_EXO_REVISION} \
     SGLANG_MAMBA_SSM_DTYPE=bfloat16 \
     PYTHONPATH=/sgl-workspace/sglang/python
 
-# The pinned image supplies CUDA 12.6/Torch 2.7 binary artifacts. The reviewed
-# fork is selected explicitly through PYTHONPATH; the image's installed SGLang
-# package must never shadow this source overlay.
+# The pinned image supplies the CUDA/Torch binary artifacts (x86_64: CUDA 12.6 /
+# Torch 2.7; aarch64/SM121: lmsysorg/sglang v0.5.16 CUDA 13.0.1 / Torch 2.11).
+# The reviewed fork is selected explicitly through PYTHONPATH; the image's
+# installed SGLang package must never shadow this source overlay.
 WORKDIR /sgl-workspace/sglang
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
       pybase64==1.4.3 \

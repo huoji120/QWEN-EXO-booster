@@ -35,6 +35,7 @@ bash scripts/qwen_exo/launch_js4090.sh
 
 - 已有 Python 环境可用[原生启动脚本](scripts/qwen_exo/launch_native_js4090.sh)。服务器版 Apple Silicon 走 [MLX 安装](scripts/qwen_exo/install_mlx.sh)和 [MLX 启动](scripts/qwen_exo/launch_mlx.sh)。
 - [管理控制台](docs/reference.zh-CN.md#控制台)默认监听回环地址。远程管理使用 SSH 隧道；客户端用控制台签发的密钥和 `/v1/models` 列出的模型名。
+- DGX Spark（GB10 / SM121，aarch64）：`build_image.sh` 自动选择 aarch64 底座镜像；准备好带 `qwen_exo_native_mid_lora` 绑定的模型 profile 后，用 `scripts/qwen_exo/launch_dgx_spark.sh` 启动（默认启用 SM121 候选内核与实验性 RK Loop ×2），管理面仍只监听回环地址。
 - [四机 DGX Spark 训练](docs/native_dgx_grpo_rollouts.md)涵盖 256K GRPO 数据、启动和检查点。推理服务不会自动开始训练。
 
 <a id="local"></a>

@@ -4,6 +4,8 @@ set -euo pipefail
 : "${QWEN_EXO_IMAGE:=qwen-exo-booster:sglang-v0.5.16-driver550}"
 : "${QWEN_EXO_ENABLED:=1}"
 : "${QWEN_EXO_CONTAINER:=qwen-exo-booster}"
+: "${QWEN_EXO_HOST:=127.0.0.1}"
+: "${QWEN_EXO_SERVED_MODEL_NAME:=duckgpt}"
 : "${QWEN_EXO_SOURCE_PATH:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
 native_mode="${QWEN_EXO_NATIVE:-0}"
 case "${native_mode}" in
@@ -48,6 +50,9 @@ fi
 : "${QWEN_EXO_SPECULATIVE_DRAFT_WINDOW_SIZE:=}"
 : "${QWEN_EXO_SPECULATIVE_DRAFT_MODEL_QUANTIZATION:=}"
 : "${QWEN_EXO_SPECULATIVE_MOE_RUNNER_BACKEND:=}"
+: "${QWEN_EXO_SPECULATIVE_USE_REJECTION_SAMPLING:=0}"
+: "${QWEN_EXO_SPECULATIVE_ACCEPT_THRESHOLD_SINGLE:=}"
+: "${QWEN_EXO_SPECULATIVE_ACCEPT_THRESHOLD_ACC:=}"
 # Experimental only: keep relaxed acceptance disabled unless explicitly benchmarked.
 : "${QWEN_EXO_DFLASH_THINK_ACCEPT_MODE:=off}"
 : "${QWEN_EXO_DFLASH_THINK_ACCEPT_PROBABILITY:=0.60}"
@@ -395,6 +400,22 @@ for debug_env in \
   fi
 done
 unset debug_env
+# SM121 (DGX Spark / GB10) execution candidates are read from the process
+# environment; pass explicit values through into docker containers too.
+for sm121_env in \
+  QWEN_EXO_SM121_KERNEL_CANDIDATES \
+  QWEN_EXO_SM121_PERSISTENT_MOE \
+  QWEN_EXO_SM121_JOINT_A_PREFILL \
+  QWEN_EXO_SM121_DRAFT_INT8 \
+  QWEN_EXO_ROUTED_FINISH_FUSION \
+  QWEN_EXO_NATIVE_ROUTED_INPUT_REUSE \
+  QWEN_EXO_NATIVE_ROUTED_TENSORCORE \
+  QWEN_EXO_NATIVE_ROUTED_GROUPED_GEMM; do
+  if [[ -n "${!sm121_env:-}" ]]; then
+    runtime_env+=( "${sm121_env}=${!sm121_env}" )
+  fi
+done
+unset sm121_env
 
 if [[ "${native_mode}" == "0" ]]; then
   docker rm -f "${QWEN_EXO_CONTAINER}" >/dev/null 2>&1 || true
@@ -426,7 +447,7 @@ done
 
 server_args=(
   --model-path "${catalog_container_roots[0]}/$(basename -- "${QWEN_EXO_MODEL_PATH}")"
-  --served-model-name duckgpt
+  --served-model-name "${QWEN_EXO_SERVED_MODEL_NAME}"
   --tp-size "${QWEN_EXO_TP_SIZE}"
   --dtype "${QWEN_EXO_DTYPE}"
   --kv-cache-dtype "${QWEN_EXO_KV_CACHE_DTYPE}"
@@ -452,7 +473,7 @@ server_args=(
   --default-chat-template-kwargs
   "${QWEN_EXO_DEFAULT_CHAT_TEMPLATE_KWARGS}"
   --watchdog-timeout 1200
-  --host 127.0.0.1
+  --host "${QWEN_EXO_HOST}"
   --port "${QWEN_EXO_PORT}"
 )
 # Exact small-batch buckets avoid padding nine EAGLE requests to ten (36 versus
@@ -578,6 +599,20 @@ if [[ -n "${QWEN_EXO_SPECULATIVE_ALGORITHM}" ]]; then
   fi
   if [[ -n "${QWEN_EXO_SPECULATIVE_MOE_RUNNER_BACKEND}" ]]; then
     server_args+=( --speculative-moe-runner-backend "${QWEN_EXO_SPECULATIVE_MOE_RUNNER_BACKEND}" )
+  fi
+  case "${QWEN_EXO_SPECULATIVE_USE_REJECTION_SAMPLING}" in
+    0) ;;
+    1) server_args+=( --speculative-use-rejection-sampling ) ;;
+    *)
+      echo "QWEN_EXO_SPECULATIVE_USE_REJECTION_SAMPLING must be 0 or 1." >&2
+      exit 1
+      ;;
+  esac
+  if [[ -n "${QWEN_EXO_SPECULATIVE_ACCEPT_THRESHOLD_SINGLE}" ]]; then
+    server_args+=( --speculative-accept-threshold-single "${QWEN_EXO_SPECULATIVE_ACCEPT_THRESHOLD_SINGLE}" )
+  fi
+  if [[ -n "${QWEN_EXO_SPECULATIVE_ACCEPT_THRESHOLD_ACC}" ]]; then
+    server_args+=( --speculative-accept-threshold-acc "${QWEN_EXO_SPECULATIVE_ACCEPT_THRESHOLD_ACC}" )
   fi
 fi
 if [[ "${QWEN_EXO_EXPERIMENTAL_ACTIVATION_TRAINING}" == "1" ]]; then
