@@ -22,6 +22,8 @@ cd QWEN-EXO-booster
 
 Server provides on-demand access to a file-based knowledge store, working and reflection memory, shared and private access, request traces and attention diagnostics. Manage models, sessions, API keys and inference settings in the console.
 
+**Server base model**: [NVIDIA Qwen3.8-Flash-Next NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4). Server uses native LoRA adapters. The `.qxl` files below require the specified IQ3_S base for Local.
+
 **Linux / CUDA**: install the driver and Docker, prepare a compatible local checkpoint and adjust both directories below. The scripts target a single RTX PRO 6000 Blackwell. See [deployment settings](docs/reference.en.md#quickstart) for other configurations.
 
 ```bash
@@ -47,9 +49,9 @@ Local serves one text session with tool calls, Chat Completions and Responses. I
 | Windows / Linux x64 | RTX 4080 16 GB, 128 GB RAM, NVMe SSD | Tested on Windows. Requires an SM75+ NVIDIA discrete GPU. Try `--low-resource` when memory is tight. |
 | Apple Silicon, macOS 15+ | **128 GB unified memory**, fast internal SSD | 64 GB is the suggested starting point for experimentation. Expect SSD streaming on 64 and 96 GB machines. |
 
-**Untested on Mac hardware. Compatibility issues are possible; be prepared to diagnose and fix them yourself.** At 262,144 tokens with FP32 LoRA and MTP, the estimated resident working set is about 71 GiB. Use `--plan-only` to check the plan on your Mac. Allow at least 120 GB of free disk space for weights, the proposer and cache.
+**Untested on Mac hardware. Compatibility issues are possible; be prepared to diagnose and fix them yourself.** At 262,144 tokens with FP32 LoRA and MTP, the estimated resident working set is about 71 GiB. Use `--plan-only` to check the plan on your Mac. Allow at least 120 GB of free disk space for weights, the proposer and cache, or 175 GB for the full edition.
 
-### 2. Download the base and LoRA
+### 2. Download the IQ3_S base and cyberduck-mini weights
 
 Get **both unmerged IQ3_S shards** from [Qwen3.8-Flash-Next GSQ-RCO on ModelScope](https://www.modelscope.cn/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF). Keep their original filenames in one directory, such as `D:/models` on Windows or `~/models` on Linux and macOS.
 
@@ -58,13 +60,31 @@ Get **both unmerged IQ3_S shards** from [Qwen3.8-Flash-Next GSQ-RCO on ModelScop
 | [Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf](https://www.modelscope.cn/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/6ac9406afe74db316b11a3865a3382c7bedbcf34/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf) | 54.82 GB |
 | [Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf](https://www.modelscope.cn/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/6ac9406afe74db316b11a3865a3382c7bedbcf34/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf) | 28.80 GB |
 
-**cyberduck-mini LoRA**: obtain `DuckGPT-9218-FP32.qxl` (5.14 GB) from the publisher and place it alongside the shards. This repository does not include the weights or a verified public download URL. Once the publisher provides a link, set `QXL_URL` to that address and run this in the model directory:
+**LoRA and trained PLE**: [download cyberduck-mini-preview from ModelScope](https://www.modelscope.cn/models/huoji120/cyberduck-mini-preview). For inference with QWEN-EXO Local, choose **one** adapter and save it alongside both GGUF shards. If the repository is private, sign in with an account that has access.
+
+| Edition | Download | Additional size |
+| --- | --- | ---: |
+| Standard (recommended) | `DuckGPT-9218-FP32.qxl` | 5.14 GB |
+| Lightweight | `DuckGPT-9218-BF16.qxl` | 2.63 GB |
+| Full | Standard plus `DuckGPT-9218-PLE-FP8/`; pass `--ple-dir` at launch | 57.62 GB |
+
+Alternatively, run these commands **in the directory containing the GGUF shards** to download the standard edition. For the lightweight edition, replace `FP32` with `BF16` in both download and launch commands.
 
 ```bash
-curl -fL -C - -o DuckGPT-9218-FP32.qxl "$QXL_URL"
+python -m pip install -U modelscope
+modelscope login
+modelscope download huoji120/cyberduck-mini-preview --local-dir . --include "DuckGPT-9218-FP32.qxl"
 ```
 
-Whole-file SHA-256: `942a3f7d9a722777541e10e900b2843f3706f2ec19d9e713949c7016ba7c1ad0`. Owners of a native v7 profile can [export a QXL](scripts/qwen_exo/export_local_lora.py). To use the base alone, omit `--lora` and its path. Changing the API model name alone does not load the adapter.
+For the full edition, also download the portable manifest and all 128 shards (about 52.48 GB):
+
+```bash
+modelscope download huoji120/cyberduck-mini-preview --local-dir . --include "DuckGPT-9218-PLE-FP8/native-ple.portable.json" "DuckGPT-9218-PLE-FP8/table/*.safetensors"
+```
+
+Return to the code repository root to build and launch.
+
+FP32 file SHA-256: `942a3f7d9a722777541e10e900b2843f3706f2ec19d9e713949c7016ba7c1ad0`. Owners of a native v7 profile can [export a QXL](scripts/qwen_exo/export_local_lora.py). To use the base alone, omit `--lora` and its path. Changing the API model name alone does not load the adapter.
 
 ### 3. Build Local
 

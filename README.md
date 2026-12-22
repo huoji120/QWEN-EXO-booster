@@ -22,6 +22,8 @@ cd QWEN-EXO-booster
 
 服务器版提供文件知识库、按需检索、工作与反思记忆、共享及私有权限、请求轨迹和注意力诊断。控制台可以管理模型、会话、API 密钥和推理设置。
 
+**服务器版底座**：[NVIDIA Qwen3.8-Flash-Next NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)。服务器版使用原生 LoRA；下方个人版的 `.qxl` 只适用于指定的 IQ3_S 底座。
+
 **Linux / CUDA**：准备好兼容的本地检查点、GPU 驱动和 Docker，把下面两个目录改成实际路径。参考脚本面向单卡 RTX PRO 6000 Blackwell；其他配置先看[部署说明](docs/reference.zh-CN.md#快速开始)。
 
 ```bash
@@ -47,9 +49,9 @@ bash scripts/qwen_exo/launch_js4090.sh
 | Windows / Linux x64 | RTX 4080 16 GB、128 GB 内存、NVMe SSD | Windows 实测配置。支持 SM75+ 的 NVIDIA 独显，内存紧张时可用 `--low-resource`。 |
 | Apple Silicon，macOS 15+ | **推荐 128 GB 统一内存**，高速内置 SSD | 64 GB 是建议尝试的下限；64 / 96 GB 预计需要从 SSD 分批读取专家。 |
 
-**Mac 尚未实机测试，可能存在兼容性问题，遇到问题请自行排查和修改。** 以 262,144 上下文、完整 FP32 LoRA 和 MTP 估算，常驻工作集约 71 GiB。先用 `--plan-only` 查看本机规划。建议为模型、草稿和缓存预留至少 120 GB 可用磁盘空间。
+**Mac 尚未实机测试，可能存在兼容性问题，遇到问题请自行排查和修改。** 以 262,144 上下文、完整 FP32 LoRA 和 MTP 估算，常驻工作集约 71 GiB。先用 `--plan-only` 查看本机规划。建议为模型、草稿和缓存预留至少 120 GB 可用磁盘空间；满血版建议预留 175 GB。
 
-### 2. 下载底座和 LoRA
+### 2. 下载 IQ3_S 底座和 cyberduck-mini 权重
 
 从 [ModelScope 的 Qwen3.8-Flash-Next GSQ-RCO](https://www.modelscope.cn/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) 下载下面**两份未合并的 IQ3_S 分片**，保留原文件名，放到同一目录。示例用 Windows 的 `D:/models` 或 Linux、Mac 的 `~/models`。
 
@@ -58,13 +60,31 @@ bash scripts/qwen_exo/launch_js4090.sh
 | [Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf](https://www.modelscope.cn/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/6ac9406afe74db316b11a3865a3382c7bedbcf34/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf) | 54.82 GB |
 | [Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf](https://www.modelscope.cn/models/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/6ac9406afe74db316b11a3865a3382c7bedbcf34/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf) | 28.80 GB |
 
-**cyberduck-mini LoRA**：从模型发布者获取 `DuckGPT-9218-FP32.qxl`（5.14 GB），与两份 GGUF 放在一起。仓库不含该权重，暂无已核实的公开直链。拿到下载地址后，在模型目录把 `QXL_URL` 设为该地址，再执行：
+**LoRA 和训练版 PLE**：[从魔搭下载 cyberduck-mini-preview](https://www.modelscope.cn/models/huoji120/cyberduck-mini-preview)。使用 QWEN-EXO Local 推理时，以下两份 LoRA **只需选一份**，放在两份 GGUF 所在的目录。仓库为私有时，请使用有访问权限的账号登录。
+
+| 方案 | 下载内容 | 额外大小 |
+| --- | --- | ---: |
+| 标准版（推荐） | `DuckGPT-9218-FP32.qxl` | 5.14 GB |
+| 轻量版 | `DuckGPT-9218-BF16.qxl` | 2.63 GB |
+| 满血版 | 标准版加 `DuckGPT-9218-PLE-FP8/`，启动时指定 `--ple-dir` | 57.62 GB |
+
+也可以在 **GGUF 所在目录** 执行以下命令下载标准版。轻量版将下载和启动命令中的 `FP32` 改为 `BF16`。
 
 ```bash
-curl -fL -C - -o DuckGPT-9218-FP32.qxl "$QXL_URL"
+python -m pip install -U modelscope
+modelscope login
+modelscope download huoji120/cyberduck-mini-preview --local-dir . --include "DuckGPT-9218-FP32.qxl"
 ```
 
-完整文件 SHA-256：`942a3f7d9a722777541e10e900b2843f3706f2ec19d9e713949c7016ba7c1ad0`。已有原生 v7 权重可用[导出工具](scripts/qwen_exo/export_local_lora.py)生成 `.qxl`。仅运行底座时删掉 `--lora` 和对应路径；只改模型名不会加载 LoRA。
+满血版再下载可移植清单和全部 128 个分片（约 52.48 GB）：
+
+```bash
+modelscope download huoji120/cyberduck-mini-preview --local-dir . --include "DuckGPT-9218-PLE-FP8/native-ple.portable.json" "DuckGPT-9218-PLE-FP8/table/*.safetensors"
+```
+
+回到代码仓库根目录，继续编译和启动。
+
+FP32 文件 SHA-256：`942a3f7d9a722777541e10e900b2843f3706f2ec19d9e713949c7016ba7c1ad0`。已有原生 v7 权重可用[导出工具](scripts/qwen_exo/export_local_lora.py)生成 `.qxl`。仅运行底座时删掉 `--lora` 和对应路径；只改模型名不会加载 LoRA。
 
 ### 3. 编译 Local
 
