@@ -35,6 +35,7 @@ bash scripts/qwen_exo/launch_js4090.sh
 
 - Use the [native launcher](scripts/qwen_exo/launch_native_js4090.sh) with an existing Python environment. The Apple Silicon server has separate MLX [install](scripts/qwen_exo/install_mlx.sh) and [launch](scripts/qwen_exo/launch_mlx.sh) scripts.
 - The [console](docs/reference.en.md#console) listens on loopback by default. Use an SSH tunnel for remote administration. Clients use a console-issued key and a model ID from `/v1/models`.
+- DGX Spark (GB10 / SM121, aarch64): `build_image.sh` selects the aarch64 base image automatically. With a model profile bound through `qwen_exo_native_mid_lora`, start with `scripts/qwen_exo/launch_dgx_spark.sh`, which enables the SM121 kernel candidates and the experimental RK Loop ×2; it still listens on loopback by default.
 - [Training on four DGX Spark hosts](docs/native_dgx_grpo_rollouts.md) covers 256K GRPO data, launch and checkpoints. Starting inference does not start training.
 
 <a id="local"></a>
