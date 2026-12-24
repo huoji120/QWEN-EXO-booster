@@ -2326,6 +2326,55 @@ class TestQwen3CoderDetector(unittest.TestCase):
         self.assertIsInstance(params["dry_run"], bool)
         self.assertEqual(params["dry_run"], True)
 
+    def test_typed_xml_whitespace_preserves_streaming_arguments(self):
+        cases = [
+            ({"type": "boolean"}, "\n true\n ", True),
+            ({"type": "boolean"}, "\r\n false\r\n ", False),
+            ({"type": "boolean"}, " maybe ", " maybe "),
+            ({"type": "boolean"}, " false trailing ", " false trailing "),
+            ({"type": "integer"}, "\r\n 30\r\n ", 30),
+            ({"type": "number"}, "\n 1.25\n ", 1.25),
+            ({"type": "string"}, "  keep\n    indentation  ", "  keep\n    indentation  "),
+            ({"type": "string"}, "\n  keep\n    indentation  \n", "  keep\n    indentation  "),
+            ({"type": "string"}, "\r\n  keep\r\n ", "\r\n  keep\r\n "),
+            ({"type": "string"}, " true ", " true "),
+            ({"type": "string"}, " null ", " null "),
+        ]
+        for kind, value, expected in (
+            ("boolean", "true", True), ("boolean", "false", False),
+            ("integer", "30", 30), ("object", '{"ok":true}', {"ok": True}),
+            ("string", "  keep  ", "  keep  "),
+        ):
+            for schema in (
+                {"type": [kind, "null"]},
+                {"anyOf": [{"type": kind}, {"type": "null"}]},
+                {"oneOf": [{"type": kind}, {"type": "null"}]},
+            ):
+                cases.append((schema, value, expected))
+                cases.append((schema, "\r\n null\r\n ", None))
+        for schema, value, expected in cases:
+            with self.subTest(schema=schema, value=value):
+                tools = [Tool(type="function", function=Function(
+                    name="probe", parameters={
+                        "type": "object", "properties": {"value": schema},
+                    },
+                ))]
+                text = ("<tool_call><function=probe><parameter=value>" + value
+                        + "</parameter></function></tool_call>")
+                result = Qwen3CoderDetector().detect_and_parse(text, tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(json.loads(result.calls[0].parameters), {"value": expected})
+                for cut in range(len(text) + 1):
+                    detector = Qwen3CoderDetector()
+                    calls = []
+                    for chunk in (text[:cut], text[cut:]):
+                        calls.extend(detector.parse_streaming_increment(chunk, tools).calls)
+                    self.assertEqual([call.name for call in calls if call.name], ["probe"])
+                    self.assertEqual(
+                        json.loads("".join(call.parameters for call in calls)),
+                        {"value": expected},
+                    )
+
     def test_complex_array_parameter(self):
         """
         Test parsing of complex array parameters.

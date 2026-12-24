@@ -745,13 +745,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 converter = Qwen3CoderDetector()
                 config = schema.get("properties", {})
                 for key, value in arguments.items():
-                    parameter_schema = config.get(key, {})
-                    if (
-                        isinstance(parameter_schema, dict)
-                        and parameter_schema.get("type") == "boolean"
-                        and value.lower() not in {"true", "false", "null"}
-                    ):
-                        return "invalid", end
+                    # Use exactly the downstream conversion before validating.
+                    # Invalid booleans remain strings and fail the schema below.
                     arguments[key] = converter._convert_param_value(
                         value, key, config, name
                     )

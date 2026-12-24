@@ -467,9 +467,17 @@ class TestQwen3Detector(CustomTestCase):
     def test_xml_parameter_conversion_matches_declared_schema(self):
         for kind, value, accepted in (
             ("integer", "42", True),
+            ("integer", "\r\n 42\r\n ", True),
             ("integer", "wrong", False),
             ("boolean", "true", True),
+            ("boolean", "\n false\n ", True),
+            ("boolean", "\r\n true\r\n ", True),
             ("boolean", "wrong", False),
+            ("boolean", " false trailing ", False),
+            ("boolean", " null ", False),
+            (["boolean", "null"], "\n true\n ", True),
+            (["boolean", "null"], "\n null\n ", True),
+            (["boolean", "null"], "wrong", False),
             ("array", '["Paris"]', True),
             ("array", "not-json", False),
         ):
@@ -486,6 +494,30 @@ class TestQwen3Detector(CustomTestCase):
                 call if accepted else "",
                 request=self.request(schema),
             )
+
+    def test_nullable_xml_scalars_still_obey_schema(self):
+        for parameter in (
+            {"type": ["boolean", "null"]},
+            {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+            {"oneOf": [{"type": "boolean"}, {"type": "null"}]},
+        ):
+            schema = {
+                "type": "object", "properties": {"city": parameter},
+                "required": ["city"], "additionalProperties": False,
+            }
+            for value, accepted in (("\r\n null\r\n ", True),
+                                    ("\n true\n ", True), (" maybe ", False)):
+                call = self.XML_CALL.replace("Paris", value)
+                self.assert_replay(
+                    "<think>" + call, "" if accepted else call,
+                    call if accepted else "", request=self.request(schema),
+                )
+        # Optional does not mean nullable. A missing argument is fine; null is not.
+        schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+        call = self.XML_CALL.replace("Paris", "null")
+        self.assert_replay("<think>" + call, call, "", request=self.request(schema))
+        call = self.XML_CALL.replace("<parameter=city>Paris</parameter>", "")
+        self.assert_replay("<think>" + call, "", call, request=self.request(schema))
 
     def test_explicit_close_uses_existing_normal_tool_path(self):
         self.assert_replay(

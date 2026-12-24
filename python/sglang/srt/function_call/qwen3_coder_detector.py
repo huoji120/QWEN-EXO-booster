@@ -102,16 +102,30 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 )
             return param_value
 
-        if (
-            isinstance(param_config[param_name], dict)
-            and "type" in param_config[param_name]
-        ):
-            param_type = str(param_config[param_name]["type"]).strip().lower()
-        else:
-            param_type = "string"
+        schema = param_config[param_name]
+        param_type = schema.get("type") if isinstance(schema, dict) else None
+        if param_type is None and isinstance(schema, dict):
+            alternatives = schema.get("anyOf", schema.get("oneOf", []))
+            if alternatives and all(
+                isinstance(branch, dict) and isinstance(branch.get("type"), str)
+                for branch in alternatives
+            ):
+                param_type = [branch["type"] for branch in alternatives]
+        nullable = isinstance(param_type, list) and "null" in param_type
+        if nullable:
+            nonnull_types = [kind for kind in param_type if kind != "null"]
+            # Resolve only an unambiguous nullable type, not arbitrary unions.
+            if len(nonnull_types) == 1:
+                param_type = nonnull_types[0]
+            if param_value.strip().lower() == "null":
+                return None
+        param_type = str(param_type or "string").strip().lower()
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
+            # Command/text whitespace is payload, not XML formatting.
             return param_value
-        elif (
+        if param_value.strip().lower() == "null":
+            return None
+        if (
             param_type.startswith("int")
             or param_type.startswith("uint")
             or param_type.startswith("long")
@@ -141,12 +155,16 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 )
             return param_value
         elif param_type in ["boolean", "bool", "binary"]:
-            param_value = param_value.lower()
-            if param_value not in ["true", "false"]:
-                logger.warning(
-                    f"Parsed value '{param_value}' of parameter '{param_name}' is not a boolean (`true` of `false`) in tool '{func_name}', degenerating to false."
-                )
-            return param_value == "true"
+            boolean_value = param_value.strip().lower()
+            if boolean_value in ("true", "false"):
+                return boolean_value == "true"
+            logger.warning(
+                "Parameter '%s' is not a boolean in tool '%s'; retaining the string value.",
+                param_name,
+                func_name,
+            )
+            # Let schema validation reject invalid literals; never invent false.
+            return param_value
         else:
             if (
                 param_type in ["object", "array", "arr"]

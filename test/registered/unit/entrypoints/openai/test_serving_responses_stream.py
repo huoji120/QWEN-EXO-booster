@@ -537,6 +537,51 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
         )
         return event_payloads(events), [item.model_dump() for item in nonstream]
 
+    def test_indented_typed_xml_arguments_reach_one_real_tool_event(self):
+        tool = {
+            "type": "function", "name": "run_shell",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"}, "pty": {"type": "boolean"},
+                    "timeout": {"type": "number"}, "name": {"type": ["string", "null"]},
+                    "ready": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+                },
+                "required": ["command", "pty"], "additionalProperties": False,
+            },
+        }
+        command = "  SAFE_SENTINEL_NOT_EXECUTED\n    preserve indentation  "
+        for boolean in ("true", "false"):
+            for explicit_close in (False, True):
+                prefix = "decide\n" + ("</think>" if explicit_close else "")
+                call = (
+                    "<tool_call>\n <function=run_shell>\n"
+                    " <parameter=command>" + command + "</parameter>\n"
+                    " <parameter=pty>\r\n " + boolean + "\r\n </parameter>\n"
+                    " <parameter=timeout>\n 30\n </parameter>\n"
+                    " <parameter=name>\n null\n </parameter>\n"
+                    " <parameter=ready>\n null\n </parameter>\n"
+                    " </function>\n </tool_call>"
+                )
+                for incremental in (False, True):
+                    with self.subTest(boolean=boolean, explicit=explicit_close,
+                                      incremental=incremental):
+                        payloads, nonstream = self._replay(
+                            [prefix, *list(call)], incremental=incremental, tools=[tool],
+                        )
+                        self.assertEqual(payloads[-1]["type"], "response.completed")
+                        for output in (payloads[-1]["response"]["output"], nonstream):
+                            calls = [item for item in output if item["type"] == "function_call"]
+                            self.assertEqual(len(calls), 1)
+                            self.assertEqual(calls[0]["name"], "run_shell")
+                            self.assertEqual(json.loads(calls[0]["arguments"]), {
+                                "command": command, "pty": boolean == "true",
+                                "timeout": 30, "name": None, "ready": None,
+                            })
+                        done = [event for event in payloads
+                                if event["type"] == "response.function_call_arguments.done"]
+                        self.assertEqual(len(done), 1)
+
     def _assert_one_call(self, payloads, nonstream, expected_reasoning):
         terminal = payloads[-1]
         self.assertEqual(terminal["type"], "response.completed")
