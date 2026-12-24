@@ -39,7 +39,7 @@ def check(path: Path, expected: str):
         raise ValueError(f'Flash-Next draft checksum mismatch: {path}')
 
 
-def _prepare_mtp(target: Path, metal: bool):
+def _prepare_mtp(target: Path, metal: bool, *, low_resource: bool = False):
     folder = target.parent
     def run(tool, *args):
         subprocess.run([sys.executable, '-B', str(TOOLS / tool), *args], check=True)
@@ -47,7 +47,8 @@ def _prepare_mtp(target: Path, metal: bool):
     # Keep interrupted range downloads resumable. Never publish a partial runtime.
     raw = folder / 'source/mtp'
     raw.mkdir(parents=True, exist_ok=True)
-    run('mtp_fetch.py', 'fetch', '--out', raw)
+    fetch_options = ['--low-resource'] if low_resource else []
+    run('mtp_fetch.py', 'fetch', '--out', raw, *fetch_options)
     run('mtp_fetch.py', 'verify', '--out', raw)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         gguf, out = Path(tmp) / 'mtp.gguf', Path(tmp) / 'runtime'
@@ -64,14 +65,15 @@ def _prepare_mtp(target: Path, metal: bool):
         out.rename(target)
 
 
-def draft_args(pack: Path, mode: str, *, prepare: bool, plan: bool, metal: bool = False) -> list[str]:
+def draft_args(pack: Path, mode: str, *, prepare: bool, plan: bool, metal: bool = False,
+               low_resource: bool = False) -> list[str]:
     if mode == 'off':
         return []
     folder = pack / 'draft'
     if mode == 'mtp':
         target = folder / ('mtp-metal' if metal else 'mtp')
         if prepare and not target.exists():
-            _prepare_mtp(target, metal)
+            _prepare_mtp(target, metal, low_resource=low_resource)
         elif not plan:
             for name, digest in (METAL_MTP if metal else MTP).items():
                 check(target / name, digest)

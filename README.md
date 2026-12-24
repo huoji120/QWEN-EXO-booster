@@ -98,7 +98,7 @@ python scripts/qwen_exo/build_local.py --prebuilt
 
 第一条命令安装 Python 依赖和 NVIDIA 运行库，第二条从 [GitHub Release](https://github.com/huoji120/QWEN-EXO-booster/releases/tag/local-win64-cu128-eec21bf3a5) 下载并校验引擎。无需安装 Visual Studio、CMake 或 CUDA Toolkit。也可以先下载 ZIP，再把本地 ZIP 路径传给 `--prebuilt`。不会覆盖已有的本机编译版本。
 
-包内含 SM75、80、86、89、90、120 的原生内核。RTX 4080（SM89）已在 Windows 验证，其他 GPU 未实机验证。若 RTX 50 系在长输入下出现问题，建议使用 CUDA 13+ 从源码编译。
+包内含 SM75、80、86、89、90、120 的原生内核。Windows 实测覆盖 RTX 4080（SM89）和低资源模式下的 RTX 5080 Laptop GPU（SM120）。若 RTX 50 系在长输入下出现问题，建议使用 CUDA 13+ 从源码编译。
 
 **Windows / Linux 源码编译**：使用 Python 3.11+、CMake 3.24+、Ninja、CUDA 12.8+ 和 C++20 工具链。Windows 安装 VS 2022 的“使用 C++ 的桌面开发”，Linux 使用与 CUDA 匹配的 GCC。
 
@@ -145,6 +145,10 @@ python3 scripts/qwen_exo/launch_local.py "${local_args[@]}"
 ```
 
 CUDA 可用 `--kv-resident 8192` 将完整 KV 放在主机内存，显存保留 8,192 个位置。Mac 由 Metal 管理统一内存，不传 CUDA 的 KV、线程、PCIe 或热缓存参数。
+
+**低资源模式**下，在准备和启动时都加上 `--low-resource`。准备 MTP 时，下载器按 16 MiB 分块读取大张量，断线后用原命令续传。默认只要仍有数据到达，就不会因预计剩余时间过长而退出。连续 5 分钟无数据仍会停止。设置 `STRATA_MTP_MAX_MIN` 可指定预计剩余时间上限（分钟），设为 `0` 则关闭这两项限制。
+
+Windows 11、RTX 5080 Laptop GPU 16 GB、32 GB 内存和 NVMe SSD 上实测了 FP32 LoRA + MTP。使用上面的 PowerShell 示例时，把 `--context-length` 改为 `8192`，把 `--kv-resident` 改为 `4096`，再往数组里加 `"--low-resource", "--ram-budget-gib", "0"`。未命中显存缓存的专家按需从 SSD 读取。客户端也设为 8,192 上下文，输入和输出共用此额度。
 
 #### 可选：训练版 PLE（FP8 逐行缩放）
 
