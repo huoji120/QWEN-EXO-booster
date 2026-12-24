@@ -30,8 +30,8 @@ def _physical_config():
     )
 
 
-@pytest.fixture
-def topology():
+@pytest.fixture(params=[2, 4, 6])
+def topology(request):
     config = _physical_config()
     model = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
     torch.nn.Module.__init__(model)
@@ -57,7 +57,7 @@ def topology():
         layers.append(layer)
     core.layers = torch.nn.ModuleList(layers)
     model.model = core
-    cache = prepare_rk_loop(model, config)
+    cache = prepare_rk_loop(model, config, steps=request.param)
     return model, config, cache
 
 
@@ -68,8 +68,8 @@ def _pool_config(config, cache, *, loop=True, host=False, draft_layers=0):
             get_num_kv_heads=lambda _: 2, head_dim=256, v_head_dim=256,
         ),
         mambaish_config=cache,
-        layer_info=SimpleNamespace(start_layer=0, end_layer=52 if loop else 48,
-                                   num_effective_layers=52 if loop else 48),
+        layer_info=SimpleNamespace(start_layer=0, end_layer=cache.num_hidden_layers if loop else 48,
+                                   num_effective_layers=cache.num_hidden_layers if loop else 48),
         server_args=SimpleNamespace(qwen4_rk_loop=loop, qwen4_host_kv_cache=host,
                                     kv_cache_dtype="nvfp4", enable_dsa_cache_layer_split=False),
         is_draft_worker=False, use_mla_backend=False, kv_cache_dtype=torch.uint8,
@@ -90,7 +90,7 @@ def test_loop_capacity_charges_one_qsa_layer_without_repeating_mtp(topology, hos
         baseline = DefaultPoolConfigurator(
             _pool_config(physical, physical, loop=False, host=host, draft_layers=draft_layers)
         )
-    layers = 13 + draft_layers
+    layers = len(cache.full_attention_layer_ids) + draft_layers
     # K+V: 2 heads * 256 dims * (half-byte payload + 1/16-byte block scale).
     raw = 576
     compressed_index = 128 * 2 // 4
@@ -110,10 +110,10 @@ def test_loop_recurrent_cached_views_and_spec_snapshots_do_not_alias(topology):
     _, physical, cache = topology
     with get_parallel().override(attn_tp_size=1):
         base_params, params = physical.mamba2_cache_params, cache.mamba2_cache_params
-    assert params.mamba_cache_per_req * 36 == base_params.mamba_cache_per_req * 39
+    assert params.mamba_cache_per_req * 36 == base_params.mamba_cache_per_req * len(params.layers)
     assert cache.short_conv_layer_ids == physical.short_conv_layer_ids
     assert cache.ngram_context_len == physical.ngram_context_len
-    assert cache.num_hidden_layers == 52 and physical.num_hidden_layers == 48
+    assert cache.num_hidden_layers in (52, 60, 68) and physical.num_hidden_layers == 48
     layers = params.layers
     pool = MambaPool.__new__(MambaPool)
     pool.mamba_cache = MambaPool.SpeculativeState(
@@ -125,7 +125,8 @@ def test_loop_recurrent_cached_views_and_spec_snapshots_do_not_alias(topology):
     req = HybridReqToTokenPool.__new__(HybridReqToTokenPool)
     req.mamba_map = {layer: index for index, layer in enumerate(layers)}
     req.mamba_pool, req.layer_transfer_counter = pool, None
-    for physical_id, logical_id in ((22, 48), (24, 50), (25, 51)):
+    for logical_id in (slot for slot in layers if slot >= 48):
+        physical_id = 22 + (logical_id - 48) % 4
         first, second = req.mamba2_layer_cache(physical_id), req.mamba2_layer_cache(logical_id)
         assert req.mamba2_layer_cache(logical_id) is second
         for old, new in ((first.conv[0], second.conv[0]), (first.temporal, second.temporal),
@@ -139,24 +140,24 @@ def test_loop_recurrent_cached_views_and_spec_snapshots_do_not_alias(topology):
 def test_repeated_qsa_compressed_and_partial_verify_state_are_isolated(topology):
     _, _, cache = topology
     ids = cache.full_attention_layer_ids
-    assert ids == [*range(3, 48, 4), 49]
+    assert ids == [*range(3, 48, 4), *range(49, cache.num_hidden_layers, 4)]
     pool = QSATokenToKVPool.__new__(QSATokenToKVPool)
     pool.qsa_num_request_slots, pool.qsa_compress_ratio = 3, 4
     pool.qsa_index_kv_heads, pool.qsa_index_head_dim = 1, 4
     pool.full_attention_layer_id_mapping = {layer: i for i, layer in enumerate(ids)}
     pool._init_qsa_pending_state(len(ids), "cpu")
     pool.qsa_compressed_k_buffer_pool = [torch.zeros(8, 1, 4) for _ in ids]
-    for layer in (23, 49):
+    for layer in (23, *range(49, cache.num_hidden_layers, 4)):
         pool.set_qsa_compressed_k_buffer(layer, torch.tensor([2]), torch.full((1, 1, 4), layer))
         pool.get_qsa_key_state_buffer(layer).fill_(layer)
     slots, _ = pool.prepare_qsa_verify(
         torch.tensor([1, 1, 1, 1]), torch.tensor([3, 4, 5, 6]),
         torch.tensor([3]), torch.tensor([0]), 4,
     )
-    for layer in (23, 49):
+    for layer in (23, *range(49, cache.num_hidden_layers, 4)):
         pool.get_qsa_verify_key_state_buffer(layer)[slots] = layer + 100
     pool.commit_qsa_state_after_verify(torch.tensor([1]), torch.tensor([1]), torch.arange(4)[None], 4)
-    for layer in (23, 49):
+    for layer in (23, *range(49, cache.num_hidden_layers, 4)):
         assert torch.all(pool.get_qsa_compressed_k_buffer(layer)[2] == layer)
         live = pool.get_qsa_key_state_buffer(layer)
         assert torch.all(live[7] == layer + 100)
@@ -166,9 +167,10 @@ def test_repeated_qsa_compressed_and_partial_verify_state_are_isolated(topology)
 
 def test_nvfp4_global_scales_address_logical_slot_not_compact_offset(topology):
     model, _, _ = topology
-    method = NVFP4KVCacheMethod(13, "cpu", attention_backend="qsa")
+    method = NVFP4KVCacheMethod(len(model.model.rk_loop_stages) // 4 + 12, "cpu", attention_backend="qsa")
     method.load_scales_from_model(model.model)
-    assert method.get_bmm_scales(49) == method.get_bmm_scales(23) == (23.25, 23.5)
+    for slot in range(49, 48 + len(model.model.rk_loop_stages), 4):
+        assert method.get_bmm_scales(slot) == method.get_bmm_scales(23) == (23.25, 23.5)
     assert method.get_bmm_scales(47) == (47.25, 47.5)
     assert method.get_bmm_scales(12) == (1.0, 1.0)
 
@@ -178,6 +180,7 @@ def _args(**overrides):
     text.architectures = ["Qwen4ExpForConditionalGeneration"]
     args = dict(
         get_model_config=lambda: SimpleNamespace(hf_config=text), device="cuda",
+        qwen4_rk_loop_steps=2,
         tp_size=1, pp_size=1, dp_size=1, ep_size=1, moe_dp_size=1, dcp_size=1,
         model_path="native", enable_lora=False, lora_paths=None,
         speculative_algorithm="EAGLE", speculative_draft_model_path="native",
@@ -191,6 +194,8 @@ def _args(**overrides):
 
 
 @pytest.mark.parametrize("overrides,error", [
+    ({"qwen4_rk_loop_steps": 3}, "steps must be 2, 4 or 6"),
+    ({"qwen4_rk_loop_steps": 7}, "steps must be 2, 4 or 6"),
     ({"speculative_draft_model_path": "other"}, "native MTP"),
     ({"speculative_eagle_topk": 2}, "topk=1"),
     ({"max_speculative_num_draft_tokens": 5}, "candidate ring"),
@@ -220,3 +225,11 @@ def test_loop_native_state_namespace_cannot_adopt_old_artifacts(tmp_path):
         backend="cuda", tp_size=1, dtype="bfloat16", quantization="modelopt_fp4",
         kv_cache_dtype="nvfp4", qwen4_rk_loop=True,
     )
+    args.qwen4_rk_loop_steps = 4
+    four = qwen_exo_model_state_directory(args)
+    assert four != new and four.name.endswith("-qwen4-rk4-22-25-b05")
+    args.qwen4_rk_loop_steps = 6
+    six = qwen_exo_model_state_directory(args)
+    assert six not in (four, new) and six.name.endswith("-qwen4-rk6-22-25-b05")
+    args.qwen4_rk_loop = False
+    assert qwen_exo_model_state_directory(args) == old

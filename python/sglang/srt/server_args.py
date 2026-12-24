@@ -2195,8 +2195,12 @@ class ServerArgs:
     ] = "pread"
     qwen4_rk_loop: A[
         bool,
-        "Experimental Flash-Next target-only RK loop: two stages on layers 22-25, sharing native LoRA weights.",
+        "Experimental Flash-Next target-only damped refinement on layers 22-25, sharing native LoRA weights.",
     ] = False
+    qwen4_rk_loop_steps: A[
+        int,
+        Arg(help="Total refinement stages per selected layer (not classical RK4); beta stays 0.5.", choices=[2, 4, 6]),
+    ] = 2
     qwen4_experimental_breakable_prefill: A[
         bool,
         "Opt in to Qwen4 TP1 breakable prefill for exact token buckets; unsupported requests run eagerly. Not full-prefill capture.",
@@ -3494,6 +3498,8 @@ class ServerArgs:
         self._handle_host_kv_compatibility()
 
     def _validate_qwen4_rk_loop(self):
+        if type(self.qwen4_rk_loop_steps) is not int or self.qwen4_rk_loop_steps not in (2, 4, 6):
+            raise ValueError("--qwen4-rk-loop-steps must be 2, 4 or 6")
         from sglang.srt.layers.attention.qsa.config import (
             QSA_VARIANT_COMPRESSED,
             parse_qsa_profile,

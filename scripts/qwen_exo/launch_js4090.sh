@@ -83,6 +83,7 @@ fi
 : "${QWEN_EXO_CUDA_GRAPH_BACKEND_PREFILL:=disabled}"
 : "${QWEN_EXO_QWEN4_EXPERIMENTAL_BREAKABLE_PREFILL:=0}"
 : "${QWEN_EXO_QWEN4_RK_LOOP:=0}"
+: "${QWEN_EXO_QWEN4_RK_LOOP_STEPS:=2}"
 : "${QWEN_EXO_CUDA_GRAPH_BS_PREFILL:=128 256 512 1024}"
 if [[ "${QWEN_EXO_CPU_EXPERT_PAGING}" == "1" ]]; then
   # CPU expert transfers remain eager-only. Disk PLE is staged before full
@@ -495,9 +496,13 @@ elif [[ "${QWEN_EXO_CUDA_GRAPH_MAX_BS}" =~ ^([1-9]|10)$ ]]; then
   unset decode_graph_buckets batch_size
 fi
 
+case "${QWEN_EXO_QWEN4_RK_LOOP_STEPS}" in
+  2|4|6) ;;
+  *) echo "QWEN_EXO_QWEN4_RK_LOOP_STEPS must be 2, 4 or 6." >&2; exit 1 ;;
+esac
 case "${QWEN_EXO_QWEN4_RK_LOOP}" in
   0) ;;
-  1) server_args+=( --qwen4-rk-loop ) ;;
+  1) server_args+=( --qwen4-rk-loop --qwen4-rk-loop-steps "${QWEN_EXO_QWEN4_RK_LOOP_STEPS}" ) ;;
   *)
     echo "QWEN_EXO_QWEN4_RK_LOOP must be 0 or 1." >&2
     exit 1

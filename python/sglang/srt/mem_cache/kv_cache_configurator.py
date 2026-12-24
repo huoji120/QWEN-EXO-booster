@@ -193,7 +193,9 @@ class KVCacheConfigurator:
 
             # The cache topology is private to this target runner. The shared HF
             # config, MTP draft, weight loader and expert inventory stay physical.
-            cache = prepare_rk_loop(self.model, self.hybrid_gdn_config)
+            cache = prepare_rk_loop(
+                self.model, self.hybrid_gdn_config, steps=self.server_args.qwen4_rk_loop_steps,
+            )
             self.mambaish_config = self.hybrid_gdn_config = cache
             self.layer_info = msgspec.structs.replace(
                 self.layer_info, end_layer=cache.num_hidden_layers,

@@ -49,6 +49,7 @@ def qwen_exo_topology_key(
     quantization: str | None = None,
     kv_cache_dtype: str | None = None,
     qwen4_rk_loop: bool = False,
+    qwen4_rk_loop_steps: int = 2,
 ) -> str:
     """Stable namespace for model-native artifacts that cannot cross topologies."""
 
@@ -60,7 +61,7 @@ def qwen_exo_topology_key(
             _topology_component(quantization),
             _topology_component(kv_cache_dtype),
         )
-    ) + ("-qwen4-rk2-22-25-b05" if qwen4_rk_loop else "")
+    ) + (f"-qwen4-rk{qwen4_rk_loop_steps}-22-25-b05" if qwen4_rk_loop else "")
 
 
 def qwen_exo_model_state_directory(server_args: Any) -> Path:
@@ -71,6 +72,7 @@ def qwen_exo_model_state_directory(server_args: Any) -> Path:
         quantization=str(getattr(server_args, "quantization", None) or "none"),
         kv_cache_dtype=str(getattr(server_args, "kv_cache_dtype", None) or "auto"),
         qwen4_rk_loop=getattr(server_args, "qwen4_rk_loop", False),
+        qwen4_rk_loop_steps=getattr(server_args, "qwen4_rk_loop_steps", 2),
     )
     return Path(server_args.qwen_exo_state_dir).expanduser() / "model-native" / topology
 
@@ -154,6 +156,7 @@ class HybridRuntimePolicy:
     quantization: str = "none"
     kv_cache_dtype: str = "auto"
     qwen4_rk_loop: bool = False
+    qwen4_rk_loop_steps: int = 2
 
     @classmethod
     def from_server_args(cls, server_args: Any) -> HybridRuntimePolicy:
@@ -186,6 +189,7 @@ class HybridRuntimePolicy:
             quantization=str(getattr(server_args, "quantization", None) or "none"),
             kv_cache_dtype=str(getattr(server_args, "kv_cache_dtype", None) or "auto"),
             qwen4_rk_loop=getattr(server_args, "qwen4_rk_loop", False),
+            qwen4_rk_loop_steps=getattr(server_args, "qwen4_rk_loop_steps", 2),
             logprob_chunk_size=chunk_size,
             workspace_safety_reserve_bytes=reserve_mib << 20,
         )
@@ -274,6 +278,7 @@ class HybridRuntimePolicy:
             quantization=self.quantization,
             kv_cache_dtype=self.kv_cache_dtype,
             qwen4_rk_loop=self.qwen4_rk_loop,
+            qwen4_rk_loop_steps=self.qwen4_rk_loop_steps,
         )
 
     @staticmethod

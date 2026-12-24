@@ -1,4 +1,4 @@
-"""Target-only, two-stage damped RK refinement for the Flash-Next HC stream."""
+"""Target-only damped K-stage refinement for the Flash-Next HC stream."""
 
 from copy import copy
 import logging
@@ -14,23 +14,32 @@ _WINDOW = range(22, 26)
 
 
 @triton.jit
-def _rk_finish_kernel(anchor, midpoint, second, size, BLOCK: tl.constexpr):
+def _rk_finish_kernel(anchor, midpoint, second, size, STEPS: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < size
     a = tl.load(anchor + offsets, mask, 0.0).to(tl.float32)
     m = tl.load(midpoint + offsets, mask, 0.0).to(tl.float32)
     b = tl.load(second + offsets, mask, 0.0).to(tl.float32)
-    tl.store(second + offsets, 0.5 * a + 0.25 * (m + b), mask)
+    if STEPS == 2:
+        result = 0.5 * a + 0.25 * (m + b)
+    else:
+        step: tl.constexpr = 1.0 / STEPS
+        result = 0.5 * a + 0.5 * ((1.0 - step) * m + step * b)
+    tl.store(second + offsets, result, mask)
 
 
 class _RKLayer:
     """Keep weights, adapters and expert routing on the physical layer."""
 
-    __slots__ = ("first", "second")
+    __slots__ = ("first", "second", "extra", "steps")
 
-    def __init__(self, first, second):
+    def __init__(self, first, second, *extra):
+        self.steps = 2 + len(extra)
+        if self.steps not in (2, 4, 6):
+            raise ValueError("Qwen4 RK refinement requires 2, 4 or 6 total stages")
         self.first = first
         self.second = second
+        self.extra = extra
 
     @property
     def _is_layer_to_capture(self):
@@ -44,13 +53,19 @@ class _RKLayer:
         anchor, first_residual = self.first(hidden_states=hidden_states, residual=None, **kwargs)
         if first_residual is not None:
             raise RuntimeError("Qwen4 RK first stage did not materialize its HC stream")
-        # Two half Euler steps with beta=1/2 on the original one-step output.
-        # The midpoint is rounded once to the layer's activation dtype.
-        midpoint = torch.lerp(hidden_states, anchor, 0.5)
+        # K Euler substeps of width 1/K, damped against the original output.
+        # This is not the classical fourth-order Runge-Kutta tableau.
+        step = 1.0 / self.steps
+        midpoint = torch.lerp(hidden_states, anchor, step)
         second, second_residual = self.second(hidden_states=midpoint, residual=None, **kwargs)
         if second_residual is not None:
             raise RuntimeError("Qwen4 RK second stage did not materialize its HC stream")
-        # Empty DP ranks must still enter both stages' MoE collectives.
+        for stage in self.extra:
+            midpoint = torch.lerp(midpoint, second, step)
+            second, stage_residual = stage(hidden_states=midpoint, residual=None, **kwargs)
+            if stage_residual is not None:
+                raise RuntimeError("Qwen4 RK refinement stage did not materialize its HC stream")
+        # Empty DP ranks must still enter every stage's MoE collectives.
         if not second.numel():
             return second, None
         # The final HC combine returns a fresh tensor. Reuse it for the blend;
@@ -61,12 +76,15 @@ class _RKLayer:
         ):
             size = second.numel()
             _rk_finish_kernel[(triton.cdiv(size, 512),)](
-                anchor, midpoint, second, size, BLOCK=512, enable_fp_fusion=False
+                anchor, midpoint, second, size, STEPS=self.steps, BLOCK=512, enable_fp_fusion=False
             )
         else:
             # Match the kernel's single final activation-dtype rounding. Two
             # in-place BF16 lerps would round the intermediate blend as well.
-            second.copy_(0.5 * anchor.float() + 0.25 * (midpoint.float() + second.float()))
+            if self.steps == 2:
+                second.copy_(0.5 * anchor.float() + 0.25 * (midpoint.float() + second.float()))
+            else:
+                second.copy_(0.5 * anchor.float() + 0.5 * ((1.0 - step) * midpoint.float() + step * second.float()))
         return second, None
 
 
@@ -129,10 +147,12 @@ def _stage_identity(layer, stage):
     return (*counts, raw_tensors)
 
 
-def prepare_rk_loop(model, config):
+def prepare_rk_loop(model, config, steps=2):
     """Bind views once and return a cache-only topology, never a weight config."""
     from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 
+    if type(steps) is not int or steps not in (2, 4, 6):
+        raise ValueError("Qwen4 RK refinement requires 2, 4 or 6 total stages")
     if not isinstance(model, Qwen4ExpForConditionalGeneration) or config is None:
         raise ValueError("Qwen4 RK loop requires the native Flash-Next target")
     core = model.model
@@ -160,11 +180,11 @@ def prepare_rk_loop(model, config):
             raise ValueError(f"Qwen4 RK loop layer type or PLE mismatch at {i}")
 
     cache = copy(config)
-    cache.layer_types = [*kinds, *(kinds[i] for i in _WINDOW)]
+    cache.layer_types = [*kinds, *(kinds[i] for _ in range(steps - 1) for i in _WINDOW)]
     cache.num_hidden_layers = len(cache.layer_types)
     stages = []
     forwards = list(core.layers)
-    for slot, i in enumerate(_WINDOW, start=len(kinds)):
+    for slot, i in enumerate((i for _ in range(steps - 1) for i in _WINDOW), start=len(kinds)):
         layer = core.layers[i]
         stage = _second_stage(layer, slot)
         parameters, buffers, raw_tensors = _stage_identity(layer, stage)
@@ -174,14 +194,15 @@ def prepare_rk_loop(model, config):
             i, slot, parameters, buffers, raw_tensors,
         )
         stages.append(stage)
-        forwards[i] = _RKLayer(layer, stage)
+    for offset, i in enumerate(_WINDOW):
+        forwards[i] = _RKLayer(core.layers[i], *stages[offset::len(_WINDOW)])
     # Plain tuples keep the original state_dict, expert and adapter inventories.
     core.rk_loop_stages = tuple(stages)
     core.rk_loop_forwards = tuple(forwards)
     logger.info(
-        "Qwen4 target RK K=2 beta=0.5 physical=%s cache=%s physical_layers=48 logical_states=%s "
+        "Qwen4 target RK K=%s beta=0.5 physical=%s cache=%s physical_layers=48 logical_states=%s "
         "native_lora=%s adapter=%s adapter_sha256=%s",
-        list(_WINDOW), [layer.layer_id for layer in stages], cache.num_hidden_layers,
+        steps, list(_WINDOW), [layer.layer_id for layer in stages], cache.num_hidden_layers,
         adapter["adapter_schema"] if adapter is not None else "off",
         adapter.get("name") if adapter is not None else None,
         adapter.get("adapter_sha256") if adapter is not None else None,

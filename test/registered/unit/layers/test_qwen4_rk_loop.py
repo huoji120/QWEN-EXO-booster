@@ -157,8 +157,8 @@ class _BreakableQSA(_Layer):
 
 
 def _batch(width=8):
-    return SimpleNamespace(cache=torch.zeros(52, width, dtype=torch.bfloat16),
-                           indexer=torch.zeros(52, width, dtype=torch.bfloat16))
+    return SimpleNamespace(cache=torch.zeros(68, width, dtype=torch.bfloat16),
+                           indexer=torch.zeros(68, width, dtype=torch.bfloat16))
 
 
 def _reference(first, second, inputs, batch):
@@ -206,11 +206,12 @@ def test_real_hc_lora_arithmetic_input_ownership_and_state(qsa, rows):
 
 
 @pytest.mark.parametrize("qsa", [False, True])
-def test_full_prefix_matches_cached_continuation(qsa):
+@pytest.mark.parametrize("steps", [2, 4, 6])
+def test_full_prefix_matches_cached_continuation(qsa, steps):
     torch.manual_seed(17)
     first = _Layer(23 if qsa else 22, qsa)
-    second = _second_stage(first, 49 if qsa else 48)
-    loop = _RKLayer(first, second)
+    stages = [_second_stage(first, (49 if qsa else 48) + 4 * i) for i in range(steps - 1)]
+    loop = _RKLayer(first, *stages)
     inputs = torch.randn(6, 32).bfloat16()
     full, chunks = _batch(), _batch()
     with torch.no_grad():
@@ -288,13 +289,14 @@ def test_bfloat16_finish_rounds_once_and_preserves_anchor_midpoint():
     torch.testing.assert_close(seen[0], midpoint, rtol=0, atol=0)
 
 
-def test_empty_rank_still_executes_both_collective_stages():
+@pytest.mark.parametrize("steps", [2, 4, 6])
+def test_empty_rank_still_executes_all_collective_stages(steps):
     calls = []
     def stage(**kwargs):
         calls.append(len(calls))
         return kwargs["hidden_states"], None
-    result, residual = _RKLayer(stage, stage)(hidden_states=torch.empty(0, 32), residual=None)
-    assert calls == [0, 1]
+    result, residual = _RKLayer(*([stage] * steps))(hidden_states=torch.empty(0, 32), residual=None)
+    assert calls == list(range(steps))
     assert result.shape == (0, 32) and residual is None
 
 
@@ -343,18 +345,60 @@ def _model_fixture():
     return model, SimpleNamespace(layers_block_type=kinds, layer_types=kinds, num_hidden_layers=48)
 
 
-def test_prepare_keeps_physical_weight_inventory_and_appends_logical_dispatch():
+@pytest.mark.parametrize("steps", [2, 4, 6])
+def test_prepare_keeps_physical_weight_inventory_and_appends_logical_dispatch(steps):
     model, config = _model_fixture()
     pointers = {k: v.data_ptr() for k, v in model.state_dict().items()}
-    cache = prepare_rk_loop(model, config)
+    cache = prepare_rk_loop(model, config, steps=steps)
+    count = 48 + 4 * (steps - 1)
     assert config.num_hidden_layers == 48 and len(config.layer_types) == 48
-    assert cache.num_hidden_layers == 52
+    assert cache.num_hidden_layers == count
     assert pointers == {k: v.data_ptr() for k, v in model.state_dict().items()}
     layers = compute_attention_and_moe_layers(model.model)
-    assert [layer.layer_id for layer in layers.attention_layers] == list(range(52))
-    for physical, logical in zip(range(22, 26), range(48, 52)):
+    assert [layer.layer_id for layer in layers.attention_layers] == list(range(count))
+    for logical in range(48, count):
+        physical = 22 + (logical - 48) % 4
         assert model.model.layers[physical].layer_id == physical
         assert layers.moe_layers[logical] is layers.moe_layers[physical]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires an authorized isolated CUDA window"))])
+@pytest.mark.parametrize("steps", [4, 6])
+def test_multi_stage_refinement_matches_independent_substep_reference(dtype, device, steps):
+    # Cross a Triton block boundary and exercise a partial final block.
+    inputs = torch.tensor([[0.9921875, -0.375, 1.25]], dtype=dtype, device=device).repeat(173, 1)
+    original = inputs.clone()
+    calls = []
+    coefficients = [(0.75, 0.125), (-0.25, 0.375), (0.5, -0.125), (1.25, 0.25),
+                    (-0.5, 0.125), (0.875, -0.25)][:steps]
+    step = 1.0 / steps
+    stages = []
+    for index, (scale, bias) in enumerate(coefficients):
+        def stage(index=index, scale=scale, bias=bias, **kwargs):
+            calls.append((index, kwargs["hidden_states"].clone()))
+            return (kwargs["hidden_states"].float() * scale + bias).to(dtype), None
+        stages.append(stage)
+    anchor = (inputs.float() * coefficients[0][0] + coefficients[0][1]).to(dtype)
+    current = torch.lerp(inputs, anchor, step)
+    for scale, bias in coefficients[1:-1]:
+        output = (current.float() * scale + bias).to(dtype)
+        current = torch.lerp(current, output, step)
+    last = (current.float() * coefficients[-1][0] + coefficients[-1][1]).to(dtype)
+    expected = (0.5 * anchor.float() + 0.5 * ((1.0 - step) * current.float() + step * last.float())).to(dtype)
+    actual, residual = _RKLayer(*stages)(hidden_states=inputs, residual=None)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(inputs, original, rtol=0, atol=0)
+    assert [index for index, _ in calls] == list(range(steps)) and residual is None
+
+
+@pytest.mark.parametrize("steps", [0, 1, 3, 5, 7, True])
+def test_invalid_stage_count_is_transactional(steps):
+    model, config = _model_fixture()
+    with pytest.raises(ValueError, match="2, 4 or 6"):
+        prepare_rk_loop(model, config, steps=steps)
+    assert model.model.rk_loop_forwards is None
 
 
 @pytest.mark.parametrize("bad", ["kind", "ple", "qsa", "lora"])
@@ -375,13 +419,13 @@ def test_invalid_window_is_transactional(bad):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an authorized isolated CUDA window")
 @pytest.mark.parametrize("qsa", [False, True])
-@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("depth", [1, 2, 4, 6])
 def test_cuda_stateful_hc_lora_prefix_incremental_and_graph(qsa, depth):
     torch.manual_seed(7)
     physical, logical = (23, 49) if qsa else (22, 48)
     first = _Layer(physical, qsa).to(device="cuda")
-    second = _second_stage(first, logical)
-    execute = first if depth == 1 else _RKLayer(first, second)
+    stages = [_second_stage(first, logical + 4 * i) for i in range(depth - 1)]
+    execute = first if depth == 1 else _RKLayer(first, *stages)
     inputs = torch.randn(6, 32, device="cuda", dtype=torch.bfloat16)
     full, chunks, replay = (_batch() for _ in range(3))
     for batch in (full, chunks, replay):
@@ -410,7 +454,9 @@ def test_cuda_stateful_hc_lora_prefix_incremental_and_graph(qsa, depth):
             torch.testing.assert_close(replay.cache, full.cache, rtol=0, atol=0)
             torch.testing.assert_close(replay.indexer, full.indexer, rtol=0, atol=0)
         assert replay.cache[physical].count_nonzero()
-        assert bool(replay.cache[logical].count_nonzero()) == (depth == 2)
+        assert bool(replay.cache[logical].count_nonzero()) == (depth > 1)
+        for stage in stages:
+            assert replay.cache[stage.layer_id].count_nonzero()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an authorized isolated CUDA window")

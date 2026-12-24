@@ -117,6 +117,7 @@ class QwenExoConfig:
     knowledge_retrieval_mode: Literal["file"] = "file"
     memory_enabled: bool = True
     qwen4_rk_loop: bool = False
+    qwen4_rk_loop_steps: int = 2
 
     def __post_init__(self) -> None:
         if type(self.memory_enabled) is not bool:
@@ -313,6 +314,7 @@ class QwenExoConfig:
         return cls(
             memory_enabled=memory_enabled,
             qwen4_rk_loop=getattr(server_args, "qwen4_rk_loop", False),
+            qwen4_rk_loop_steps=getattr(server_args, "qwen4_rk_loop_steps", 2),
             state_directory=Path(server_args.qwen_exo_state_dir).expanduser(),
             knowledge_directory=Path(server_args.qwen_exo_knowledge_dir).expanduser(),
             policy_data_directory=Path(
@@ -517,6 +519,7 @@ class QwenExoConfig:
             quantization=self.quantization,
             kv_cache_dtype=self.kv_cache_dtype,
             qwen4_rk_loop=self.qwen4_rk_loop,
+            qwen4_rk_loop_steps=self.qwen4_rk_loop_steps,
         )
 
     @property
@@ -596,4 +599,5 @@ class QwenExoConfig:
             "backend": self.backend,
             "topology_key": self.topology_key,
             "qwen4_rk_loop": self.qwen4_rk_loop,
+            "qwen4_rk_loop_steps": self.qwen4_rk_loop_steps,
         }
