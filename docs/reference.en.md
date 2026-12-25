@@ -913,6 +913,25 @@ python3 scripts/qwen_exo/check_kernels.py
 python3 scripts/qwen_exo/smoke_contracts.py
 ```
 
+The expectations default to the reference rig (2 × SM89, ≥ 48 GB per GPU, CUDA 12.6,
+container overlay at `/sgl-workspace/sglang`). On other hardware they can be relaxed
+with the variables below; with none of them set the behaviour is unchanged:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `QWEN_EXO_EXPECT_GPU_COUNT` | `2` | Expected number of GPUs |
+| `QWEN_EXO_EXPECT_CUDA_CAPABILITY` | `8.9` | Expected compute capability, accepts `8.6` / `sm86`; comma separated allows several |
+| `QWEN_EXO_MIN_DEVICE_MEMORY_BYTES` | `48000000000` | Minimum memory per GPU, accepts suffixes such as `23GiB` |
+| `QWEN_EXO_EXPECT_TORCH_CUDA` | `12.6` | Expected CUDA version; comma separated allows several |
+| `QWEN_EXO_SOURCE_ROOT` | `/sgl-workspace/sglang` | Source root accepted by `check_imports.py`; a native install points it at the repository `python/` tree |
+
+```bash
+QWEN_EXO_EXPECT_GPU_COUNT=4 QWEN_EXO_EXPECT_CUDA_CAPABILITY=8.6 \
+QWEN_EXO_MIN_DEVICE_MEMORY_BYTES=23GiB python3 scripts/qwen_exo/check_cuda.py
+QWEN_EXO_SOURCE_ROOT=$PWD/python python3 scripts/qwen_exo/check_imports.py --basic
+```
+
+
 ## Layout
 
 ```text

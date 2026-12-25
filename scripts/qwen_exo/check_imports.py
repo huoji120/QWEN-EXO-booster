@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 from pathlib import Path
 
 BASIC_MODULES = (
@@ -22,6 +23,11 @@ FULL_MODULES = BASIC_MODULES + (
     "sglang.srt.models.qwen3_5",
     "sglang.srt.models.qwen3_vl",
 )
+# The container overlay.  A native (non-container) install loads the same
+# reviewed tree from the repository checkout, so QWEN_EXO_SOURCE_ROOT can name
+# that tree instead; leaving it unset keeps the container expectation.
+REVIEWED_SOURCE_ROOT = "/sgl-workspace/sglang"
+SOURCE_ROOT_ENV = "QWEN_EXO_SOURCE_ROOT"
 
 
 def parse_args() -> argparse.Namespace:
@@ -34,13 +40,28 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def reviewed_source_roots() -> list[Path]:
+    raw = os.environ.get(SOURCE_ROOT_ENV, "").strip()
+    if not raw:
+        return [Path(REVIEWED_SOURCE_ROOT)]
+    entries = [entry.strip() for entry in raw.split(os.pathsep) if entry.strip()]
+    if not entries:
+        raise RuntimeError(f"{SOURCE_ROOT_ENV}={raw!r} does not name a source root")
+    return [Path(entry).resolve() for entry in entries]
+
+
 def main() -> int:
     args = parse_args()
     modules = BASIC_MODULES if args.basic else FULL_MODULES
     imported = {name: importlib.import_module(name) for name in modules}
     source = Path(imported["sglang"].__file__).resolve()
-    if Path("/sgl-workspace/sglang") not in source.parents:
-        raise RuntimeError(f"SGLang did not load from the reviewed overlay: {source}")
+    roots = reviewed_source_roots()
+    if not any(root in source.parents for root in roots):
+        raise RuntimeError(
+            "SGLang did not load from the reviewed overlay: "
+            f"{source} is not under {' or '.join(str(root) for root in roots)} "
+            f"(override with {SOURCE_ROOT_ENV})"
+        )
 
     import torch
 
@@ -49,6 +70,7 @@ def main() -> int:
         "torch": torch.__version__,
         "torch_cuda": torch.version.cuda,
         "sglang_source": str(source),
+        "reviewed_source_roots": [str(root) for root in roots],
         "mode": "basic" if args.basic else "full",
         "modules": list(imported),
     }

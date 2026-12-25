@@ -917,6 +917,24 @@ python3 scripts/qwen_exo/check_kernels.py
 python3 scripts/qwen_exo/smoke_contracts.py
 ```
 
+预检的期望值默认对应参考机型（2 × SM89、单卡 ≥ 48 GB、CUDA 12.6、容器内
+`/sgl-workspace/sglang`）。在其他机型上可用下列变量放宽；全部不设置时行为与之前完全一致：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `QWEN_EXO_EXPECT_GPU_COUNT` | `2` | 期望的 GPU 数量 |
+| `QWEN_EXO_EXPECT_CUDA_CAPABILITY` | `8.9` | 期望算力，接受 `8.6` / `sm86`；逗号分隔表示允许多档 |
+| `QWEN_EXO_MIN_DEVICE_MEMORY_BYTES` | `48000000000` | 单卡最小显存，接受 `23GiB` 这类后缀 |
+| `QWEN_EXO_EXPECT_TORCH_CUDA` | `12.6` | 期望的 CUDA 版本；逗号分隔表示允许多档 |
+| `QWEN_EXO_SOURCE_ROOT` | `/sgl-workspace/sglang` | `check_imports.py` 认可的源码根；原生安装指向仓库的 `python/` 目录 |
+
+```bash
+QWEN_EXO_EXPECT_GPU_COUNT=4 QWEN_EXO_EXPECT_CUDA_CAPABILITY=8.6 \
+QWEN_EXO_MIN_DEVICE_MEMORY_BYTES=23GiB python3 scripts/qwen_exo/check_cuda.py
+QWEN_EXO_SOURCE_ROOT=$PWD/python python3 scripts/qwen_exo/check_imports.py --basic
+```
+
+
 ## 目录
 
 ```text
