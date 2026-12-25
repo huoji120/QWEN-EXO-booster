@@ -37,7 +37,8 @@ docker build \
   --tag "${QWEN_EXO_IMAGE}" \
   .
 
-# check_cuda.py is the dual-RTX-4090 x86_64 preflight (SM89, CUDA 12.6).
+# check_cuda.py is the x86_64 preflight; it defaults to the dual-RTX-4090 rig
+# (SM89, 48 GB, CUDA 12.6) and honours the QWEN_EXO_EXPECT_* overrides.
 if [[ "${host_arch}" != aarch64 && "${host_arch}" != arm64 ]]; then
   docker run --rm --gpus all \
     "${QWEN_EXO_IMAGE}" \
