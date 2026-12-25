@@ -80,6 +80,9 @@ def test_capability_formats(text, expected):
     ("name", "value"),
     [
         ("QWEN_EXO_EXPECT_GPU_COUNT", "two"),
+        ("QWEN_EXO_EXPECT_GPU_COUNT", "0"),
+        ("QWEN_EXO_MIN_DEVICE_MEMORY_BYTES", "-1GiB"),
+        ("QWEN_EXO_EXPECT_CUDA_CAPABILITY", "-8.6"),
         ("QWEN_EXO_MIN_DEVICE_MEMORY_BYTES", "lots"),
         ("QWEN_EXO_MIN_DEVICE_MEMORY_BYTES", "10TiB"),
         ("QWEN_EXO_EXPECT_CUDA_CAPABILITY", "sm"),

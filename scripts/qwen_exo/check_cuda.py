@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from typing import NoReturn
 
 import torch
 
@@ -26,7 +27,7 @@ _MEMORY_SUFFIXES = (
 )
 
 
-def _fail(name: str, raw: str) -> None:
+def _fail(name: str, raw: str) -> NoReturn:
     raise SystemExit(f"invalid {name}={raw!r}")
 
 
@@ -35,10 +36,12 @@ def _env_int(name: str, default: int) -> int:
     if not raw:
         return default
     try:
-        return int(raw.replace("_", ""))
+        value = int(raw.replace("_", ""))
     except ValueError:
         _fail(name, raw)
-        raise
+    if value < 1:
+        _fail(name, raw)
+    return value
 
 
 def _env_bytes(name: str, default: int) -> int:
@@ -56,7 +59,8 @@ def _env_bytes(name: str, default: int) -> int:
         value = int(text)
     except ValueError:
         _fail(name, raw)
-        raise
+    if value < 0:
+        _fail(name, raw)
     return value * factor
 
 
@@ -67,7 +71,6 @@ def _env_list(name: str, default: str) -> list[str]:
     items = [item.strip() for item in raw.split(",") if item.strip()]
     if not items:
         _fail(name, raw)
-        raise
     return items
 
 
@@ -82,12 +85,9 @@ def _parse_capability(text: str, name: str) -> tuple[int, int]:
         major, minor = value[:-1], value[-1:]
     else:
         _fail(name, raw)
-        raise
-    try:
-        return int(major), int(minor)
-    except ValueError:
+    if not major.isdecimal() or not minor.isdecimal():
         _fail(name, raw)
-        raise
+    return int(major), int(minor)
 
 
 def main() -> int:
