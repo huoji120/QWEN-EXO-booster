@@ -188,7 +188,7 @@ class TestQwen3Detector(CustomTestCase):
         )
         self.assertEqual(normal, "answer")
 
-    def test_streaming_quoted_complete_json_across_chunks_stays_reasoning(self):
+    def test_streaming_quoted_complete_json_is_tool_call(self):
         chunks = [
             "<think>Quote this call in `",
             '<tool_call>{"name":"run","arguments":{}}</tool_call>`',
@@ -201,11 +201,14 @@ class TestQwen3Detector(CustomTestCase):
             reasoning += result.reasoning_text
             normal += result.normal_text
 
+        self.assertEqual(reasoning, "Quote this call in `")
         self.assertEqual(
-            reasoning,
-            'Quote this call in `<tool_call>{"name":"run","arguments":{}}</tool_call>`',
+            normal,
+            '<tool_call>{"name":"run","arguments":{}}</tool_call>`'
+            + self.detector.think_end_token
+            + "answer",
         )
-        self.assertEqual(normal, "answer")
+        self.assertFalse(self.detector._in_reasoning)
 
     def test_streaming_complete_json_tool_call_closes_reasoning(self):
         chunks = [
@@ -328,20 +331,24 @@ class TestQwen3Detector(CustomTestCase):
             self.assertEqual("".join(part.reasoning_text for part in results), "I will look up. ")
             self.assertEqual("".join(part.normal_text for part in results), self.XML_CALL)
 
-    def test_quoted_and_fenced_examples_then_real_call_all_splits(self):
+    def test_quoted_and_fenced_examples_direct_match_all_splits(self):
         for opening, closing in (("`", "`"), ("```xml\n", "\n```"), ('"', '"'), ("'", "'")):
             example = "Example: " + opening + self.XML_CALL + closing + " Now call. "
             self.assert_replay(
                 "<think>" + example + self.XML_CALL,
-                example,
-                self.XML_CALL,
+                "Example: " + opening,
+                self.XML_CALL + closing + " Now call. " + self.XML_CALL,
                 request=self.request(),
             )
         for call in (self.XML_CALL, self.JSON_CALL):
             example = "Example: " + call + "\n"
-            self.assert_replay("<think>" + example + self.XML_CALL, example, self.XML_CALL)
+            self.assert_replay(
+                Qwen3Detector().think_start_token + example + self.XML_CALL,
+                "Example: ",
+                call + "\n" + self.XML_CALL,
+            )
 
-    def test_quoted_think_end_cannot_promote_another_example(self):
+    def test_quoted_think_end_inside_call_direct_match_all_splits(self):
         for opening, closing in (("`", "`"), ("```xml\n", "\n```"), ('"', '"'), ("'", "'")):
             example = (
                 "Example: " + opening
@@ -350,16 +357,42 @@ class TestQwen3Detector(CustomTestCase):
             )
             self.assert_replay(
                 "<think>" + example + self.XML_CALL,
-                example,
-                self.XML_CALL,
+                "Example: " + opening,
+                self.XML_CALL.replace("Paris", Qwen3Detector().think_end_token)
+                + "\n"
+                + self.XML_CALL
+                + closing
+                + " Now call. "
+                + self.XML_CALL,
                 request=self.request(),
             )
 
-    def test_escaped_quotes_and_nonmatching_tick_runs(self):
-        example = 'Quoted "say \\"hello\\" ' + self.XML_CALL + '"; now call. '
-        self.assert_replay("<think>" + example + self.XML_CALL, example, self.XML_CALL)
-        example = "``one ` " + self.XML_CALL + " ` two`` Now call. "
-        self.assert_replay("<think>" + example + self.XML_CALL, example, self.XML_CALL)
+    def test_escaped_quotes_and_nonmatching_tick_runs_direct_match(self):
+        think = Qwen3Detector().think_start_token
+        prefix = 'Quoted "say \\"hello\\" '
+        self.assert_replay(
+            think + prefix + self.XML_CALL + '"; now call. ' + self.XML_CALL,
+            prefix,
+            self.XML_CALL + '"; now call. ' + self.XML_CALL,
+        )
+        prefix = "``one ` "
+        self.assert_replay(
+            think + prefix + self.XML_CALL + " ` two`` Now call. " + self.XML_CALL,
+            prefix,
+            self.XML_CALL + " ` two`` Now call. " + self.XML_CALL,
+        )
+
+    def test_unclosed_inline_quotes_direct_match_valid_call(self):
+        think = Qwen3Detector().think_start_token
+        for opening in ('"', "'", "`"):
+            for linebreak in ("", "\n", "\n\n"):
+                prefix = "Before " + opening + "unfinished reasoning." + linebreak
+                self.assert_replay(
+                    think + prefix + self.XML_CALL,
+                    prefix,
+                    self.XML_CALL,
+                    request=self.request(),
+                )
 
     def test_invalid_candidate_does_not_block_later_real_call(self):
         for invalid in (

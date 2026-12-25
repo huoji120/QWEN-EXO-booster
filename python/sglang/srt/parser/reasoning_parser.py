@@ -343,31 +343,11 @@ class Qwen3Detector(BaseReasoningFormatDetector):
 
     tool_call_end_token = "</tool_call>"
 
-    @staticmethod
-    def _scan_backticks(in_code: bool, text: str) -> bool:
-        index = 0
-        while index < len(text):
-            if text[index] != "`":
-                index += 1
-                continue
-            while index < len(text) and text[index] == "`":
-                index += 1
-            in_code = not in_code
-        return in_code
-
-    def _inside_backticks(self, text: str, position: int) -> bool:
-        return self._scan_backticks(self._reasoning_in_backticks, text[:position])
-
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
         buffer_start = self._input_length - len(self._buffer)
         self._input_length += len(new_text)
         if not self._recover_tools:
-            result = super().parse_streaming_increment(new_text)
-            if result.reasoning_text:
-                self._reasoning_in_backticks = self._scan_backticks(
-                    self._reasoning_in_backticks, result.reasoning_text
-                )
-            return result
+            return super().parse_streaming_increment(new_text)
         self._buffer += new_text
         if self._implicit_end_pending:
             return StreamingParseResult(normal_text=self._consume_late_end())
@@ -414,7 +394,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     # A verified control ID closes THINK independently of what
                     # follows it. Discard stale quote state, not tool admission.
                     self._guard_answer = True
-                    self._quote = self._line_context = self._last_char = ""
+                    self._quote = self._last_char = ""
                     self._escaped = False
                     self._code_ticks = self._candidate_search_from = 0
                     self._buffer = normal
@@ -423,9 +403,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             tool_start = text.startswith(self.tool_start_token, position)
             if tool_start:
                 self._saw_tool_candidate = True
-            if tool_start and not self._quote and not self._inline_example() and (
-                not self._code_ticks or self._recover_mismatched_inline(buffer_start + position)
-            ):
+            if tool_start:
                 status, end = self._complete_tool_call(remaining)
                 if status == "pending":
                     break
@@ -488,10 +466,6 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     if (
                         status == "valid"
                         and self._request is not None
-                        and not self._quote
-                        and not self._code_ticks
-                        and not self._answer_example
-                        and not self._inline_example()
                         and not (
                             block[len(self.tool_start_token):].lstrip().startswith("{")
                             and "<function=" in block
@@ -500,7 +474,6 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                         # Arguments are opaque; their quotes must not affect
                         # the next call, even with multiple calls in one delta.
                         pos += end
-                        self._line_context = ""
                         continue
                     parts.extend((text[start:pos], block.replace("<", "&lt;")))
                     pos += len(block)
@@ -509,10 +482,6 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 if tail.startswith(self._answer_markers[1:]):
                     parts.extend((text[start:pos], "&lt;"))
                     start = pos + 1
-            if char == "\n" and self._line_context.strip():
-                self._answer_example = self._inline_example()
-            elif not char.isspace():
-                self._answer_example = False
             self._advance_quote(char)
             pos += 1
         self._buffer = text[pos:]
@@ -533,42 +502,21 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 reasoning, self._pending_reasoning = self._pending_reasoning, ""
         return StreamingParseResult(reasoning_text=reasoning, normal_text=normal)
 
-    def _recover_mismatched_inline(self, position):
-        # A lone inline opener followed by an accidental double closer can
-        # swallow a subsequent standalone call. Never promote an ordinary XML
-        # spelling, quoted example, or a fenced block to a tool boundary.
-        tail = self._mismatched_tail
-        return (
-            self._code_ticks == 1 and self._verified_tool_start == position
-            and self._tool_schemas and tail is not None
-            and re.fullmatch(r"[^`\"'<>\r\n]*[.!?。！？][ \t]*\r?\n[ \t]*\r?\n[ \t]*", tail)
-            and not re.search(r"\b(example|format|syntax|template|literal|quote|quoted)\b|示例|举例|例如", tail, re.I)
-        )
-
     def _finish_tick_run(self):
         if self._tick_run:
             if not self._quote:
-                if self._code_ticks == 1 and self._tick_run == 2:
-                    self._mismatched_tail = "" if not self._inline_example() else None
-                else:
-                    self._mismatched_tail = None
                 if not self._code_ticks:
                     self._code_ticks = self._tick_run
                 elif self._code_ticks == self._tick_run:
                     self._code_ticks = 0
-                    self._line_context = ""
             self._tick_run = 0
 
     def _advance_quote(self, char: str):
-        # Count complete backtick runs, not chunks: inline and fenced examples
-        # must stay quoted even if every backtick arrives separately.
+        # Count complete backtick runs, not chunks.
         if char == "`" and not self._quote:
             self._tick_run += 1
         else:
             self._finish_tick_run()
-            if self._mismatched_tail is not None:
-                tail = self._mismatched_tail
-                self._mismatched_tail = tail + char if len(tail) < 256 else None
             if not self._code_ticks:
                 if self._escaped:
                     self._escaped = False
@@ -577,23 +525,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 elif self._quote:
                     if char == self._quote:
                         self._quote = ""
-                        self._line_context = ""
                 elif char == '"' or (char == "'" and not self._last_char.isalnum()):
                     self._quote = char
         self._last_char = char
-        if char == "\n":
-            self._line_context = ""
-        elif not (self._quote or self._code_ticks or char == "`"):
-            self._line_context = (self._line_context + char)[-256:]
-
-    def _inline_example(self) -> bool:
-        # Explicit example/format introductions are not execution boundaries.
-        # This guard intentionally abstains; it cannot infer semantic intent.
-        return re.search(
-            r"\b(?:example|format|syntax|template|literal|quote|quoted)\b[^.!?\n]*$",
-            self._line_context,
-            re.IGNORECASE,
-        ) is not None
 
     def _consume_late_end(self) -> str:
         # Only the whitespace-delimited boundary immediately after a recovered
@@ -816,9 +750,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=text)
 
     def _tool_call_boundary_status(self, text: str, tool_idx: int) -> str:
-        """Do not close reasoning on quoted or placeholder tool examples."""
-        if self._inside_backticks(text, tool_idx):
-            return "invalid"
+        """Do not close reasoning on incomplete or placeholder tool calls."""
         body_start = tool_idx + len(self.tool_start_token or "")
         body = text[body_start:]
         stripped = body.lstrip()
@@ -870,17 +802,14 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         request=None,
         recover_tools: bool = True,
     ):
-        self._reasoning_in_backticks = False
         self._input_length = 0
         self._verified_think_end = None
         self._verified_tool_start = None
-        self._mismatched_tail = None
         # Only the serving layer may attest its own injected cutoff boundary.
         # This is separate from evidence about model-generated token IDs.
         self._forced_think_end = None
         self._recover_tools = recover_tools and type(self) is Qwen3Detector
         self._guard_answer = False
-        self._answer_example = False
         self._request = request
         self._tool_schemas = {}
         self._forced_tool = None
@@ -908,7 +837,6 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         self._code_ticks = 0
         self._tick_run = 0
         self._last_char = ""
-        self._line_context = ""
         self._saw_tool_candidate = False
         self._implicit_end_pending = False
         self._candidate_search_from = 0
