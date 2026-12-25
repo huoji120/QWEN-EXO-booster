@@ -334,11 +334,14 @@ WINDOW_S = 180.0            # the pace is judged over this long (and not before 
 MAX_MINUTES = 30.0          # given up when the rest would take longer than this at the pace of the last WINDOW_S seconds (STRATA_MTP_MAX_MIN, 0 = never)
 
 
-def max_minutes() -> float:
+def max_minutes(*, low_resource=False) -> float:
+    # An explicit low-resource MTP preparation requires the draft to finish.
+    # Keep the idle timeout even when we don't impose an ETA limit.
+    default = float("inf") if low_resource else MAX_MINUTES
     try:
-        return float((os.environ.get("STRATA_MTP_MAX_MIN") or "").strip() or MAX_MINUTES)
+        return float((os.environ.get("STRATA_MTP_MAX_MIN") or "").strip() or default)
     except ValueError:
-        return MAX_MINUTES
+        return default
 
 
 def verdict(p, source: str, max_min: float, idle_s=None, now=None):
@@ -364,15 +367,16 @@ class Watchdog(threading.Thread):
     draft layer is optional, so a download that crawls (Hugging Face throttled a Linux box to 40 KB/s: hours of silence, #7918) must not hold
     the install.  What came is kept; the next run resumes it."""
 
-    def __init__(self, progress, source: str, every: float = 5.0, exit_fn=None, out=None):
+    def __init__(self, progress, source: str, every: float = 5.0, exit_fn=None, out=None, *, low_resource=False):
         super().__init__(daemon=True, name="mtp-watchdog")
+        self.low_resource = low_resource
         self.p, self.source, self.every, self.out = progress, source, every, out or sys.stderr
         self.exit_fn = exit_fn or os._exit
         self.stop = threading.Event()
         self.said = -1e9
 
     def check(self):
-        v = verdict(self.p, self.source, max_minutes())
+        v = verdict(self.p, self.source, max_minutes(low_resource=self.low_resource))
         if v is None:
             return None
         kind, words = v
@@ -583,10 +587,13 @@ def pinned():
     return bool(pins())
 
 
-def pick_chunk(nbytes: int, workers: int) -> int:
+def pick_chunk(nbytes: int, workers: int, *, low_resource=False) -> int:
     """The size of one range request.  Many small ranges cost a request each (seconds before the first byte on Hugging Face's Xet CDN, and
     a TCP slow start); the tensor is cut so that each connection gets about one range: 64 MiB for a 1 GiB tensor over 16 connections, at
-    most 256 MiB, at least 16 MiB.  One connection: 64 MiB as before."""
+    most 256 MiB, at least 16 MiB.  One connection: 64 MiB as before.
+    In low-resource mode use 16 MiB ranges so even 32 workers fit the 512 MiB read-ahead window."""
+    if low_resource:
+        return 16 << 20
     if workers <= 1:
         return 64 << 20
     per = -(-nbytes // workers)
@@ -661,7 +668,7 @@ def inventory(out):
     return rows
 
 
-def fetch(out, only, table=None):
+def fetch(out, only, table=None, *, low_resource=False):
     inv_path = os.path.join(out, "mtp-inventory.json")
     tdir = os.path.join(out, "tensors")
     inv = None
@@ -690,7 +697,7 @@ def fetch(out, only, table=None):
     source = urllib.parse.urlsplit(REPO).netloc or REPO
     print("  The draft layer's tensors: %d (%.2f GB), read from %s (%s)" % (len(todo), sum(r["bytes"] for r in todo) / 1e9, source, repo_label(REPO)),
           file=sys.stderr, flush=True)
-    Watchdog(progress, source).start()
+    Watchdog(progress, source, low_resource=low_resource).start()
     if table is None:
         table = pins()
     if not table:
@@ -698,7 +705,7 @@ def fetch(out, only, table=None):
               file=sys.stderr, flush=True)
     for r in todo:
         path = os.path.join(tdir, r["name"] + ".bin")
-        chunk = pick_chunk(r["bytes"], workers)
+        chunk = pick_chunk(r["bytes"], workers, low_resource=low_resource)
         want = table.get(r["name"])
         if table and want is None:
             sys.exit("%s is not one of the tensors this revision's draft layer is pinned to: the checkpoint is not the one Strata expects" % r["name"])
@@ -788,6 +795,8 @@ def main():
     ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
+    ap.add_argument("--low-resource", action="store_true",
+                    help="Fetch in 16 MiB ranges and keep downloading while data arrives unless STRATA_MTP_MAX_MIN is set")
     ap.add_argument("--family", choices=sorted(FAMILY_ALIASES),
                     help="named checkpoint family for pinned MTP tensors (default: qwen3.8-flash-next; "
                          "pass --family qwen4-35b-a3b or --family qwen4 for Qwen4-35B-A3B)")
@@ -815,7 +824,7 @@ def main():
         if table is None:
             table = pins()
         resolve_repo()
-        inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only, table)
+        inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only, table, low_resource=a.low_resource)
     except netpolicy.NetFailure as e:                # the server did not answer, or no connection: one plain sentence, not a traceback
         print("  [X]  " + e.headline("the draft layer"), file=sys.stderr)
         print("       " + e.next_step(), file=sys.stderr)

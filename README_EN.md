@@ -98,7 +98,7 @@ python scripts/qwen_exo/build_local.py --prebuilt
 
 The first command installs Python dependencies and NVIDIA runtime libraries. The second downloads and verifies the engine from [GitHub Releases](https://github.com/huoji120/QWEN-EXO-booster/releases/tag/local-win64-cu128-eec21bf3a5). No Visual Studio, CMake or CUDA Toolkit is required. For offline installation, pass the downloaded ZIP path to `--prebuilt`. Existing local builds are preserved.
 
-The package includes native kernels for SM75, 80, 86, 89, 90 and 120. Hardware verification covers the RTX 4080 (SM89) on Windows. If long prompts cause problems on RTX 50 series GPUs, build from source with CUDA 13+.
+The package includes native kernels for SM75, 80, 86, 89, 90 and 120. Windows testing covers the RTX 4080 (SM89) and the RTX 5080 Laptop GPU (SM120) in low-resource mode. If long prompts cause problems on RTX 50 series GPUs, build from source with CUDA 13+.
 
 **Windows / Linux source build**: install Python 3.11+, CMake 3.24+, Ninja, CUDA 12.8+ and a C++20 toolchain. Use VS 2022 with Desktop development with C++ on Windows or a CUDA-compatible GCC on Linux.
 
@@ -145,6 +145,10 @@ python3 scripts/qwen_exo/launch_local.py "${local_args[@]}"
 ```
 
 On CUDA, `--kv-resident 8192` keeps the full KV cache in host RAM and 8,192 positions on the GPU. Metal manages unified memory. Omit CUDA's KV, CPU worker, PCIe and adapter-cache flags on Mac.
+
+For **low-resource mode**, add `--low-resource` to both preparation and launch. MTP preparation reads large tensors in 16 MiB ranges. Rerun the same command to resume after an interruption. By default a slow transfer can continue as long as data arrives. Five minutes without data still stops the download. Set `STRATA_MTP_MAX_MIN` to cap the estimated remaining minutes, or set it to `0` to disable both limits.
+
+FP32 LoRA + MTP was tested on Windows 11 with an RTX 5080 Laptop GPU (16 GB), 32 GB RAM and an NVMe SSD. In the PowerShell example, change `--context-length` to `8192`, change `--kv-resident` to `4096` and add `"--low-resource", "--ram-budget-gib", "0"` to the array. The engine reads experts that miss the GPU cache from SSD on demand. Set the client context to 8,192 tokens total for input and output.
 
 #### Optional: trained PLE with per-row FP8 scales
 

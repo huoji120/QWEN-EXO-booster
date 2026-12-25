@@ -46,7 +46,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument('--cache-dir', type=Path, help='Private pack cache on a local SSD outside the repository')
     ap.add_argument('--expert-profile', type=Path, help='Optional full Basalt v1 or Strata STRP expert ranking')
     ap.add_argument('--low-resource', action='store_true',
-                    help='Prefer SSD streaming, smaller prompt buffers and 8K default context')
+                    help='Prefer SSD streaming, smaller prompt buffers, 8K default context and 16 MiB MTP download chunks')
     ap.add_argument('--context-length', type=int, help='Total context; never extended beyond the model')
     ap.add_argument('--ram-budget-gib', type=int, help='CUDA expert RAM cap; 0 streams cold experts from SSD')
     ap.add_argument('--kv-offload', choices=('auto', 'on', 'off'), default='auto',
@@ -492,7 +492,8 @@ def main() -> int:
     if adapter:
         adapter.check_files(model)
     if opts.prepare_only:
-        draft_args(pack.folder, opts.drafting, prepare=True, plan=False, metal=pack.metal)
+        draft_args(pack.folder, opts.drafting, prepare=True, plan=False, metal=pack.metal,
+                   low_resource=opts.low_resource)
         return 0
     # Packing can take minutes. Replan against current RAM before starting,
     # keeping the chosen context and the adapter's host reservation.
