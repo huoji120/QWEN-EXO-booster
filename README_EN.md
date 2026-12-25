@@ -144,6 +144,8 @@ python3 scripts/qwen_exo/launch_local.py "${local_args[@]}" --prepare-only
 python3 scripts/qwen_exo/launch_local.py "${local_args[@]}"
 ```
 
+For long prompts on CUDA, add `--prefill auto:16384` to the launch command. The engine can process up to 16,384 prompt tokens per chunk and automatically choose a smaller chunk to fit VRAM. Check `engine.prefill_cap` at `/metrics` after startup. This leaves the context length unchanged. With a separate QXL adapter, the defaults remain `auto:8192` in normal mode and a fixed `1024` with `--low-resource`. An explicit `--prefill auto:8192` or `--prefill auto:16384` overrides either default.
+
 On CUDA, `--kv-resident 8192` keeps the full KV cache in host RAM and 8,192 positions on the GPU. Metal manages unified memory. Omit CUDA's KV, CPU worker, PCIe and adapter-cache flags on Mac.
 
 For **low-resource mode**, add `--low-resource` to both preparation and launch. MTP preparation reads large tensors in 16 MiB ranges. Rerun the same command to resume after an interruption. By default a slow transfer can continue as long as data arrives. Five minutes without data still stops the download. Set `STRATA_MTP_MAX_MIN` to cap the estimated remaining minutes, or set it to `0` to disable both limits.
