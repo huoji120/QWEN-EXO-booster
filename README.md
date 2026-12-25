@@ -144,6 +144,8 @@ python3 scripts/qwen_exo/launch_local.py "${local_args[@]}" --prepare-only
 python3 scripts/qwen_exo/launch_local.py "${local_args[@]}"
 ```
 
+在 CUDA 上处理长提示词时，可在启动命令中加 `--prefill auto:16384`。每批最多预填充 16,384 个 token，显存紧张时引擎会自动缩小分块。运行后可在 `/metrics` 的 `engine.prefill_cap` 查看实际值。这个设置不改变上下文长度。省略该参数时，独立 QXL 适配器沿用常规模式的 `auto:8192` 或 `--low-resource` 下的固定分块 `1024`。显式指定 `--prefill auto:8192` 或 `--prefill auto:16384` 会覆盖上述默认值。
+
 CUDA 可用 `--kv-resident 8192` 将完整 KV 放在主机内存，显存保留 8,192 个位置。Mac 由 Metal 管理统一内存，不传 CUDA 的 KV、线程、PCIe 或热缓存参数。
 
 #### 可选：训练版 PLE（FP8 逐行缩放）

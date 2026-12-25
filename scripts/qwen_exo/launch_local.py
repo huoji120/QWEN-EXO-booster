@@ -42,6 +42,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument('--lora-cache-mib', type=int, help='CUDA memory for the hottest routed adapter rows (0: mapped only)')
     ap.add_argument('--pool-workers', type=int, help='CUDA CPU expert workers (omit for engine default)')
     ap.add_argument('--pcie-frac', type=float, help='GPU share of expert misses, 0..1 (omit for adaptive)')
+    ap.add_argument('--prefill', choices=('auto:8192', 'auto:16384'),
+                    help='CUDA automatic prefill ceiling. The engine can select a smaller chunk to fit VRAM.')
     ap.add_argument('--hash-base', action='store_true', help='With --plan-only, hash all GGUFs for adapter publication')
     ap.add_argument('--cache-dir', type=Path, help='Private pack cache on a local SSD outside the repository')
     ap.add_argument('--expert-profile', type=Path, help='Optional full Basalt v1 or Strata STRP expert ranking')
@@ -294,7 +296,7 @@ def runtime_options(opts, model: ModelFiles, pack: Pack, memory, gpu_bytes: int 
         if adapter:
             # auto:N has a minimum ceiling of 8192, even for N=1024.
             chunk = '1024' if tight else 'auto:8192'
-        args += ['--prefill', chunk]
+        args += ['--prefill', opts.prefill or chunk]
         if adapter:
             env.update(STRATA_EXPERT_NIBBLE='0', STRATA_DEC_BATCH='1', STRATA_KQP_CUDA='0',
                        STRATA_EXPERT_I8='1')
@@ -415,6 +417,8 @@ def check_engine(exe: Path, kind: str, model: ModelFiles, env: dict[str, str], *
 def main() -> int:
     opts = parser().parse_args()
     kind = backend()
+    if kind == 'metal' and opts.prefill:
+        raise ValueError('--prefill requires CUDA')
     if opts.model_name is not None and not (opts.model_name and all(
             c.isascii() and (c.isalnum() or c in '._-/') for c in opts.model_name)):
         raise ValueError('--model-name must use ASCII letters, numbers, dot, underscore, slash or hyphen')
@@ -516,6 +520,8 @@ def main() -> int:
     if not pack.metal:
         # Strata's fit_start preserves an explicit user window, including zero.
         config['user_args'] = ['--kv-resident', str(kv['window'])]
+        if opts.prefill:
+            config['user_args'].extend(['--prefill', opts.prefill])
         for flag in ('--spec', '--pool-workers', '--pcie-frac'):
             if flag in args:
                 i = args.index(flag)
