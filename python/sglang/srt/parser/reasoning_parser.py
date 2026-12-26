@@ -325,6 +325,14 @@ class DeepSeekR1Detector(BaseReasoningFormatDetector):
         # https://github.com/sgl-project/sglang/pull/3202#discussion_r1950153599
 
 
+class InvalidToolCallError(ValueError):
+    """A streamed call failed validation after its header was emitted."""
+
+
+class IncompleteToolCallError(InvalidToolCallError):
+    """A streamed XML call ended before the enclosing tool boundary."""
+
+
 class Qwen3Detector(BaseReasoningFormatDetector):
     """
     Detector for Qwen3 models (e.g., Qwen/Qwen3-235B-A22B).
@@ -349,10 +357,10 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         if not self._recover_tools:
             return super().parse_streaming_increment(new_text)
         self._buffer += new_text
-        if self._implicit_end_pending:
-            return StreamingParseResult(normal_text=self._consume_late_end())
         if self._guard_answer:
             return StreamingParseResult(normal_text=self._guarded_answer_delta())
+        if self._implicit_end_pending:
+            return StreamingParseResult(normal_text=self._consume_late_end())
         text = self._buffer
         position = 0
         reasoning = []
@@ -377,6 +385,10 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 # Repeated leading start markers are not reasoning payload.
                 continue
             if not self._in_reasoning:
+                if self._guard_xml:
+                    self._guard_answer = True
+                    self._buffer = text[position:]
+                    return StreamingParseResult(normal_text=self._guarded_answer_delta())
                 self._buffer = ""
                 return StreamingParseResult(normal_text=text[position:])
             if char != "`":
@@ -390,7 +402,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 self._in_reasoning = False
                 normal = text[position + len(self.think_end_token) :]
                 self._buffer = ""
-                if quoted_close and not forced_close:
+                if self._guard_xml or (quoted_close and not forced_close):
                     # A verified control ID closes THINK independently of what
                     # follows it. Discard stale quote state, not tool admission.
                     self._guard_answer = True
@@ -400,10 +412,21 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     self._buffer = normal
                     normal = self._guarded_answer_delta()
                 return self._recovery_result("".join(reasoning), normal, complete=True)
-            tool_start = text.startswith(self.tool_start_token, position)
-            if tool_start:
+            if text.startswith(self.tool_start_token, position):
                 self._saw_tool_candidate = True
-            if tool_start:
+                if self._stream_xml and (header := self._declared_xml_header(remaining)):
+                    # Give the native coder the header now, not at </tool_call>.
+                    # Its first name delta closes the reasoning item on the wire.
+                    self._in_reasoning = False
+                    self._guard_answer = True
+                    self._implicit_end_pending = True
+                    self._xml_parts.append(header)
+                    self._buffer = remaining[len(header):]
+                    return self._recovery_result(
+                        "".join(reasoning),
+                        header + self._guarded_answer_delta(),
+                        complete=True,
+                    )
                 status, end = self._complete_tool_call(remaining)
                 if status == "pending":
                     break
@@ -412,10 +435,13 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     self._buffer = remaining[end:]
                     self._in_reasoning = False
                     self._implicit_end_pending = True
+                    self._guard_answer = self._guard_xml
+                    rest = (
+                        self._guarded_answer_delta()
+                        if self._guard_answer else self._consume_late_end()
+                    )
                     return self._recovery_result(
-                        "".join(reasoning),
-                        remaining[:end] + self._consume_late_end(),
-                        complete=True,
+                        "".join(reasoning), remaining[:end] + rest, complete=True
                     )
                 if end:
                     # A rejected complete block is opaque reasoning. Its payload
@@ -438,51 +464,105 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         "<parameter=", "</parameter>",
     )
 
+    _xml_header = re.compile(r"<tool_call>\s*<function=([A-Za-z0-9_][A-Za-z0-9_.:-]*)>")
+
+    def _declared_xml_header(self, text: str) -> Optional[str]:
+        match = self._xml_header.match(text)
+        if not match or match[1] not in self._tool_schemas:
+            return None
+        if self._forced_tool and match[1] != self._forced_tool:
+            return None
+        return match[0]
+
     def _guarded_answer_delta(self, *, final=False) -> str:
-        """Stream prose after a verified quote override; gate each call separately."""
+        """Forward XML deltas once; validate the entire call before closing it."""
         text = self._buffer
         start = pos = 0
         parts = []
         while pos < len(text):
-            char = text[pos]
-            if char != "`":
-                self._finish_tick_run()
-            if char == "<":
-                tail = text[pos:]
-                if not final and any(
-                    token.startswith(tail) and token != tail for token in self._answer_markers
-                ):
-                    break
-                if tail.startswith(self.tool_start_token):
-                    status, end = self._complete_tool_call(tail)
-                    if not end and status == "invalid":
-                        close = tail.find(self.tool_call_end_token)
-                        if close >= 0:
-                            end = close + len(self.tool_call_end_token)
-                    if not end and not final:
-                        break
-                    self._candidate_search_from = 0
-                    block = tail[:end] if end else tail
-                    if (
-                        status == "valid"
-                        and self._request is not None
-                        and not (
-                            block[len(self.tool_start_token):].lstrip().startswith("{")
-                            and "<function=" in block
-                        )
+            if self._xml_parts:
+                # Only keep a possible split closing tag in the input buffer.
+                # The validation copy is joined once, never rescanned per token.
+                close = self.tool_call_end_token
+                end = text.find(close, pos)
+                limit = len(text) if end < 0 else end
+                if text.find("<function=", pos, limit) >= 0 or text.find(
+                    self.tool_start_token, pos, limit
+                ) >= 0:
+                    raise InvalidToolCallError("Nested XML tool call")
+                if end < 0:
+                    cut = text.rfind("<", pos)
+                    if cut < 0 or not any(
+                        marker.startswith(text[cut:])
+                        for marker in (close, "<function=", self.tool_start_token)
                     ):
-                        # Arguments are opaque; their quotes must not affect
-                        # the next call, even with multiple calls in one delta.
-                        pos += end
-                        continue
-                    parts.extend((text[start:pos], block.replace("<", "&lt;")))
-                    pos += len(block)
-                    start = pos
+                        cut = len(text)
+                    if cut > pos:
+                        self._xml_parts.append(text[pos:cut])
+                    pos = cut
+                    break
+                end += len(close)
+                self._xml_parts.append(text[pos:end])
+                block = "".join(self._xml_parts)
+                self._xml_parts.clear()
+                self._candidate_search_from = 0
+                if self._complete_tool_call(block) != ("valid", len(block)):
+                    raise InvalidToolCallError("Invalid streamed XML tool call")
+                pos = end
+                if self._implicit_end_pending:
+                    parts.append(text[start:pos])
+                    self._buffer = text[pos:]
+                    text = self._consume_late_end()
+                    if self._implicit_end_pending:
+                        return "".join(parts)
+                    start = pos = 0
+                continue
+            if self._implicit_end_pending:
+                text = self._consume_late_end()
+                if self._implicit_end_pending:
+                    return ""
+                start = pos = 0
+                continue
+            pos = text.find("<", pos)
+            if pos < 0:
+                pos = len(text)
+                break
+            tail = text[pos:]
+            if not final and any(
+                token.startswith(tail) and token != tail for token in self._answer_markers
+            ):
+                break
+            if tail.startswith(self.tool_start_token):
+                if self._stream_xml and (header := self._declared_xml_header(tail)):
+                    self._xml_parts.append(header)
+                    pos += len(header)
                     continue
-                if tail.startswith(self._answer_markers[1:]):
-                    parts.extend((text[start:pos], "&lt;"))
-                    start = pos + 1
-            self._advance_quote(char)
+                status, end = self._complete_tool_call(tail)
+                if not end and status == "invalid":
+                    close = tail.find(self.tool_call_end_token)
+                    if close >= 0:
+                        end = close + len(self.tool_call_end_token)
+                if not end and not final:
+                    break
+                self._candidate_search_from = 0
+                block = tail[:end] if end else tail
+                if (
+                    status == "valid"
+                    and self._request is not None
+                    and not (
+                        block[len(self.tool_start_token):].lstrip().startswith("{")
+                        and "<function=" in block
+                    )
+                ):
+                    pos += end
+                    continue
+                parts.extend((text[start:pos], block.replace("<", "&lt;")))
+                pos += len(block)
+                start = pos
+                continue
+            if tail.startswith(self._answer_markers[1:]):
+                parts.extend((text[start:pos], "&lt;"))
+                start = pos + 1
             pos += 1
         self._buffer = text[pos:]
         if not parts:
@@ -556,11 +636,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         raise ValueError(f"Not a JSON constant: {value}")
 
     def _complete_tool_call(self, text: str) -> Tuple[str, int]:
-        """Recognize one complete protocol block, not arbitrary reasoning.
-
-        Quoting is a conservative syntactic guard, not proof of semantic intent.
-        The downstream tool detector still owns parsing and execution routing.
-        """
+        """Validate a complete block against the request, without dispatching it."""
         body_start = len(self.tool_start_token)
         body = text[body_start:].lstrip()
         body_start = len(text) - len(body)
@@ -719,6 +795,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             previous_content=self.previous_content,
             request=self._request,
         )
+        # One-shot parsing can validate before releasing any bytes.
+        detector._guard_xml = self._guard_xml
+        detector._tool_schemas = self._tool_schemas
         detector._verified_think_end = self._verified_think_end
         detector._verified_tool_start = self._verified_tool_start
         detector._forced_think_end = self._forced_think_end
@@ -732,7 +811,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
     def finish(self) -> StreamingParseResult:
         if not self._recover_tools:
             return super().finish()
-        if self._guard_answer:
+        if self._xml_parts:
+            raise IncompleteToolCallError("Truncated streamed XML tool call")
+        if self._guard_answer and not self._implicit_end_pending:
             return StreamingParseResult(normal_text=self._guarded_answer_delta(final=True))
         text, self._buffer = self._buffer, ""
         if self._implicit_end_pending:
@@ -810,6 +891,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         self._forced_think_end = None
         self._recover_tools = recover_tools and type(self) is Qwen3Detector
         self._guard_answer = False
+        self._guard_xml = False
+        self._stream_xml = False
+        self._xml_parts = []
         self._request = request
         self._tool_schemas = {}
         self._forced_tool = None
@@ -2063,6 +2147,8 @@ class ReasoningParser:
         force_reasoning: Optional[bool] = None,
         request: ChatCompletionRequest = None,
         tokenizer=None,
+        *,
+        xml_tools=None,
     ):
         if not model_type:
             raise ValueError("Model type must be specified")
@@ -2112,6 +2198,19 @@ class ReasoningParser:
             kwargs["recover_tools"] = model_type.lower() in {"qwen3", "qwen3-thinking"}
             kwargs["request"] = request
         self.detector = detector_class(**kwargs)
+        if (
+            type(self.detector) is Qwen3Detector
+            and self.detector._recover_tools
+            and xml_tools
+            and getattr(request, "tool_choice", None) != "none"
+        ):
+            # Bind the same tool declarations used by the downstream coder.
+            self.detector._guard_xml = self.detector._stream_xml = True
+            self.detector._tool_schemas = {
+                tool.function.name: tool.function.parameters or {}
+                for tool in xml_tools
+                if tool.type == "function"
+            }
         self._think_end_evidence = (
             _QwenThinkEndEvidence(tokenizer)
             if model_type.lower() in {"qwen3", "qwen3-thinking"}
@@ -2168,6 +2267,11 @@ class ReasoningParser:
         self._observe_forced_boundary(forced_reasoning_end)
         ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
+
+    def check_tool_stream_complete(self) -> None:
+        """Check even if the producer ended without a terminal text delta."""
+        if type(self.detector) is Qwen3Detector and self.detector._xml_parts:
+            raise IncompleteToolCallError("Truncated streamed XML tool call")
 
     def parse_stream_end(self) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: flush any detector-specific buffered state once

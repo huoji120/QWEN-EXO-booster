@@ -632,12 +632,66 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                         payloads, nonstream = self._replay(list(raw), incremental=incremental)
                         self._assert_one_call(payloads, nonstream, "I will use the declared tool.")
 
-    def test_quoted_example_then_real_call_keeps_example_in_reasoning(self):
-        reasoning = "Quoted example:\n```xml\n" + self.CALL + "\n```\nNow call it.\n"
-        for parts in ([reasoning + self.CALL], list(reasoning + self.CALL)):
-            with self.subTest(chunks=len(parts)):
-                payloads, nonstream = self._replay(parts)
-                self._assert_one_call(payloads, nonstream, reasoning)
+    def test_fenced_and_following_calls_are_emitted_once_each(self):
+        raw = "Quoted example:\n```xml\n" + self.CALL + "\n```\nNow call it.\n" + self.CALL
+        for parts in ([raw], list(raw)):
+            payloads, nonstream = self._replay(parts)
+            for items in (payloads[-1]["response"]["output"], nonstream):
+                calls = [item for item in items if item["type"] == "function_call"]
+                self.assertEqual([c["name"] for c in calls], ["run_shell"] * 2)
+                self.assertNotEqual(calls[0]["call_id"], calls[1]["call_id"])
+
+    def test_xml_events_arrive_before_next_engine_chunk(self):
+        for prefix in ("Reason.\n", 'Unclosed `\n', "Reason.</think>\n"):
+            for incremental in (False, True):
+                with self.subTest(prefix=prefix, incremental=incremental):
+                    seen = []
+                    parts = [
+                        prefix + " <tool", "_call>\n <fun", "ction=run_shell>",
+                        "\n <parameter=command>first <\n second</para", "meter>",
+                        "\n </function>", "\n </tool", "_call>",
+                    ]
+
+                    async def generate():
+                        full = ""
+                        for index, part in enumerate(parts):
+                            full += part
+                            yield _engine_chunk(part if incremental else full, index + 1)
+                            seen.append(len(events))
+                        yield _engine_chunk("" if incremental else full, len(parts), finish=True)
+
+                    async def collect():
+                        request = self._request()
+                        async for event in self._serving(incremental).responses_stream_generator_non_harmony(
+                            request, sampling_params={}, result_generator=generate(),
+                            model_name="x", tokenizer=Mock(),
+                            request_metadata=RequestResponseMetadata(request_id=request.request_id),
+                        ):
+                            events.append(event)
+
+                    events = []
+                    asyncio.run(collect())
+                    payloads = event_payloads(events)
+                    added = [i for i, event in enumerate(payloads)
+                             if event["type"] == "response.output_item.added"
+                             and event["item"]["type"] == "function_call"]
+                    self.assertEqual(len(added), 1)
+                    self.assertTrue(seen[1] <= added[0] < seen[2])
+                    self.assertEqual(payloads[added[0]]["item"]["name"], "run_shell")
+
+                    def args(n):
+                        return "".join(
+                            event["delta"] for event in payloads[:n]
+                            if event["type"] == "response.function_call_arguments.delta"
+                        )
+                    self.assertEqual(args(seen[3]), "")
+                    self.assertEqual(args(seen[4]) + "}", args(seen[5]))
+                    expected = {"command": "first <\n second"}
+                    self.assertEqual(json.loads(args(seen[5])), expected)
+                    self.assertEqual(payloads[-1]["type"], "response.completed")
+                    done = [e for e in payloads if e["type"] == "response.function_call_arguments.done"]
+                    self.assertEqual([json.loads(e["arguments"]) for e in done], [expected])
+                    self.assertFalse(any(e["type"] == "response.output_text.delta" for e in payloads))
 
     def test_explicit_think_close_preserves_normal_tool_routing(self):
         payloads, nonstream = self._replay(list("Reasoning.\n</think>" + self.CALL))
@@ -648,10 +702,6 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
             ("none", self.CALL, {"tool_choice": "none"}),
             ("no_tools", self.CALL, {"tools": []}),
             ("unknown", self.CALL.replace("function=run_shell", "function=unknown"), {}),
-            ("missing_required", "<tool_call><function=run_shell></function></tool_call>", {}),
-            ("unexpected_argument", self.CALL.replace("parameter=command", "parameter=unknown"), {}),
-            ("incomplete", self.CALL.removesuffix("</tool_call>"), {}),
-            ("quoted", "```xml\n" + self.CALL + "\n```", {}),
         ]
         for label, text, overrides in cases:
             for incremental in (False, True):
@@ -667,13 +717,31 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                         for event in payloads
                     ))
 
-    def test_length_terminal_flushes_incomplete_call_as_reasoning(self):
-        raw = "Still reasoning.\n" + self.CALL.removesuffix("</tool_call>")
-        payloads, nonstream = self._replay(list(raw), finish_type="length")
-        self.assertEqual(payloads[-1]["type"], "response.incomplete")
-        for items in (payloads[-1]["response"]["output"], nonstream):
-            self.assertEqual([item["type"] for item in items], ["reasoning"])
-            self.assertEqual(items[0]["content"][0]["text"], raw)
+    def test_uncommitted_calls_never_emit_done(self):
+        for call, finish, terminal in (
+            ("<tool_call><function=run_shell></function></tool_call>", "stop", "failed"),
+            (self.CALL.replace("parameter=command", "parameter=unknown"), "stop", "failed"),
+            (self.CALL.removesuffix("</tool_call>"), "stop", "failed"),
+            (self.CALL.removesuffix("</tool_call>"), "length", "incomplete"),
+            (self.CALL.replace("printf safe", "<function=other>"), "stop", "failed"),
+        ):
+            for incremental in (False, True):
+                for prefix in ("Still reasoning.\n", 'A " quote.</think>\n', "Done.</think>"):
+                    raw = prefix + call
+                    events, nonstream = self._replay(
+                        list(raw), finish_type=finish, incremental=incremental
+                    )
+                    self.assertEqual(events[-1]["type"], "response." + terminal)
+                    self.assertFalse(any(
+                        e["type"] == "response.function_call_arguments.done"
+                        or (e["type"] == "response.output_item.done"
+                            and e["item"]["type"] == "function_call")
+                        for e in events
+                    ))
+                    self.assertFalse(any(item["type"] == "function_call" for item in nonstream))
+                    if "</think>" not in prefix:
+                        self.assertEqual([item["type"] for item in nonstream], ["reasoning"])
+                        self.assertEqual(nonstream[0]["content"][0]["text"], raw)
 
     def test_chat_stream_routes_real_parser_output_once(self):
         async def collect(parts, request):
@@ -789,24 +857,23 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
             for parts in ([raw], list(raw), [prefix, "<tool_call>", self.CALL[len("<tool_call>"):]]):
                 events, items = self._token_replay(parts, incremental=incremental)
                 self._assert_one_call(events, items, prefix)
-            for before, call, options in (
-                (prefix, self.CALL, {"control": False}),
-                (prefix, self.CALL, {"mismatch": True}),
-                (prefix, self.CALL, {"synthetic": True}),
-                (prefix, self.CALL, {"tool_choice": "none"}),
-                (prefix, self.CALL, {"tools": []}),
-                (prefix, self.CALL.replace("parameter=command", "parameter=bad"), {}),
-                (prefix, self.CALL.removesuffix("</tool_call>"), {}),
-                ('An example: `name`` follows.\n\n', self.CALL, {}),
-                ('`name`` Here is an example.\n\n', self.CALL, {}),
-                ('```xml\n`name`` follows.\n\n', self.CALL, {}),
-                ('"`name`` follows.\n\n', self.CALL, {}),
-                ('`name`` inline ', self.CALL, {}),
+            for before, options in (
+                (prefix, {"control": False}),
+                (prefix, {"mismatch": True}),
+                (prefix, {"synthetic": True}),
+                ('An example: `name`` follows.\n\n', {}),
+                ('`name`` Here is an example.\n\n', {}),
+                ('```xml\n`name`` follows.\n\n', {}),
+                ('"`name`` follows.\n\n', {}),
+                ('`name`` inline ', {}),
             ):
-                events, items = self._token_replay(list(before + call), incremental=incremental, **options)
+                events, items = self._token_replay(list(before + self.CALL), incremental=incremental, **options)
+                self._assert_one_call(events, items, before)
+            for options in ({"tool_choice": "none"}, {"tools": []}):
+                events, items = self._token_replay(list(raw), incremental=incremental, **options)
                 for output in (items, events[-1]["response"]["output"]):
                     self.assertEqual([v["type"] for v in output], ["reasoning"])
-                    self.assertEqual(output[0]["content"][0]["text"], before + call)
+                    self.assertEqual(output[0]["content"][0]["text"], raw)
 
     def test_verified_control_all_text_splits_and_stream_modes(self):
         for prefix in (self.PREFIX, "An unmatched ` in prose.\n", "An unmatched ``` fence.\n"):
@@ -825,10 +892,7 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
             for incremental in (False, True):
                 with self.subTest(options=options, incremental=incremental):
                     events, full = self._token_replay(list(raw), incremental=incremental, **options)
-                    self.assertEqual(events[-1]["type"], "response.completed")
-                    for items in (events[-1]["response"]["output"], full):
-                        self.assertEqual([item["type"] for item in items], ["reasoning"])
-                        self.assertEqual(items[0]["content"][0]["text"], raw)
+                    self._assert_one_call(events, full, self.PREFIX + "</think>")
 
     def test_stream_tool_delimiters_are_not_replayed_as_messages(self):
         for incremental in (False, True):
@@ -885,13 +949,7 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
             (self.CALL, {"tool_choice": "none"}),
             (self.CALL, {"tools": []}),
             (self.CALL.replace("function=run_shell", "function=unknown"), {}),
-            (self.CALL.replace("parameter=command", "parameter=unknown"), {}),
-            ("<tool_call><function=run_shell></function></tool_call>", {}),
-            (self.CALL.removesuffix("</tool_call>"), {}),
-            ("Here is an example:\n" + self.CALL, {}),
-            ("```xml\n" + self.CALL + "\n```", {}),
             (self.CALL.removeprefix("<tool_call>"), {}),
-            ('"' + self.CALL + '"', {}),
             ('<tool_call>{"name":"run_shell","arguments":{"command":"<function=other>"}}</tool_call>', {}),
         ]
         for suffix, overrides in cases:
@@ -970,7 +1028,7 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
     def test_ordinary_quoted_marker_before_true_control_and_missing_ids(self):
         from sglang.srt.parser.reasoning_parser import ReasoningParser
 
-        reasoning = 'Example: "</think>' + self.CALL + '"\n' + self.PREFIX
+        reasoning = 'Example: "</think> inside a quotation"\n' + self.PREFIX
         raw = reasoning + "</think>" + self.CALL
         tokenizer = ExactQwenBoundaryTokenizer()
         ids = [*reasoning.encode("utf-8"), tokenizer.close_id, *self.CALL.encode("utf-8")]
@@ -987,7 +1045,7 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
             last = parser.parse_stream_end()
             r, n = first[0] + last[0], first[1] + last[1]
             if missing:
-                self.assertEqual((r, n), (raw, ""))
+                self.assertEqual((r, n), (reasoning + "</think>", self.CALL))
             else:
                 self.assertEqual(r, reasoning)
                 self.assertEqual(n, self.CALL.replace("<", "&lt;"))
@@ -1032,7 +1090,9 @@ class QwenVerifiedToolBoundaryTestCase(QwenImplicitToolBoundaryTestCase):
             memory, client = serving._parse_memory_round_calls(self._request(), raw, output_ids=ids)
             self.assertFalse(memory)
             self.assertEqual(len(client), 1)
-            self.assertEqual(serving._parse_memory_round_calls(self._request(), raw), ([], []))
+            memory, client = serving._parse_memory_round_calls(self._request(), raw)
+            self.assertFalse(memory)
+            self.assertEqual([call.name for call in client], ["run_shell"])
 
     def test_server_forced_boundary_midquote_routes_ordinary_answer(self):
         for prefix in ('Unfinished "quote', "Unfinished `code", "Unfinished ```code"):

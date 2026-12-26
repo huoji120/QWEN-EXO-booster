@@ -104,7 +104,11 @@ from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.sampling.sampling_params import QWEN_EXO_REASONING_BUDGET_KEY
 from sglang.srt.sampling.think_shaping import QWEN_EXO_THINK_SHAPING_KEY
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    IncompleteToolCallError,
+    InvalidToolCallError,
+    ReasoningParser,
+)
 from sglang.srt.utils import random_uuid
 
 if TYPE_CHECKING:
@@ -1534,6 +1538,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         output_ids=None,
         forced_reasoning_end=None,
     ):
+        chat_tools = self._chat_tools_for_request(request)
         if self.reasoning_parser:
             # Templates that prefill ``<think>`` only emit the close tag, so
             # start the detector in thinking mode.
@@ -1543,6 +1548,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 force_reasoning=self._is_thinking_enabled_for_request(request),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                xml_tools=chat_tools if self.tool_call_parser == "qwen3_coder" else None,
             )
             reasoning_content, content = reasoning_parser.parse_non_stream(
                 final_output, output_ids=output_ids,
@@ -1578,7 +1584,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
             output_items.append(reasoning_item)
 
-        chat_tools = self._chat_tools_for_request(request)
         is_required = request.tool_choice == "required"
         tool_call_items: list[ResponseFunctionToolCall] = []
         parsed_via_native = False
@@ -3037,6 +3042,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 force_reasoning=self._is_thinking_enabled_for_request(request),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                xml_tools=(
+                    chat_tools if self.tool_call_parser == "qwen3_coder" else None
+                ),
             )
 
         tool_parser = _new_tool_parser()
@@ -3384,6 +3392,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         # A delimiter between THINK and a tool (or between tools) must not
         # become an extra assistant item that disappears on client replay.
         pending_space = []
+        stream_error = None
         try:
             async for ctx in result_generator:
                 if isinstance(ctx, dict):
@@ -3395,6 +3404,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 meta = chunk.get("meta_info") or {}
                 memory_round = meta.get(MEMORY_ROUND_META_KEY)
                 if memory_round is not None:
+                    if reasoning_parser_obj is not None:
+                        reasoning_parser_obj.check_tool_stream_complete()
                     pending_space.clear()
                     # A server-side memory round ended this model turn: close
                     # its items, report the calls, and parse the continuation
@@ -3616,14 +3627,25 @@ class OpenAIServingResponses(OpenAIServingChat):
                 for call in tool_calls:
                     for ev in _tool_call_delta_events(call):
                         yield ev
+            if reasoning_parser_obj is not None:
+                reasoning_parser_obj.check_tool_stream_complete()
+        except IncompleteToolCallError as exc:
+            if (finish_reason or {}).get("type") == "length":
+                # Never synthesize arguments.done from partial arguments.
+                tool_call_states.clear()
+            else:
+                stream_error = exc
         except Exception as exc:
+            stream_error = exc
             if isinstance(exc, HTTPException):
                 logger.info(
                     "Streaming /v1/responses terminated with HTTP %s",
                     exc.status_code,
                 )
-            else:
+            elif not isinstance(exc, InvalidToolCallError):
                 logger.exception("Error while streaming /v1/responses")
+
+        if stream_error is not None:
             failed = _sanitize_response_dict(
                 ResponsesResponse.from_request(
                     request,
@@ -3635,7 +3657,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     usage=None,
                 ).model_dump()
             )
-            public_error, error_diagnostics = self._public_response_error(exc)
+            public_error, error_diagnostics = self._public_response_error(stream_error)
             failed["error"] = public_error
             failed["metadata"] = {
                 **self._stringify_response_metadata(failed.get("metadata")),
@@ -3913,6 +3935,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         forced_reasoning_end=None,
     ) -> tuple[list[Any], list[Any]]:
         """Parse a finished model turn into (memory calls, client calls)."""
+        chat_tools = self._chat_tools_for_request(request)
         content = text
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
@@ -3921,6 +3944,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 force_reasoning=self._is_thinking_enabled_for_request(request),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                xml_tools=chat_tools if self.tool_call_parser == "qwen3_coder" else None,
             )
             _reasoning, content = reasoning_parser.parse_non_stream(
                 text, output_ids=output_ids, forced_reasoning_end=forced_reasoning_end,
@@ -3928,7 +3952,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         if not content:
             return [], []
         tool_parser = FunctionCallParser(
-            self._chat_tools_for_request(request),
+            chat_tools,
             self.tool_call_parser,
             tokenizer=self.tokenizer_manager.tokenizer,
         )

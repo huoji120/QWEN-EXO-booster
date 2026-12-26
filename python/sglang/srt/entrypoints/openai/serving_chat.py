@@ -1693,6 +1693,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         force_reasoning=force_reasoning,
                         request=request,
                         tokenizer=self.tokenizer_manager.tokenizer,
+                        xml_tools=(
+                            request.tools if self.tool_call_parser == "qwen3_coder" else None
+                        ),
                     )
                     reasoning_text, text = parser.parse_non_stream(
                         text, output_ids=ret_item.get("output_ids")
@@ -1996,6 +1999,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 is_force_reasoning,
                 request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                xml_tools=(
+                    request.tools if self.tool_call_parser == "qwen3_coder" else None
+                ),
             )
         reasoning_parser = reasoning_parser_dict[index]
         reasoning_text, normal_text = reasoning_parser.parse_stream_chunk(
