@@ -641,7 +641,7 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                 self.assertEqual([c["name"] for c in calls], ["run_shell"] * 2)
                 self.assertNotEqual(calls[0]["call_id"], calls[1]["call_id"])
 
-    def test_xml_events_arrive_before_next_engine_chunk(self):
+    def test_xml_call_commits_at_close_before_next_engine_chunk(self):
         for prefix in ("Reason.\n", 'Unclosed `\n', "Reason.</think>\n"):
             for incremental in (False, True):
                 with self.subTest(prefix=prefix, incremental=incremental):
@@ -676,7 +676,7 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                              if event["type"] == "response.output_item.added"
                              and event["item"]["type"] == "function_call"]
                     self.assertEqual(len(added), 1)
-                    self.assertTrue(seen[1] <= added[0] < seen[2])
+                    self.assertTrue(seen[6] <= added[0] < seen[7])
                     self.assertEqual(payloads[added[0]]["item"]["name"], "run_shell")
 
                     def args(n):
@@ -684,10 +684,9 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                             event["delta"] for event in payloads[:n]
                             if event["type"] == "response.function_call_arguments.delta"
                         )
-                    self.assertEqual(args(seen[3]), "")
-                    self.assertEqual(args(seen[4]) + "}", args(seen[5]))
+                    self.assertEqual(args(seen[6]), "")
                     expected = {"command": "first <\n second"}
-                    self.assertEqual(json.loads(args(seen[5])), expected)
+                    self.assertEqual(json.loads(args(seen[7])), expected)
                     self.assertEqual(payloads[-1]["type"], "response.completed")
                     done = [e for e in payloads if e["type"] == "response.function_call_arguments.done"]
                     self.assertEqual([json.loads(e["arguments"]) for e in done], [expected])
@@ -718,12 +717,15 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                     ))
 
     def test_uncommitted_calls_never_emit_done(self):
-        for call, finish, terminal in (
-            ("<tool_call><function=run_shell></function></tool_call>", "stop", "failed"),
-            (self.CALL.replace("parameter=command", "parameter=unknown"), "stop", "failed"),
-            (self.CALL.removesuffix("</tool_call>"), "stop", "failed"),
-            (self.CALL.removesuffix("</tool_call>"), "length", "incomplete"),
-            (self.CALL.replace("printf safe", "<function=other>"), "stop", "failed"),
+        for call, finish, reason in (
+            ("<tool_call><function=run_shell></function></tool_call>", "stop", "required"),
+            (self.CALL.replace("</function>", "<parameter=extra>1</parameter></function>"),
+             "stop", "additionalProperties"),
+            (self.CALL.replace("printf safe", "null"), "stop", "type"),
+            (self.CALL.removesuffix("</tool_call>"), "stop", "incomplete_tool_call"),
+            (self.CALL.removesuffix("</tool_call>"), "length", "incomplete_tool_call"),
+            (self.CALL.replace("printf safe", "<function=other>"), "stop", "Malformed"),
+            (self.CALL.replace("</parameter>", ""), "stop", "Malformed"),
         ):
             for incremental in (False, True):
                 for prefix in ("Still reasoning.\n", 'A " quote.</think>\n', "Done.</think>"):
@@ -731,17 +733,50 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                     events, nonstream = self._replay(
                         list(raw), finish_type=finish, incremental=incremental
                     )
-                    self.assertEqual(events[-1]["type"], "response." + terminal)
+                    terminal = "response.incomplete" if finish == "length" else "response.completed"
+                    self.assertEqual(events[-1]["type"], terminal)
                     self.assertFalse(any(
-                        e["type"] == "response.function_call_arguments.done"
-                        or (e["type"] == "response.output_item.done"
-                            and e["item"]["type"] == "function_call")
+                        e["type"].startswith("response.function_call")
+                        or e.get("item", {}).get("type") == "function_call"
+                        or e["type"] == "response.failed"
                         for e in events
                     ))
-                    self.assertFalse(any(item["type"] == "function_call" for item in nonstream))
-                    if "</think>" not in prefix:
-                        self.assertEqual([item["type"] for item in nonstream], ["reasoning"])
-                        self.assertEqual(nonstream[0]["content"][0]["text"], raw)
+                    streamed = "".join(e["delta"] for e in events
+                                       if e["type"] == "response.output_text.delta")
+                    for output in (events[-1]["response"]["output"], nonstream):
+                        self.assertFalse(any(item["type"] == "function_call" for item in output))
+                        message = "".join(part["text"] for item in output if item["type"] == "message"
+                                          for part in item["content"])
+                        self.assertEqual(message, streamed)
+                        self.assertEqual(message.count("[tool_error:"), 1)
+                        self.assertIn(reason, message)
+                        self.assertIn("run_shell", message)
+                        self.assertNotIn("printf safe", message)
+                        self.assertNotIn("<", message)
+
+    def test_bad_call_does_not_cancel_valid_sibling(self):
+        bad = self.CALL.replace("parameter=command", "parameter=typo").replace(
+            "printf safe", "private_payload"
+        )
+        for raw in (bad + self.CALL, self.CALL + bad):
+            for parts in ([raw], list(raw)):
+                events, nonstream = self._replay(parts)
+                self.assertEqual(events[-1]["type"], "response.completed")
+                for items in (events[-1]["response"]["output"], nonstream):
+                    calls = [i for i in items if i["type"] == "function_call"]
+                    self.assertEqual([c["name"] for c in calls], ["run_shell"])
+                    self.assertEqual(json.loads(calls[0]["arguments"]), {"command": "printf safe"})
+                    messages = "".join(p["text"] for i in items if i["type"] == "message"
+                                       for p in i["content"])
+                    self.assertEqual(messages.count("[tool_error:"), 1)
+                    self.assertNotIn("private_payload", messages)
+
+    def test_truncated_call_at_generator_eof_never_commits(self):
+        fixture = _StreamFixture(self._serving(), self._request())
+        events = event_payloads(fixture.run([_engine_chunk(self.CALL[:-4], 3)]))
+        self.assertFalse(any(e.get("item", {}).get("type") == "function_call" for e in events))
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertIn("incomplete_tool_call", events[-1]["response"]["output"][-1]["content"][0]["text"])
 
     def test_chat_stream_routes_real_parser_output_once(self):
         async def collect(parts, request):
@@ -802,6 +837,16 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                     self.assertEqual(message.reasoning_content.strip(), "Reasoning.")
                     self.assertEqual([call.function.name for call in message.tool_calls], ["run_shell"])
                     self.assertEqual(json.loads(message.tool_calls[0].function.arguments), {"command": "printf safe"})
+                    for bad in (raw.replace("printf safe", "null"), raw[:-3]):
+                        bad_events = asyncio.run(collect(list(bad), request))
+                        deltas = [e["choices"][0]["delta"] for e in bad_events]
+                        self.assertFalse(any(d.get("tool_calls") for d in deltas))
+                        self.assertIn("[tool_error:", "".join(d.get("content") or "" for d in deltas))
+                        failed_chunk = _engine_chunk(bad, 1, finish=True)
+                        failed_chunk["meta_info"]["weight_version"] = "synthetic"
+                        msg = self._serving()._build_chat_response(request, [failed_chunk], 0).choices[0].message
+                        self.assertFalse(msg.tool_calls)
+                        self.assertIn("[tool_error:", msg.content)
                 else:
                     self.assertFalse(message.tool_calls)
                     self.assertEqual(message.reasoning_content, raw)

@@ -104,11 +104,7 @@ from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.sampling.sampling_params import QWEN_EXO_REASONING_BUDGET_KEY
 from sglang.srt.sampling.think_shaping import QWEN_EXO_THINK_SHAPING_KEY
-from sglang.srt.parser.reasoning_parser import (
-    IncompleteToolCallError,
-    InvalidToolCallError,
-    ReasoningParser,
-)
+from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.utils import random_uuid
 
 if TYPE_CHECKING:
@@ -3389,10 +3385,60 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
             return events
 
+        def _message_delta(text):
+            yield from _close_reasoning_item()
+            for tool_index in list(tool_call_states):
+                yield from _close_tool_call_state(tool_index)
+            if not message_state["open"]:
+                item_id = _open_message_item()
+                yield _send_event(
+                    openai_responses_types.ResponseOutputItemAddedEvent(
+                        type="response.output_item.added",
+                        sequence_number=-1,
+                        output_index=message_state["output_index"],
+                        item=ResponseOutputMessage(
+                            id=item_id,
+                            type="message",
+                            role="assistant",
+                            content=[],
+                            status="in_progress",
+                        ),
+                    )
+                )
+                yield _send_event(
+                    openai_responses_types.ResponseContentPartAddedEvent(
+                        type="response.content_part.added",
+                        sequence_number=-1,
+                        output_index=message_state["output_index"],
+                        item_id=message_state["item_id"],
+                        content_index=0,
+                        part=openai_responses_types.ResponseOutputText(
+                            type="output_text", text="", annotations=[], logprobs=None,
+                        ),
+                    )
+                )
+            message_state["text"] += text
+            yield _send_event(
+                openai_responses_types.ResponseTextDeltaEvent(
+                    type="response.output_text.delta",
+                    sequence_number=-1,
+                    content_index=0,
+                    output_index=message_state["output_index"],
+                    item_id=message_state["item_id"],
+                    delta=text,
+                    logprobs=[],
+                )
+            )
+
+        def _flush_pending_xml():
+            # Also handle a generator ending without a terminal text delta.
+            if reasoning_parser_obj is not None and reasoning_parser_obj.has_pending_xml_call():
+                _, diagnostic = reasoning_parser_obj.parse_stream_end()
+                yield from _message_delta(diagnostic)
+
         # A delimiter between THINK and a tool (or between tools) must not
         # become an extra assistant item that disappears on client replay.
         pending_space = []
-        stream_error = None
         try:
             async for ctx in result_generator:
                 if isinstance(ctx, dict):
@@ -3404,8 +3450,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 meta = chunk.get("meta_info") or {}
                 memory_round = meta.get(MEMORY_ROUND_META_KEY)
                 if memory_round is not None:
-                    if reasoning_parser_obj is not None:
-                        reasoning_parser_obj.check_tool_stream_complete()
+                    for ev in _flush_pending_xml():
+                        yield ev
                     pending_space.clear()
                     # A server-side memory round ended this model turn: close
                     # its items, report the calls, and parse the continuation
@@ -3561,58 +3607,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                     for ev in _tool_call_delta_events(call):
                         yield ev
 
-                # Close any open tool-call item before opening a message so
-                # ``output_item.done`` lands before the next ``added``.
                 if normal_text:
-                    if reasoning_state["open"]:
-                        for ev in _close_reasoning_item():
-                            yield ev
-                    for tool_index in list(tool_call_states):
-                        for ev in _close_tool_call_state(tool_index):
-                            yield ev
-                    if not message_state["open"]:
-                        item_id = _open_message_item()
-                        yield _send_event(
-                            openai_responses_types.ResponseOutputItemAddedEvent(
-                                type="response.output_item.added",
-                                sequence_number=-1,
-                                output_index=message_state["output_index"],
-                                item=ResponseOutputMessage(
-                                    id=item_id,
-                                    type="message",
-                                    role="assistant",
-                                    content=[],
-                                    status="in_progress",
-                                ),
-                            )
-                        )
-                        yield _send_event(
-                            openai_responses_types.ResponseContentPartAddedEvent(
-                                type="response.content_part.added",
-                                sequence_number=-1,
-                                output_index=message_state["output_index"],
-                                item_id=message_state["item_id"],
-                                content_index=0,
-                                part=openai_responses_types.ResponseOutputText(
-                                    type="output_text",
-                                    text="",
-                                    annotations=[],
-                                    logprobs=None,
-                                ),
-                            )
-                        )
-                    message_state["text"] += normal_text
-                    yield _send_event(
-                        openai_responses_types.ResponseTextDeltaEvent(
-                            type="response.output_text.delta",
-                            sequence_number=-1,
-                            content_index=0,
-                            output_index=message_state["output_index"],
-                            item_id=message_state["item_id"],
-                            delta=normal_text,
-                            logprobs=[],
-                        )
-                    )
+                    for ev in _message_delta(normal_text):
+                        yield ev
 
                 if not tool_calls:
                     continue
@@ -3627,25 +3624,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                 for call in tool_calls:
                     for ev in _tool_call_delta_events(call):
                         yield ev
-            if reasoning_parser_obj is not None:
-                reasoning_parser_obj.check_tool_stream_complete()
-        except IncompleteToolCallError as exc:
-            if (finish_reason or {}).get("type") == "length":
-                # Never synthesize arguments.done from partial arguments.
-                tool_call_states.clear()
-            else:
-                stream_error = exc
+            for ev in _flush_pending_xml():
+                yield ev
         except Exception as exc:
-            stream_error = exc
             if isinstance(exc, HTTPException):
                 logger.info(
                     "Streaming /v1/responses terminated with HTTP %s",
                     exc.status_code,
                 )
-            elif not isinstance(exc, InvalidToolCallError):
+            else:
                 logger.exception("Error while streaming /v1/responses")
-
-        if stream_error is not None:
             failed = _sanitize_response_dict(
                 ResponsesResponse.from_request(
                     request,
@@ -3657,7 +3645,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     usage=None,
                 ).model_dump()
             )
-            public_error, error_diagnostics = self._public_response_error(stream_error)
+            public_error, error_diagnostics = self._public_response_error(exc)
             failed["error"] = public_error
             failed["metadata"] = {
                 **self._stringify_response_metadata(failed.get("metadata")),

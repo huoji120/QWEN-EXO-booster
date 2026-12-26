@@ -325,14 +325,6 @@ class DeepSeekR1Detector(BaseReasoningFormatDetector):
         # https://github.com/sgl-project/sglang/pull/3202#discussion_r1950153599
 
 
-class InvalidToolCallError(ValueError):
-    """A streamed call failed validation after its header was emitted."""
-
-
-class IncompleteToolCallError(InvalidToolCallError):
-    """A streamed XML call ended before the enclosing tool boundary."""
-
-
 class Qwen3Detector(BaseReasoningFormatDetector):
     """
     Detector for Qwen3 models (e.g., Qwen/Qwen3-235B-A22B).
@@ -414,9 +406,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 return self._recovery_result("".join(reasoning), normal, complete=True)
             if text.startswith(self.tool_start_token, position):
                 self._saw_tool_candidate = True
-                if self._stream_xml and (header := self._declared_xml_header(remaining)):
-                    # Give the native coder the header now, not at </tool_call>.
-                    # Its first name delta closes the reasoning item on the wire.
+                if self._guard_xml and (header := self._declared_xml_header(remaining)):
+                    # Switch channels at the header. A native function delta cannot
+                    # be retracted, so commit only the current call at its close.
                     self._in_reasoning = False
                     self._guard_answer = True
                     self._implicit_end_pending = True
@@ -424,7 +416,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     self._buffer = remaining[len(header):]
                     return self._recovery_result(
                         "".join(reasoning),
-                        header + self._guarded_answer_delta(),
+                        self._guarded_answer_delta(),
                         complete=True,
                     )
                 status, end = self._complete_tool_call(remaining)
@@ -474,43 +466,51 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             return None
         return match[0]
 
+    def _tool_error(self, code: str, detail: str = "") -> str:
+        # Only report the declared name and the constraint, never model values,
+        # schema contents or XML that the downstream parser might execute.
+        name = self._xml_header.match(self._xml_parts[0])[1]
+        self._xml_parts.clear()
+        message = (
+            f"[tool_error: {code}] {name}: {detail or 'Malformed tool call'}. "
+            "Not executed. Correct the call using the declared parameters.\n"
+        )
+        if self._one_shot_errors is not None:
+            self._one_shot_errors.append(message)
+            return ""
+        return message
+
     def _guarded_answer_delta(self, *, final=False) -> str:
-        """Forward XML deltas once; validate the entire call before closing it."""
+        """Stream prose and release each validated XML block exactly once."""
         text = self._buffer
         start = pos = 0
         parts = []
         while pos < len(text):
             if self._xml_parts:
-                # Only keep a possible split closing tag in the input buffer.
-                # The validation copy is joined once, never rescanned per token.
+                # Keep only a possible split close in the input buffer. Avoid
+                # rescanning and joining the growing argument body per token.
                 close = self.tool_call_end_token
                 end = text.find(close, pos)
-                limit = len(text) if end < 0 else end
-                if text.find("<function=", pos, limit) >= 0 or text.find(
-                    self.tool_start_token, pos, limit
-                ) >= 0:
-                    raise InvalidToolCallError("Nested XML tool call")
                 if end < 0:
                     cut = text.rfind("<", pos)
-                    if cut < 0 or not any(
-                        marker.startswith(text[cut:])
-                        for marker in (close, "<function=", self.tool_start_token)
-                    ):
+                    if cut < 0 or not close.startswith(text[cut:]):
                         cut = len(text)
                     if cut > pos:
                         self._xml_parts.append(text[pos:cut])
-                    pos = cut
+                    start = pos = cut
                     break
                 end += len(close)
                 self._xml_parts.append(text[pos:end])
                 block = "".join(self._xml_parts)
-                self._xml_parts.clear()
                 self._candidate_search_from = 0
-                if self._complete_tool_call(block) != ("valid", len(block)):
-                    raise InvalidToolCallError("Invalid streamed XML tool call")
-                pos = end
+                issues = []
+                if self._complete_tool_call(block, issues) == ("valid", len(block)):
+                    self._xml_parts.clear()
+                    parts.append(block)
+                else:
+                    parts.append(self._tool_error("invalid_arguments", issues[0] if issues else ""))
+                start = pos = end
                 if self._implicit_end_pending:
-                    parts.append(text[start:pos])
                     self._buffer = text[pos:]
                     text = self._consume_late_end()
                     if self._implicit_end_pending:
@@ -533,9 +533,11 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             ):
                 break
             if tail.startswith(self.tool_start_token):
-                if self._stream_xml and (header := self._declared_xml_header(tail)):
+                if self._guard_xml and (header := self._declared_xml_header(tail)):
+                    parts.append(text[start:pos])
                     self._xml_parts.append(header)
                     pos += len(header)
+                    start = pos
                     continue
                 status, end = self._complete_tool_call(tail)
                 if not end and status == "invalid":
@@ -566,7 +568,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             pos += 1
         self._buffer = text[pos:]
         if not parts:
-            return text[:pos]
+            return text[start:pos]
         parts.append(text[start:pos])
         return "".join(parts)
 
@@ -635,7 +637,22 @@ class Qwen3Detector(BaseReasoningFormatDetector):
     def _reject_json_constant(value):
         raise ValueError(f"Not a JSON constant: {value}")
 
-    def _complete_tool_call(self, text: str) -> Tuple[str, int]:
+    @staticmethod
+    def _constraint_detail(error, arguments) -> str:
+        field = next(iter(error.path), None)
+        if error.validator == "required" and not error.path:
+            field = next((k for k in error.validator_value if k not in arguments), None)
+        elif error.validator == "additionalProperties" and not error.path:
+            props = error.schema.get("properties", {})
+            field = next((k for k in arguments if k not in props), None)
+        detail = f"Failed {error.validator} constraint"
+        if isinstance(field, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", field):
+            detail += f" for parameter '{field}'"
+        return detail
+
+    def _complete_tool_call(
+        self, text: str, issues: Optional[list[str]] = None
+    ) -> Tuple[str, int]:
         """Validate a complete block against the request, without dispatching it."""
         body_start = len(self.tool_start_token)
         body = text[body_start:].lstrip()
@@ -765,7 +782,10 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                 # arguments must remain strict JSON, just like the JSON path.
                 json.dumps(arguments, allow_nan=False)
                 validator = Draft202012Validator(schema, registry=Registry())
-                if not validator.is_valid(arguments):
+                error = next(validator.iter_errors(arguments), None)
+                if error is not None:
+                    if issues is not None:
+                        issues.append(self._constraint_detail(error, arguments))
                     return "invalid", end
             except (Unresolvable, TypeError, ValueError):
                 # Tool schemas are untrusted request data, never network input.
@@ -798,6 +818,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         # One-shot parsing can validate before releasing any bytes.
         detector._guard_xml = self._guard_xml
         detector._tool_schemas = self._tool_schemas
+        # The non-streaming coder retains only text before the first call.
+        # Keep errors from later siblings visible alongside successful calls.
+        detector._one_shot_errors = []
         detector._verified_think_end = self._verified_think_end
         detector._verified_tool_start = self._verified_tool_start
         detector._forced_think_end = self._forced_think_end
@@ -805,14 +828,18 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         last = detector.finish()
         return StreamingParseResult(
             reasoning_text=first.reasoning_text + last.reasoning_text,
-            normal_text=first.normal_text + last.normal_text,
+            normal_text="".join(detector._one_shot_errors) + first.normal_text + last.normal_text,
         )
 
     def finish(self) -> StreamingParseResult:
         if not self._recover_tools:
             return super().finish()
         if self._xml_parts:
-            raise IncompleteToolCallError("Truncated streamed XML tool call")
+            self._buffer = ""
+            self._implicit_end_pending = False
+            return StreamingParseResult(
+                normal_text=self._tool_error("incomplete_tool_call", "Truncated XML")
+            )
         if self._guard_answer and not self._implicit_end_pending:
             return StreamingParseResult(normal_text=self._guarded_answer_delta(final=True))
         text, self._buffer = self._buffer, ""
@@ -892,8 +919,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         self._recover_tools = recover_tools and type(self) is Qwen3Detector
         self._guard_answer = False
         self._guard_xml = False
-        self._stream_xml = False
         self._xml_parts = []
+        self._one_shot_errors = None
         self._request = request
         self._tool_schemas = {}
         self._forced_tool = None
@@ -2205,7 +2232,7 @@ class ReasoningParser:
             and getattr(request, "tool_choice", None) != "none"
         ):
             # Bind the same tool declarations used by the downstream coder.
-            self.detector._guard_xml = self.detector._stream_xml = True
+            self.detector._guard_xml = True
             self.detector._tool_schemas = {
                 tool.function.name: tool.function.parameters or {}
                 for tool in xml_tools
@@ -2268,10 +2295,9 @@ class ReasoningParser:
         ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 
-    def check_tool_stream_complete(self) -> None:
-        """Check even if the producer ended without a terminal text delta."""
-        if type(self.detector) is Qwen3Detector and self.detector._xml_parts:
-            raise IncompleteToolCallError("Truncated streamed XML tool call")
+    def has_pending_xml_call(self) -> bool:
+        """Whether a producer boundary must flush an uncommitted call."""
+        return type(self.detector) is Qwen3Detector and bool(self.detector._xml_parts)
 
     def parse_stream_end(self) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: flush any detector-specific buffered state once
