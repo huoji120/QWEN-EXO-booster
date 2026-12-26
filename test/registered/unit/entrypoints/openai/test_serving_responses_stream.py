@@ -582,6 +582,74 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                                 if event["type"] == "response.function_call_arguments.done"]
                         self.assertEqual(len(done), 1)
 
+    def test_agent_receives_original_arguments_without_schema_filtering(self):
+        tool = {
+            "type": "function", "name": "eval",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"}, "title": {"type": "string"},
+                    "reset": {"type": "boolean"}, "timeout": {"type": "number"},
+                    "options": {"type": "object"},
+                },
+                "required": ["code"], "additionalProperties": False,
+            },
+        }
+        for body, expected in (
+            ("<parameter=i>inspect values</parameter>", {"i": "inspect values"}),
+            ("", {}),
+            ("<parameter=reset>maybe</parameter><parameter=timeout>later</parameter>",
+             {"reset": "maybe", "timeout": "later"}),
+            ("<parameter=timeout>NaN</parameter><parameter=options>{bad}</parameter>",
+             {"timeout": "NaN", "options": "{bad}"}),
+            ("<parameter=code>null</parameter><parameter=i>extra</parameter>",
+             {"code": None, "i": "extra"}),
+        ):
+            call = "<tool_call><function=eval>" + body + "</function></tool_call>"
+            for prefix in ("Checking.\n", "Checking.</think>\n"):
+                for incremental in (False, True):
+                    events, full = self._replay([prefix, *call], tools=[tool], incremental=incremental)
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    for output in (full, events[-1]["response"]["output"]):
+                        self.assertEqual([i["type"] for i in output], ["reasoning", "function_call"])
+                        self.assertEqual(output[1]["name"], "eval")
+                        self.assertEqual(json.loads(output[1]["arguments"]), expected)
+                    done = [e["arguments"] for e in events if e["type"] == "response.function_call_arguments.done"]
+                    wire = "".join(e["delta"] for e in events if e["type"] == "response.function_call_arguments.delta")
+                    self.assertEqual(done, [wire])
+                    self.assertEqual(json.loads(wire), expected)
+
+    def test_strictness_is_per_tool_and_server_tools_remain_strict(self):
+        from sglang.srt.entrypoints.openai.protocol import Function, Tool
+        from sglang.srt.environ import ToolStrictLevel, envs
+        from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+        strict = {**self.TOOL, "name": "strict_probe", "strict": True}
+        extra = self.CALL.replace("parameter=command", "parameter=i")
+        raw = extra + extra.replace("function=run_shell", "function=strict_probe")
+        events, full = self._replay(list(raw), tools=[self.TOOL, strict])
+        for output in (full, events[-1]["response"]["output"]):
+            calls = [item for item in output if item["type"] == "function_call"]
+            self.assertEqual([c["name"] for c in calls], ["run_shell"])
+            self.assertEqual(json.loads(calls[0]["arguments"]), {"i": "printf safe"})
+            self.assertTrue(any(i["type"] == "message" and "strict_probe" in i["content"][0]["text"]
+                                for i in output))
+
+        with patch.object(envs.SGLANG_TOOL_STRICT_LEVEL, "get", return_value=ToolStrictLevel.PARAMETER):
+            events, full = self._replay([extra])
+            for output in (full, events[-1]["response"]["output"]):
+                self.assertEqual([i["type"] for i in output], ["message"])
+                self.assertIn("[tool_error:", output[0]["content"][0]["text"])
+
+        # Server-owned declarations are appended after the client request.
+        server_tool = Tool(type="function", function=Function(
+            name="run_shell", parameters=self.TOOL["parameters"]
+        ))
+        parser = ReasoningParser("qwen3", request=self._request(tools=[]),
+                                 force_reasoning=True, xml_tools=[server_tool])
+        self.assertIn("[tool_error:", parser.parse_non_stream(extra)[1])
+        self.assertIn("[tool_error:", parser.parse_stream_chunk(extra)[1])
+
     def test_optional_nulls_match_validation_and_wire_arguments(self):
         tool = {
             "type": "function", "name": "bash",
@@ -614,7 +682,8 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
             " <parameter=ready>\r\n null\r\n </parameter>\n"
             "</function></tool_call>"
         )
-        expected = {"command": "  INERT  ", "notify": None, "pty": False, "note": None}
+        expected = {"command": "  INERT  ", "notify": None, "pty": False, "note": None,
+                    "name": None, "timeout": None, "label": None, "ready": None}
         for prefix in ("Checking.\n", "Checking.</think>\n"):
             for incremental in (False, True):
                 events, nonstream = self._replay(
@@ -636,18 +705,18 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
             call.replace("false", "not-a-boolean"),
             call.replace("parameter=name", "parameter=unknown"),
         ):
-            events, nonstream = self._replay([invalid], tools=[tool])
+            events, nonstream = self._replay([invalid], tools=[{**tool, "strict": True}])
             self.assertEqual(events[-1]["type"], "response.completed")
             for items in (events[-1]["response"]["output"], nonstream):
                 self.assertEqual([i["type"] for i in items], ["message"])
                 self.assertIn("[tool_error: invalid_arguments]", items[0]["content"][0]["text"])
 
-    def test_all_optional_nulls_leave_empty_object(self):
+    def test_explicit_null_is_distinct_from_missing_or_empty(self):
         tool = {"type": "function", "name": "probe", "parameters": {
             "type": "object", "properties": {"name": {"type": "string"}},
         }}
         for raw, expected in (
-            ("null", {}), ("\n  null\n ", {}), ("", {"name": ""}),
+            ("null", {"name": None}), ("\n  null\n ", {"name": None}), ("", {"name": ""}),
             ('"null"', {"name": '"null"'}), (" null ", {"name": " null "}),
         ):
             call = (
@@ -808,8 +877,10 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
             for incremental in (False, True):
                 for prefix in ("Still reasoning.\n", 'A " quote.</think>\n', "Done.</think>"):
                     raw = prefix + call
+                    strict = reason in ("required", "additionalProperties", "type")
                     events, nonstream = self._replay(
-                        list(raw), finish_type=finish, incremental=incremental
+                        list(raw), finish_type=finish, incremental=incremental,
+                        tools=[{**self.TOOL, "strict": strict}],
                     )
                     terminal = "response.incomplete" if finish == "length" else "response.completed"
                     self.assertEqual(events[-1]["type"], terminal)
@@ -838,7 +909,7 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
         )
         for raw in (bad + self.CALL, self.CALL + bad):
             for parts in ([raw], list(raw)):
-                events, nonstream = self._replay(parts)
+                events, nonstream = self._replay(parts, tools=[{**self.TOOL, "strict": True}])
                 self.assertEqual(events[-1]["type"], "response.completed")
                 for items in (events[-1]["response"]["output"], nonstream):
                     calls = [i for i in items if i["type"] == "function_call"]
@@ -911,7 +982,7 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                 if enabled:
                     self.assertEqual(reasoning.strip(), "Reasoning.")
                     self.assertEqual([call["function"]["name"] for call in calls if call["function"].get("name")], ["run_shell"])
-                    self.assertEqual(json.loads("".join(call["function"].get("arguments") or "" for call in calls)), {"command": "printf safe"})
+                    self.assertEqual(json.loads("".join(call["function"].get("arguments") or "" for call in calls)), {"command": "printf safe", "name": None})
                 else:
                     self.assertFalse(calls)
                     self.assertEqual(reasoning, raw)
@@ -922,8 +993,16 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                 if enabled:
                     self.assertEqual(message.reasoning_content.strip(), "Reasoning.")
                     self.assertEqual([call.function.name for call in message.tool_calls], ["run_shell"])
-                    self.assertEqual(json.loads(message.tool_calls[0].function.arguments), {"command": "printf safe"})
-                    for bad in (raw.replace("printf safe", "null"), raw[:-3]):
+                    self.assertEqual(json.loads(message.tool_calls[0].function.arguments), {"command": "printf safe", "name": None})
+                    extra = raw.replace("parameter=command", "parameter=i")
+                    extra_events = asyncio.run(collect(list(extra), request))
+                    wire = "".join(
+                        c["function"].get("arguments") or "" for e in extra_events
+                        for c in (e["choices"][0]["delta"].get("tool_calls") or [])
+                    )
+                    self.assertEqual(json.loads(wire), {"i": "printf safe", "name": None})
+                    request.tools[0].function.strict = True
+                    for bad in (extra, raw.replace("printf safe", "null"), raw[:-3]):
                         bad_events = asyncio.run(collect(list(bad), request))
                         deltas = [e["choices"][0]["delta"] for e in bad_events]
                         self.assertFalse(any(d.get("tool_calls") for d in deltas))

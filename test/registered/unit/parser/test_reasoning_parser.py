@@ -272,13 +272,14 @@ class TestQwen3Detector(CustomTestCase):
     JSON_CALL = '<tool_call>{"name":"lookup","arguments":{"city":"Paris"}}</tool_call>'
 
     @staticmethod
-    def request(schema=None, tool_choice="auto", name="lookup"):
+    def request(schema=None, tool_choice="auto", name="lookup", *, strict=False):
         return SimpleNamespace(
             tools=[
                 {
                     "type": "function",
                     "function": {
                         "name": name,
+                        "strict": strict,
                         "parameters": schema or {
                             "type": "object",
                             "properties": {"city": {"type": "string"}},
@@ -427,17 +428,23 @@ class TestQwen3Detector(CustomTestCase):
         call = "<tool_call>" + json.dumps(payload, ensure_ascii=False) + "</tool_call>"
         self.assert_replay("<think>" + call, "", call, request=self.request())
 
+    def test_non_strict_arguments_are_not_a_reasoning_boundary_filter(self):
+        for call in (
+            self.XML_CALL.replace("city", "unknown"),
+            self.XML_CALL.replace("<parameter=city>Paris</parameter>", ""),
+            self.JSON_CALL.replace('"city":"Paris"', '"city":42'),
+        ):
+            self.assert_replay("<think>" + call, "", call, request=self.request())
+            self.assert_replay("<think>" + call, call, "", request=self.request(strict=True))
+
     def test_incomplete_and_malformed_calls_flush_as_reasoning(self):
         malformed = [
             self.XML_CALL[:-1],
             "<tool_call><fun",
             "<tool",
             self.XML_CALL.replace("</parameter>", ""),
-            self.XML_CALL.replace("city", "wrong"),
             self.XML_CALL.replace("lookup", "unknown"),
-            self.XML_CALL.replace("<parameter=city>Paris</parameter>", ""),
             self.XML_CALL.replace("<parameter=city>Paris</parameter>", "<parameter=city>Paris</parameter>" * 2),
-            self.JSON_CALL.replace('"city":"Paris"', '"city":42'),
             self.JSON_CALL.replace('"arguments":', '"wrong":'),
             self.JSON_CALL.replace("}}", "}"),
             '<tool_call>{"name":"lookup","arguments":{"city":NaN}}</tool_call>',
@@ -468,7 +475,7 @@ class TestQwen3Detector(CustomTestCase):
             request=self.request(tool_choice={"type": "function", "function": {"name": "lookup"}}),
         )
 
-    def test_xml_nonfinite_number_arguments_stay_reasoning(self):
+    def test_strict_nonfinite_number_arguments_stay_reasoning(self):
         schema = {
             "type": "object",
             "properties": {"city": {"type": "number"}},
@@ -477,7 +484,7 @@ class TestQwen3Detector(CustomTestCase):
         for value in ("NaN", "Infinity", "-Infinity"):
             call = self.XML_CALL.replace("Paris", value)
             self.assert_replay(
-                "<think>" + call, call, "", request=self.request(schema=schema)
+                "<think>" + call, call, "", request=self.request(schema=schema, strict=True)
             )
 
     def test_request_schema_types_and_local_refs(self):
@@ -488,14 +495,14 @@ class TestQwen3Detector(CustomTestCase):
             "required": ["city"],
             "additionalProperties": False,
         }
-        self.assert_replay("<think>" + self.XML_CALL, "", self.XML_CALL, request=self.request(schema))
+        self.assert_replay("<think>" + self.XML_CALL, "", self.XML_CALL, request=self.request(schema, strict=True))
         for schema in (
             {"type": "not-a-json-schema-type"},
             {"$ref": "https://example.invalid/schema.json"},
             {"$dynamicRef": "https://example.invalid/schema.json#node"},
         ):
             with patch("urllib.request.urlopen", side_effect=AssertionError("Network schema resolution")):
-                self.assert_replay("<think>" + self.XML_CALL, self.XML_CALL, "", request=self.request(schema))
+                self.assert_replay("<think>" + self.XML_CALL, self.XML_CALL, "", request=self.request(schema, strict=True))
 
     def test_xml_parameter_conversion_matches_declared_schema(self):
         for kind, value, accepted in (
@@ -525,7 +532,7 @@ class TestQwen3Detector(CustomTestCase):
                 "<think>" + call,
                 "" if accepted else call,
                 call if accepted else "",
-                request=self.request(schema),
+                request=self.request(schema, strict=True),
             )
 
     def test_nullable_xml_scalars_still_obey_schema(self):
@@ -543,10 +550,10 @@ class TestQwen3Detector(CustomTestCase):
                 call = self.XML_CALL.replace("Paris", value)
                 self.assert_replay(
                     "<think>" + call, "" if accepted else call,
-                    call if accepted else "", request=self.request(schema),
+                    call if accepted else "", request=self.request(schema, strict=True),
                 )
 
-    def test_optional_null_omission_still_checks_the_whole_object(self):
+    def test_explicit_null_is_not_omitted_for_strict_validation(self):
         schema = {
             "type": "object",
             "properties": {"city": {"type": "string"}},
@@ -555,6 +562,7 @@ class TestQwen3Detector(CustomTestCase):
         call = self.XML_CALL.replace("Paris", "null")
         self.assert_replay("<think>" + call, "", call, request=self.request(schema))
         for rejected, constraints in (
+            (call, {}),
             (call, {"required": ["city"]}),
             (call, {"minProperties": 1}),
             (call, {"allOf": [{"required": ["city"]}]}),
@@ -563,7 +571,7 @@ class TestQwen3Detector(CustomTestCase):
             (call, {"properties": {"city": {"$ref": "https://example.invalid/unknown"}}}),
         ):
             self.assert_replay(
-                "<think>" + rejected, rejected, "", request=self.request({**schema, **constraints})
+                "<think>" + rejected, rejected, "", request=self.request({**schema, **constraints}, strict=True)
             )
 
     def test_explicit_close_uses_existing_normal_tool_path(self):

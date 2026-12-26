@@ -1,6 +1,6 @@
-import ast
 import json
 import logging
+import math
 import re
 from typing import Any, List, Optional
 
@@ -16,9 +16,6 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen3CoderDetector(BaseFormatDetector):
-    # Distinct from None: a nullable argument must survive JSON serialization.
-    _OMIT = object()
-
     def __init__(self):
         super().__init__()
 
@@ -61,7 +58,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
         return self.tool_call_start_token in text
 
     def _get_parameters(self, func_name: str, tools: Optional[list[Tool]]) -> dict:
-        """Keep the root schema for required fields and local references."""
+        """Look up the declared types for XML decoding, not argument filtering."""
         if tools is None:
             return {}
         for config in tools:
@@ -83,26 +80,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
         return {}
 
     @staticmethod
-    def _omit_optional_null(parameters: dict, name: str) -> bool:
-        properties = parameters.get("properties", {})
-        if name not in properties or name in parameters.get("required", ()):
-            return False
-
-        from jsonschema import Draft202012Validator
-        from referencing import Registry
-        from referencing.exceptions import Unresolvable
-
-        # Use the same dialect and offline reference policy as admission.
-        # A missing reference must not turn a validation error into omission.
-        validator = Draft202012Validator(parameters, registry=Registry())
-        try:
-            return not validator.evolve(schema=properties[name]).is_valid(None)
-        except Unresolvable:
-            return False
-
-    @classmethod
     def _convert_param_value(
-        cls, param_value: str, param_name: str, parameters: dict, func_name: str
+        param_value: str, param_name: str, parameters: dict
     ) -> Any:
         """Convert a raw XML value identically for validation and both wire modes."""
         param_config = parameters.get("properties", parameters)
@@ -112,18 +91,13 @@ class Qwen3CoderDetector(BaseFormatDetector):
         if null_literal and (
             len(param_value) == 4 or "\n" in param_value or "\r" in param_value
         ):
-            return cls._OMIT if cls._omit_optional_null(parameters, param_name) else None
+            return None
 
         if param_value.startswith("\n"):
             param_value = param_value[1:]
         if param_value.endswith("\n"):
             param_value = param_value[:-1]
         if param_name not in param_config:
-            if param_config != {}:
-                logger.warning(
-                    f"Parsed parameter '{param_name}' is not defined in the tool "
-                    f"parameters for tool '{func_name}', directly returning the string value."
-                )
             return param_value
 
         schema = param_config[param_name]
@@ -144,7 +118,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
         param_type = str(param_type or "string").strip().lower()
         is_string = param_type in ["string", "str", "text", "varchar", "char", "enum"]
         if null_literal and (nullable or not is_string):
-            return cls._OMIT if cls._omit_optional_null(parameters, param_name) else None
+            return None
         if is_string:
             return param_value
         if (
@@ -155,59 +129,36 @@ class Qwen3CoderDetector(BaseFormatDetector):
             or param_type.startswith("unsigned")
         ):
             try:
-                param_value = int(param_value)
-            except Exception:
-                logger.warning(
-                    f"Parsed value '{param_value}' of parameter '{param_name}' is not an integer in tool "
-                    f"'{func_name}', degenerating to string."
-                )
-            return param_value
-        elif param_type.startswith("num") or param_type.startswith("float"):
+                return int(param_value)
+            except ValueError:
+                return param_value
+        if param_type.startswith("num") or param_type.startswith("float"):
             try:
-                maybe_convert = (
-                    False if "." in param_value or "e" in param_value.lower() else True
-                )
-                param_value: float = float(param_value)
-                if maybe_convert and param_value.is_integer():
-                    param_value = int(param_value)
-            except Exception:
-                logger.warning(
-                    f"Parsed value '{param_value}' of parameter '{param_name}' is not a float in tool "
-                    f"'{func_name}', degenerating to string."
-                )
-            return param_value
-        elif param_type in ["boolean", "bool", "binary"]:
+                if "." not in param_value and "e" not in param_value.lower():
+                    return int(param_value)
+                value = float(param_value)
+                return value if math.isfinite(value) else param_value
+            except ValueError:
+                return param_value
+        if param_type in ["boolean", "bool", "binary"]:
             boolean_value = param_value.strip().lower()
             if boolean_value in ("true", "false"):
                 return boolean_value == "true"
-            logger.warning(
-                "Parameter '%s' is not a boolean in tool '%s'; retaining the string value.",
-                param_name,
-                func_name,
-            )
-            # Let schema validation reject invalid literals; never invent false.
             return param_value
-        else:
-            if (
-                param_type in ["object", "array", "arr"]
-                or param_type.startswith("dict")
-                or param_type.startswith("list")
-            ):
-                try:
-                    param_value = json.loads(param_value)
-                    return param_value
-                except Exception:
-                    logger.warning(
-                        f"Parsed value '{param_value}' of parameter '{param_name}' cannot be parsed with json.loads in tool "
-                        f"'{func_name}', will try other methods to parse it."
-                    )
+        if (
+            param_type in ("object", "array", "arr")
+            or param_type.startswith(("dict", "list"))
+        ):
+            # Never coerce invalid literals through Python syntax or produce
+            # NaN/Infinity on the JSON wire. The agent can report the raw value.
             try:
-                param_value = ast.literal_eval(param_value)  # safer
-            except Exception:
-                logger.warning(
-                    f"Parsed value '{param_value}' of parameter '{param_name}' cannot be converted via Python `ast.literal_eval()` in tool '{func_name}', degenerating to string."
-                )
-            return param_value
+                value = json.loads(param_value)
+                if isinstance(value, (list, dict)):
+                    json.dumps(value, allow_nan=False)
+                    return value
+            except (ValueError, RecursionError):
+                pass
+        return param_value
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """One-shot parsing for non-streaming scenarios."""
@@ -245,11 +196,9 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             continue
                         p_idx = p_match.index(">")
                         p_name = p_match[:p_idx]
-                        value = self._convert_param_value(
-                            p_match[p_idx + 1 :], p_name, parameters, func_name
+                        parsed_params[p_name] = self._convert_param_value(
+                            p_match[p_idx + 1 :], p_name, parameters
                         )
-                        if value is not self._OMIT:
-                            parsed_params[p_name] = value
 
                     calls.append(
                         ToolCallItem(
@@ -374,11 +323,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             raw_value,
                             param_name,
                             self._get_parameters(self.current_func_name, tools),
-                            self.current_func_name,
                         )
-                        if converted_val is self._OMIT:
-                            continue
-
                         # JSON Construction
                         if not self.json_started:
                             calls.append(

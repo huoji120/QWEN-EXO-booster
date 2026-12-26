@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Tuple, Type
 
 
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.hunyuan_detector import resolve_hunyuan_tokens
 from sglang.srt.parser.harmony_parser import HarmonyParser
 from sglang.srt.parser.inkling_tokenizer import (
@@ -737,7 +738,6 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     for marker in ("<function=", "</function>", "<parameter=", "<tool_call>")
                 ):
                     return "invalid", end
-                # Detect duplicates before optional nulls can be omitted.
                 arguments[key] = value
                 offset = parameter.end()
             if parameters[offset:].strip():
@@ -749,9 +749,21 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         if not isinstance(arguments, dict):
             return "invalid", end
         if self._request is not None:
-            schema = self._tool_schemas.get(name)
-            if schema is None or (self._forced_tool and name != self._forced_tool):
+            declaration = self._tool_schemas.get(name)
+            if declaration is None or (self._forced_tool and name != self._forced_tool):
                 return "invalid", end
+            schema, strict = declaration
+            # The agent owns argument validation for ordinary client tools.
+            # Delimiters, duplicate keys, tool identity and choice are still
+            # enforced above. The native coder converts XML values only once.
+            if not strict:
+                if not xml:
+                    try:
+                        json.dumps(arguments, allow_nan=False)
+                    except ValueError:
+                        return "invalid", end
+                return "valid", end
+
             from jsonschema import Draft202012Validator, SchemaError
             from referencing import Registry
             from referencing.exceptions import Unresolvable
@@ -765,15 +777,11 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     Qwen3CoderDetector,
                 )
 
-                raw_arguments = arguments
-                arguments = {}
-                for key, raw in raw_arguments.items():
-                    value = Qwen3CoderDetector._convert_param_value(raw, key, schema, name)
-                    if value is not Qwen3CoderDetector._OMIT:
-                        arguments[key] = value
+                for key, raw in arguments.items():
+                    arguments[key] = Qwen3CoderDetector._convert_param_value(
+                        raw, key, schema
+                    )
             try:
-                # XML coercion can produce NaN/Infinity although the wire
-                # arguments must remain strict JSON, just like the JSON path.
                 json.dumps(arguments, allow_nan=False)
                 validator = Draft202012Validator(schema, registry=Registry())
                 error = next(validator.iter_errors(arguments), None)
@@ -921,6 +929,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         if request is not None:
             choice = self._field(request, "tool_choice")
             if choice != "none":
+                strict_parameters = (
+                    envs.SGLANG_TOOL_STRICT_LEVEL.get() >= ToolStrictLevel.PARAMETER
+                )
                 for tool in self._field(request, "tools", None) or []:
                     if self._field(tool, "type") != "function":
                         continue
@@ -930,7 +941,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     if schema is None:
                         schema = {}
                     if isinstance(name, str) and isinstance(schema, dict):
-                        self._tool_schemas[name] = schema
+                        self._tool_schemas[name] = (
+                            schema, strict_parameters or self._field(function, "strict") is True
+                        )
                 if choice is not None and not isinstance(choice, str):
                     function = self._field(choice, "function", choice)
                     self._forced_tool = self._field(function, "name")
@@ -2225,10 +2238,16 @@ class ReasoningParser:
             and xml_tools
             and getattr(request, "tool_choice", None) != "none"
         ):
-            # Bind the same tool declarations used by the downstream coder.
+            # Only client-declared tools can delegate validation to the agent.
+            # Tools added by the server (e.g. memory) always execute strictly.
             self.detector._guard_xml = True
+            client_tools = self.detector._tool_schemas
             self.detector._tool_schemas = {
-                tool.function.name: tool.function.parameters or {}
+                tool.function.name: (
+                    tool.function.parameters or {},
+                    tool.function.strict or tool.function.name not in client_tools
+                    or client_tools[tool.function.name][1],
+                )
                 for tool in xml_tools
                 if tool.type == "function"
             }
