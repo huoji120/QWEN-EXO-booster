@@ -737,11 +737,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     for marker in ("<function=", "</function>", "<parameter=", "<tool_call>")
                 ):
                     return "invalid", end
-                # Match the existing Qwen coder detector's newline semantics.
-                if value.startswith("\n"):
-                    value = value[1:]
-                if value.endswith("\n"):
-                    value = value[:-1]
+                # Detect duplicates before optional nulls can be omitted.
                 arguments[key] = value
                 offset = parameter.end()
             if parameters[offset:].strip():
@@ -769,14 +765,12 @@ class Qwen3Detector(BaseReasoningFormatDetector):
                     Qwen3CoderDetector,
                 )
 
-                converter = Qwen3CoderDetector()
-                config = schema.get("properties", {})
-                for key, value in arguments.items():
-                    # Use exactly the downstream conversion before validating.
-                    # Invalid booleans remain strings and fail the schema below.
-                    arguments[key] = converter._convert_param_value(
-                        value, key, config, name
-                    )
+                raw_arguments = arguments
+                arguments = {}
+                for key, raw in raw_arguments.items():
+                    value = Qwen3CoderDetector._convert_param_value(raw, key, schema, name)
+                    if value is not Qwen3CoderDetector._OMIT:
+                        arguments[key] = value
             try:
                 # XML coercion can produce NaN/Infinity although the wire
                 # arguments must remain strict JSON, just like the JSON path.

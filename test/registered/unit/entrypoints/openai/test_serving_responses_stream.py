@@ -582,6 +582,84 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                                 if event["type"] == "response.function_call_arguments.done"]
                         self.assertEqual(len(done), 1)
 
+    def test_optional_nulls_match_validation_and_wire_arguments(self):
+        tool = {
+            "type": "function", "name": "bash",
+            "parameters": {
+                "type": "object",
+                "$defs": {"label": {"type": "string"}},
+                "properties": {
+                    "command": {"type": "string"},
+                    "name": {"type": "string"},
+                    "ready": {"type": "object"},
+                    "timeout": {"type": "number"},
+                    "pty": {"type": "boolean"},
+                    "notify": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "label": {"$ref": "#/$defs/label"},
+                    "note": {"oneOf": [{"type": "object"}, {"type": "null"}]},
+                },
+                "required": ["command", "note"],
+                "additionalProperties": False,
+            },
+        }
+        call = (
+            "<tool_call>\n <function=bash>\n"
+            " <parameter=name>\n null\n </parameter>\n"
+            " <parameter=command>  INERT  </parameter>\n"
+            " <parameter=timeout>null</parameter>\n"
+            " <parameter=notify>null</parameter>\n"
+            " <parameter=pty>false</parameter>\n"
+            " <parameter=note>\n null\n </parameter>\n"
+            " <parameter=label>null</parameter>\n"
+            " <parameter=ready>\r\n null\r\n </parameter>\n"
+            "</function></tool_call>"
+        )
+        expected = {"command": "  INERT  ", "notify": None, "pty": False, "note": None}
+        for prefix in ("Checking.\n", "Checking.</think>\n"):
+            for incremental in (False, True):
+                events, nonstream = self._replay(
+                    [prefix, *call], incremental=incremental, tools=[tool]
+                )
+                self.assertEqual(events[-1]["type"], "response.completed")
+                for items in (events[-1]["response"]["output"], nonstream):
+                    self.assertEqual([item["type"] for item in items], ["reasoning", "function_call"])
+                    self.assertEqual(items[1]["name"], "bash")
+                    self.assertEqual(json.loads(items[1]["arguments"]), expected)
+                wire = "".join(e["delta"] for e in events
+                               if e["type"] == "response.function_call_arguments.delta")
+                self.assertEqual(json.loads(wire), expected)
+                self.assertEqual([e["arguments"] for e in events
+                                  if e["type"] == "response.function_call_arguments.done"], [wire])
+
+        for invalid in (
+            call.replace("  INERT  ", "\n null\n "),
+            call.replace("false", "not-a-boolean"),
+            call.replace("parameter=name", "parameter=unknown"),
+        ):
+            events, nonstream = self._replay([invalid], tools=[tool])
+            self.assertEqual(events[-1]["type"], "response.completed")
+            for items in (events[-1]["response"]["output"], nonstream):
+                self.assertEqual([i["type"] for i in items], ["message"])
+                self.assertIn("[tool_error: invalid_arguments]", items[0]["content"][0]["text"])
+
+    def test_all_optional_nulls_leave_empty_object(self):
+        tool = {"type": "function", "name": "probe", "parameters": {
+            "type": "object", "properties": {"name": {"type": "string"}},
+        }}
+        for raw, expected in (
+            ("null", {}), ("\n  null\n ", {}), ("", {"name": ""}),
+            ('"null"', {"name": '"null"'}), (" null ", {"name": " null "}),
+        ):
+            call = (
+                "<tool_call><function=probe><parameter=name>" + raw
+                + "</parameter></function></tool_call>"
+            )
+            events, nonstream = self._replay(list(call), incremental=True, tools=[tool])
+            self.assertEqual(events[-1]["type"], "response.completed")
+            for items in (events[-1]["response"]["output"], nonstream):
+                self.assertEqual(len(items), 1)
+                self.assertEqual(json.loads(items[0]["arguments"]), expected)
+
     def _assert_one_call(self, payloads, nonstream, expected_reasoning):
         terminal = payloads[-1]
         self.assertEqual(terminal["type"], "response.completed")
@@ -806,8 +884,14 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                     model="x", messages=[{"role": "user", "content": "synthetic"}],
                     tools=[
                         {"type": "function", "function": {
-                            **{key: value for key, value in self.TOOL.items() if key != "type"},
                             "name": name,
+                            "parameters": {
+                                **self.TOOL["parameters"],
+                                "properties": {
+                                    **self.TOOL["parameters"]["properties"],
+                                    "name": {"type": "string"},
+                                },
+                            },
                         }}
                         for name in ("run_shell", "other_tool")
                     ],
@@ -817,7 +901,9 @@ class QwenImplicitToolBoundaryTestCase(unittest.TestCase):
                     ),
                     stream=True, stream_reasoning=True, separate_reasoning=True,
                 )
-                raw = "Reasoning.\n" + self.CALL
+                raw = "Reasoning.\n" + self.CALL.replace(
+                    "</function>", "<parameter=name>null</parameter></function>"
+                )
                 payloads = asyncio.run(collect(list(raw), request))
                 deltas = [event["choices"][0]["delta"] for event in payloads]
                 calls = [call for delta in deltas for call in (delta.get("tool_calls") or [])]

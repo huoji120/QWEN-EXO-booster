@@ -16,6 +16,9 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen3CoderDetector(BaseFormatDetector):
+    # Distinct from None: a nullable argument must survive JSON serialization.
+    _OMIT = object()
+
     def __init__(self):
         super().__init__()
 
@@ -57,10 +60,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
 
-    def _get_arguments_config(
-        self, func_name: str, tools: Optional[list[Tool]]
-    ) -> dict:
-        """Extract argument configuration for a function."""
+    def _get_parameters(self, func_name: str, tools: Optional[list[Tool]]) -> dict:
+        """Keep the root schema for required fields and local references."""
         if tools is None:
             return {}
         for config in tools:
@@ -77,23 +78,46 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 except AttributeError:
                     return {}
 
-                if isinstance(params, dict) and "properties" in params:
-                    return params["properties"]
-                elif isinstance(params, dict):
-                    return params
-                else:
-                    return {}
+                return params if isinstance(params, dict) else {}
         logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
         return {}
 
-    def _convert_param_value(
-        self, param_value: str, param_name: str, param_config: dict, func_name: str
-    ) -> Any:
-        """Convert parameter value based on its type in the schema."""
-        # Handle null value for any type
-        if param_value.lower() == "null":
-            return None
+    @staticmethod
+    def _omit_optional_null(parameters: dict, name: str) -> bool:
+        properties = parameters.get("properties", {})
+        if name not in properties or name in parameters.get("required", ()):
+            return False
 
+        from jsonschema import Draft202012Validator
+        from referencing import Registry
+        from referencing.exceptions import Unresolvable
+
+        # Use the same dialect and offline reference policy as admission.
+        # A missing reference must not turn a validation error into omission.
+        validator = Draft202012Validator(parameters, registry=Registry())
+        try:
+            return not validator.evolve(schema=properties[name]).is_valid(None)
+        except Unresolvable:
+            return False
+
+    @classmethod
+    def _convert_param_value(
+        cls, param_value: str, param_name: str, parameters: dict, func_name: str
+    ) -> Any:
+        """Convert a raw XML value identically for validation and both wire modes."""
+        param_config = parameters.get("properties", parameters)
+        # Indented XML often puts null on its own line. Inline padded strings
+        # are payload, as are empty strings and quoted literals.
+        null_literal = re.fullmatch(r"\s*null\s*", param_value, re.IGNORECASE)
+        if null_literal and (
+            len(param_value) == 4 or "\n" in param_value or "\r" in param_value
+        ):
+            return cls._OMIT if cls._omit_optional_null(parameters, param_name) else None
+
+        if param_value.startswith("\n"):
+            param_value = param_value[1:]
+        if param_value.endswith("\n"):
+            param_value = param_value[:-1]
         if param_name not in param_config:
             if param_config != {}:
                 logger.warning(
@@ -117,14 +141,12 @@ class Qwen3CoderDetector(BaseFormatDetector):
             # Resolve only an unambiguous nullable type, not arbitrary unions.
             if len(nonnull_types) == 1:
                 param_type = nonnull_types[0]
-            if param_value.strip().lower() == "null":
-                return None
         param_type = str(param_type or "string").strip().lower()
-        if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
-            # Command/text whitespace is payload, not XML formatting.
+        is_string = param_type in ["string", "str", "text", "varchar", "char", "enum"]
+        if null_literal and (nullable or not is_string):
+            return cls._OMIT if cls._omit_optional_null(parameters, param_name) else None
+        if is_string:
             return param_value
-        if param_value.strip().lower() == "null":
-            return None
         if (
             param_type.startswith("int")
             or param_type.startswith("uint")
@@ -215,7 +237,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     func_name = func_body[:name_end]
                     params_str = func_body[name_end + 1 :]
 
-                    param_config = self._get_arguments_config(func_name, tools)
+                    parameters = self._get_parameters(func_name, tools)
                     parsed_params = {}
 
                     for p_match in self.tool_call_parameter_regex.findall(params_str):
@@ -223,16 +245,11 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             continue
                         p_idx = p_match.index(">")
                         p_name = p_match[:p_idx]
-                        p_val = p_match[p_idx + 1 :]
-                        # Remove prefixing and trailing \n
-                        if p_val.startswith("\n"):
-                            p_val = p_val[1:]
-                        if p_val.endswith("\n"):
-                            p_val = p_val[:-1]
-
-                        parsed_params[p_name] = self._convert_param_value(
-                            p_val, p_name, param_config, func_name
+                        value = self._convert_param_value(
+                            p_match[p_idx + 1 :], p_name, parameters, func_name
                         )
+                        if value is not self._OMIT:
+                            parsed_params[p_name] = value
 
                     calls.append(
                         ToolCallItem(
@@ -352,11 +369,15 @@ class Qwen3CoderDetector(BaseFormatDetector):
                         ]
                         raw_value = rest_of_slice[:end_pos]
 
-                        # Cleanup value
-                        if raw_value.startswith("\n"):
-                            raw_value = raw_value[1:]
-                        if raw_value.endswith("\n"):
-                            raw_value = raw_value[:-1]
+                        self.parsed_pos += name_end + 1 + end_pos + end_token_len
+                        converted_val = self._convert_param_value(
+                            raw_value,
+                            param_name,
+                            self._get_parameters(self.current_func_name, tools),
+                            self.current_func_name,
+                        )
+                        if converted_val is self._OMIT:
+                            continue
 
                         # JSON Construction
                         if not self.json_started:
@@ -366,13 +387,6 @@ class Qwen3CoderDetector(BaseFormatDetector):
                                 )
                             )
                             self.json_started = True
-
-                        param_config = self._get_arguments_config(
-                            self.current_func_name, tools
-                        )
-                        converted_val = self._convert_param_value(
-                            raw_value, param_name, param_config, self.current_func_name
-                        )
 
                         # Construct JSON fragment: "key": value
                         # Note: We must be careful with json.dumps to ensure valid JSON streaming
@@ -389,10 +403,6 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             )
                         )
                         self.current_tool_param_count += 1
-
-                        # Advance cursor
-                        total_len = (name_end + 1) + end_pos + end_token_len
-                        self.parsed_pos += total_len
                         continue
 
                 # Incomplete parameter tag or value

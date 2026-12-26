@@ -545,12 +545,26 @@ class TestQwen3Detector(CustomTestCase):
                     "<think>" + call, "" if accepted else call,
                     call if accepted else "", request=self.request(schema),
                 )
-        # Optional does not mean nullable. A missing argument is fine; null is not.
-        schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+
+    def test_optional_null_omission_still_checks_the_whole_object(self):
+        schema = {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "additionalProperties": False,
+        }
         call = self.XML_CALL.replace("Paris", "null")
-        self.assert_replay("<think>" + call, call, "", request=self.request(schema))
-        call = self.XML_CALL.replace("<parameter=city>Paris</parameter>", "")
         self.assert_replay("<think>" + call, "", call, request=self.request(schema))
+        for rejected, constraints in (
+            (call, {"required": ["city"]}),
+            (call, {"minProperties": 1}),
+            (call, {"allOf": [{"required": ["city"]}]}),
+            (call.replace("city", "unknown"), {}),
+            (call.replace("</function>", "<parameter=city>Paris</parameter></function>"), {}),
+            (call, {"properties": {"city": {"$ref": "https://example.invalid/unknown"}}}),
+        ):
+            self.assert_replay(
+                "<think>" + rejected, rejected, "", request=self.request({**schema, **constraints})
+            )
 
     def test_explicit_close_uses_existing_normal_tool_path(self):
         self.assert_replay(
