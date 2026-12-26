@@ -148,9 +148,13 @@ python3 scripts/qwen_exo/launch_local.py "${local_args[@]}"
 
 CUDA 可用 `--kv-resident 8192` 将完整 KV 放在主机内存，显存保留 8,192 个位置。Mac 由 Metal 管理统一内存，不传 CUDA 的 KV、线程、PCIe 或热缓存参数。
 
+**CUDA 专家缓存**适用于标准版和独立 PLE 版。在 PowerShell 的 `$localArgs` 中将 `"--ram-budget-gib", "0"` 改为 `"--ram-budget-gib", "auto"`，或直接省略这两个参数。启动器会根据当前可用内存为系统、运行时、适配器和 KV 留出空间，再分配专家缓存。正整数表示 GiB 上限，`0` 强制从 SSD 读取显存未命中的专家。
+
+可以先用 `--plan-only` 查看预计模式。准备完成后，启动器再次检查可用内存，并在标准错误输出中报告最终计划。以 32 GB 内存、FP32 LoRA、`--context-length 65536 --kv-resident 4096 --drafting off` 为例，约 23 GiB 可用时，两版均分到 6 GiB 缓存（`cuda-tiered`）。缓存空间不足时可回退到 `cuda-ssd`。升级内存后重启即可重新计算，空间充足且未启用 `--low-resource` 时可选用 `cuda-resident`，让全部专家驻留在显存和内存中。
+
 **低资源模式**下，在准备和启动时都加上 `--low-resource`。准备 MTP 时，下载器按 16 MiB 分块读取大张量，断线后用原命令续传。默认只要仍有数据到达，就不会因预计剩余时间过长而退出。连续 5 分钟无数据仍会停止。设置 `STRATA_MTP_MAX_MIN` 可指定预计剩余时间上限（分钟），设为 `0` 则关闭这两项限制。
 
-Windows 11、RTX 5080 Laptop GPU 16 GB、32 GB 内存和 NVMe SSD 上实测了 FP32 LoRA + MTP。使用上面的 PowerShell 示例时，把 `--context-length` 改为 `8192`，把 `--kv-resident` 改为 `4096`，再往数组里加 `"--low-resource", "--ram-budget-gib", "0"`。未命中显存缓存的专家按需从 SSD 读取。客户端也设为 8,192 上下文，输入和输出共用此额度。
+Windows 11、RTX 5080 Laptop GPU 16 GB、32 GB 内存和 NVMe SSD 上实测了 FP32 LoRA + MTP。要复现当时的 SSD 配置，在上面的 PowerShell 示例中把 `--context-length` 改为 `8192`，把 `--kv-resident` 改为 `4096`，再往数组里加 `"--low-resource", "--ram-budget-gib", "0"`。客户端也设为 8,192 上下文，输入和输出共用此额度。低资源模式也可以使用 `auto` 分配部分专家缓存。
 
 #### 可选：训练版 PLE（FP8 逐行缩放）
 

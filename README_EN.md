@@ -148,9 +148,13 @@ For long prompts on CUDA, add `--prefill auto:16384` to the launch command. The 
 
 On CUDA, `--kv-resident 8192` keeps the full KV cache in host RAM and 8,192 positions on the GPU. Metal manages unified memory. Omit CUDA's KV, CPU worker, PCIe and adapter-cache flags on Mac.
 
+**CUDA expert caching** works with both the built-in and standalone PLE tables. In the PowerShell `$localArgs` array, replace `"--ram-budget-gib", "0"` with `"--ram-budget-gib", "auto"` or omit that pair. The launcher reserves room for the OS, runtime, adapter and KV cache before sizing the expert cache from available RAM. A positive integer caps the cache in GiB. Use `0` to stream GPU cache misses from SSD.
+
+Use `--plan-only` to preview the mode. After preparing the pack, the launcher checks available RAM again and reports the final plan on stderr. On a 32 GB system with about 23 GiB available, FP32 LoRA and `--context-length 65536 --kv-resident 4096 --drafting off`, both PLE configurations received a 6 GiB cache (`cuda-tiered`). The planner can fall back to `cuda-ssd` if there is no room for a cache. Restart after a memory upgrade to recalculate the budget. With enough headroom and `--low-resource` disabled, automatic sizing can select `cuda-resident` to keep all experts in GPU and host memory.
+
 For **low-resource mode**, add `--low-resource` to both preparation and launch. MTP preparation reads large tensors in 16 MiB ranges. Rerun the same command to resume after an interruption. By default a slow transfer can continue as long as data arrives. Five minutes without data still stops the download. Set `STRATA_MTP_MAX_MIN` to cap the estimated remaining minutes, or set it to `0` to disable both limits.
 
-FP32 LoRA + MTP was tested on Windows 11 with an RTX 5080 Laptop GPU (16 GB), 32 GB RAM and an NVMe SSD. In the PowerShell example, change `--context-length` to `8192`, change `--kv-resident` to `4096` and add `"--low-resource", "--ram-budget-gib", "0"` to the array. The engine reads experts that miss the GPU cache from SSD on demand. Set the client context to 8,192 tokens total for input and output.
+FP32 LoRA + MTP was tested on Windows 11 with an RTX 5080 Laptop GPU (16 GB), 32 GB RAM and an NVMe SSD. To reproduce that SSD configuration in the PowerShell example, change `--context-length` to `8192`, change `--kv-resident` to `4096` and add `"--low-resource", "--ram-budget-gib", "0"` to the array. Set the client context to 8,192 tokens total for input and output. Low-resource mode also accepts `auto` for a partial expert cache.
 
 #### Optional: trained PLE with per-row FP8 scales
 

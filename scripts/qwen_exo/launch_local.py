@@ -30,6 +30,18 @@ LOCAL = REPO / 'local'
 ENGINE = LOCAL / 'build/bin' / ('qwen-exo-local.exe' if sys.platform == 'win32' else 'qwen-exo-local')
 
 
+def _ram_budget(value: str) -> int | str:
+    if value == 'auto':
+        return value
+    try:
+        budget = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected auto or a nonnegative integer') from None
+    if budget < 0:
+        raise argparse.ArgumentTypeError('expected auto or a nonnegative integer')
+    return budget
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument('--model-path', required=True, type=Path, help='Local IQ3_S GGUF (first shard)')
@@ -50,7 +62,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument('--low-resource', action='store_true',
                     help='Prefer SSD streaming, smaller prompt buffers, 8K default context and 16 MiB MTP download chunks')
     ap.add_argument('--context-length', type=int, help='Total context; never extended beyond the model')
-    ap.add_argument('--ram-budget-gib', type=int, help='CUDA expert RAM cap; 0 streams cold experts from SSD')
+    ap.add_argument('--ram-budget-gib', type=_ram_budget, metavar='auto|N',
+                    help='CUDA expert RAM: auto sizes the cache from available RAM (default), '
+                         '0 streams cold experts from SSD, N caps the cache in GiB')
     ap.add_argument('--kv-offload', choices=('auto', 'on', 'off'), default='auto',
                     help='CUDA: keep full INT8 KV in pinned host RAM and a bounded GPU window')
     ap.add_argument('--kv-resident', type=int, metavar='TOKENS',
@@ -300,9 +314,7 @@ def runtime_options(opts, model: ModelFiles, pack: Pack, memory, gpu_bytes: int 
         if adapter:
             env.update(STRATA_EXPERT_NIBBLE='0', STRATA_DEC_BATCH='1', STRATA_KQP_CUDA='0',
                        STRATA_EXPERT_I8='1')
-        budget = opts.ram_budget_gib
-        if budget is not None and budget < 0:
-            raise ValueError('--ram-budget-gib must be nonnegative')
+        budget = None if opts.ram_budget_gib == 'auto' else opts.ram_budget_gib
         if budget is None and not tight and host >= model.expert_bytes + 2 * GIB:
             mode = 'cuda-resident'
             # Elastic KV is incompatible with both streaming KV and an expert
@@ -505,6 +517,13 @@ def main() -> int:
     args, tuning, mode, kv = runtime_options(opts, model, pack, psutil.virtual_memory(), vram, adapter)
     if pack.metal and pack.contiguous and mode == 'metal-auto':
         raise ValueError('Metal resident mode no longer needs a contiguous cache; use --low-resource')
+    if not pack.metal:
+        # Report the final plan after packing. The initial JSON can be stale.
+        detail = ''
+        if mode == 'cuda-tiered':
+            limit = args[args.index('--resident-budget-gib') + 1]
+            detail = f' (up to {limit} GiB)'
+        print(f'CUDA expert RAM plan: {mode}{detail}', file=sys.stderr, flush=True)
     if kv['window']:
         print(f"Host KV: reserving {kv['reserve_bytes'] / GIB:.2f} GiB, "
               f"{kv['window']} GPU cells/layer. Check /metrics → engine.kv_resident after startup.",
