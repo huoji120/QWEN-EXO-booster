@@ -195,6 +195,34 @@ while IFS='=' read -r name value; do
   (( added == 0 )) && add_env "${name}" "${value}"
 done < <(env | grep '^QWEN_EXO_' | sort)
 
+# Graph head control stays private; only the selected RDMA device is exposed.
+if [[ -n "${QWEN_EXO_GB10_GRAPH_HEAD_DIR:-}" ]]; then
+  head_dir=$QWEN_EXO_GB10_GRAPH_HEAD_DIR
+  if [[ $head_dir != /* || ! -S $head_dir/relay.sock || ! -f $head_dir/libgb10_graph_head.so ]]; then
+    echo 'Expected absolute GB10 head directory with relay.sock and libgb10_graph_head.so' >&2
+    exit 1
+  fi
+  add_mount "$head_dir" ':ro'
+  mounts+=(--ulimit memlock=-1:-1)
+  : "${UCX_NET_DEVICES:?Select the private RDMA device and port, e.g. mlx5_0:1}"
+  [[ $UCX_NET_DEVICES =~ ^[a-zA-Z0-9_.-]+:[1-9][0-9]*$ ]] || exit 1
+  verbs=(/sys/class/infiniband/"${UCX_NET_DEVICES%:*}"/device/infiniband_verbs/uverbs*)
+  [[ ${#verbs[@]} == 1 && -c /dev/infiniband/${verbs[0]##*/} ]] || {
+    echo 'Expected exactly one matching verbs device' >&2; exit 1;
+  }
+  mounts+=(--device "/dev/infiniband/${verbs[0]##*/}")
+  add_env UCX_NET_DEVICES "$UCX_NET_DEVICES"
+  add_env UCX_TLS rc,self
+  add_env UCX_RNDV_THRESH 1048576
+  if [[ -n "${UCX_IB_GID_INDEX:-}" ]]; then add_env UCX_IB_GID_INDEX "$UCX_IB_GID_INDEX"; fi
+fi
+if [[ -n "${QWEN_EXO_SPECULATIVE_TOKEN_MAP:-}" ]]; then
+  [[ $QWEN_EXO_SPECULATIVE_TOKEN_MAP = /* && -f $QWEN_EXO_SPECULATIVE_TOKEN_MAP ]] || {
+    echo 'Expected an absolute draft vocabulary map path' >&2; exit 1;
+  }
+  add_mount "$QWEN_EXO_SPECULATIVE_TOKEN_MAP" ':ro'
+fi
+
 add_env QWEN_EXO_NATIVE 1
 add_env QWEN_EXO_PYTHON "${QWEN_EXO_PYTHON_EXECUTABLE}"
 add_env QWEN_EXO_SOURCE_PATH /sgl-workspace/sglang

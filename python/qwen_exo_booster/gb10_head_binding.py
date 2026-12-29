@@ -6,6 +6,7 @@ from __future__ import annotations
 import atexit
 import math
 import os
+from pathlib import Path
 
 import torch
 
@@ -16,25 +17,40 @@ def configure_target_head_tp(processor, config) -> None:
     """Mark only the Qwen4 target processor, never its draft-shared head."""
     names = ("ADDR", "PORT", "TIMEOUT", "SESSION_ID", "RANK0_NODE", "RANK1_NODE")
     values = {name: os.environ.get(_ENV + name, "").strip() for name in names}
-    if not any(values.values()):
+    directory = os.environ.get("QWEN_EXO_GB10_GRAPH_HEAD_DIR", "").strip()
+    if not directory and not any(values.values()):
         return
-    for name in ("ADDR", "PORT", "SESSION_ID", "RANK0_NODE", "RANK1_NODE"):
-        if not values[name]:
-            raise ValueError(f"GB10 head TP requires {_ENV + name}")
-    port = int(values["PORT"])
-    timeout_s = float(values["TIMEOUT"] or "120")
-    if not 1 <= port <= 65535 or not math.isfinite(timeout_s) or timeout_s <= 0:
-        raise ValueError("GB10 head TP requires a valid port and positive finite timeout")
+    if directory and any(values.values()):
+        raise ValueError("Choose either the GB10 graph head or eager head TP")
+    if not directory:
+        for name in ("ADDR", "PORT", "SESSION_ID", "RANK0_NODE", "RANK1_NODE"):
+            if not values[name]:
+                raise ValueError(f"GB10 head TP requires {_ENV + name}")
+        port = int(values["PORT"])
+        timeout_s = float(values["TIMEOUT"] or "120")
+        if not 1 <= port <= 65535 or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("GB10 head TP requires a valid port and positive finite timeout")
 
-    from qwen_exo_booster.sm121_dense_profile import sm121_dense_profile_enabled
     from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
     from sglang.srt.runtime_context import get_parallel, get_server_args
+
+    from qwen_exo_booster.sm121_dense_profile import sm121_dense_profile_enabled
 
     args = get_server_args()
     parallel = get_parallel()
     if not sm121_dense_profile_enabled(config):
         raise ValueError("GB10 head TP requires the marked SM121 G128 INT8 profile")
-    if not cuda_graph_fully_disabled() or getattr(args, "enable_torch_compile", False):
+    if directory:
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        if (not args.qwen_exo_sm121_dense_int8
+                or args.cuda_graph_config.decode.backend != Backend.FULL
+                or args.cuda_graph_config.prefill.backend != Backend.DISABLED
+                or args.speculative_num_steps != 3 or args.speculative_eagle_topk != 1
+                or args.speculative_num_draft_tokens != 4 or args.speculative_adaptive
+                or args.enable_torch_compile):
+            raise ValueError("GB10 graph head requires full decode, eager prefill and fixed EAGLE 3/1/4")
+    elif not cuda_graph_fully_disabled() or getattr(args, "enable_torch_compile", False):
         raise ValueError("GB10 head TP requires eager prefill and decode, without torch.compile")
     for name in ("tp_size", "pp_size", "dp_size", "ep_size", "moe_dp_size", "attn_cp_size", "dcp_size"):
         if getattr(args, name, 1) != 1:
@@ -52,7 +68,12 @@ def configure_target_head_tp(processor, config) -> None:
             or processor.logit_scale is not None or processor.final_logit_softcapping
             or processor.rl_on_policy_target is not None or processor.return_full_logits):
         raise ValueError("GB10 head TP requires the ordinary full-vocabulary BF16-output INT8 head")
-    processor._gb10_head_tp_binding = TargetHeadTPBinding(values, port, timeout_s)
+    if directory:
+        from .gb10_verify_owner import GraphHead
+
+        processor._gb10_graph_head = GraphHead(Path(directory), Path(args.model_path))
+    else:
+        processor._gb10_head_tp_binding = TargetHeadTPBinding(values, port, timeout_s)
 
 
 class TargetHeadTPBinding:

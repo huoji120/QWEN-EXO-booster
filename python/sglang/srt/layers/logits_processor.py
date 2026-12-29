@@ -744,6 +744,9 @@ class LogitsProcessor(nn.Module):
         if is_sm120_int8_linear(lm_head):
             # The draft can share a target head while carrying its own stale
             # native FP8 method. Dispatch from the actual resident format.
+            owner = getattr(self, "_gb10_graph_head", None)
+            if owner is not None and owner.variant is not None:
+                return owner.project(hidden_states, lm_head, embedding_bias)
             return apply_sm120_int8_linear(lm_head, hidden_states, embedding_bias)
         if (
             getattr(getattr(lm_head, "weight", None), "dtype", None) == torch.int8

@@ -438,6 +438,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.backend = resolve_decode_backend(self)
         self._disk_ple_graph_buffers = {}
         self._sm120_moe_graph_arenas = {}
+        processor = getattr(model_runner.model, "logits_processor", None)
+        self._gb10_head = (
+            None if model_runner.is_draft_worker else getattr(processor, "_gb10_graph_head", None)
+        )
+        if self._gb10_head is not None:
+            self._gb10_head.validate_runner(self)
         self._allocate_disk_ple_graph = (
             getattr(model_runner.model, "allocate_disk_ple_graph_buffers", None)
             if not model_runner.is_draft_worker else None
@@ -978,6 +984,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     tp_group=self.model_runner.tp_group,
                 ) as forward:
                     self.capture_one_shape(bs, forward, stream_idx, variant_label)
+                    if self._gb10_head is not None and bs == 1:
+                        from qwen_exo_booster.gb10_verify_owner import AUDIT, HEAD
+
+                        for label in (HEAD, AUDIT):
+                            with self._gb10_head.recording(label):
+                                self.capture_one_shape(bs, forward, stream_idx, label)
 
     def capture_one_shape(
         self,
@@ -1335,6 +1347,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         with timer_ctx, self.backend.replay_session():
             self.load_batch(forward_batch, pp_proxy_tensors)
+            # Select before preparing PLE: each captured variant owns its buffers.
+            if (self._gb10_head is not None and forward_batch.forward_mode.is_target_verify()
+                    and self._replay_graph_key.size == 1 and forward_batch.batch_size == 1):
+                label = self._gb10_head.replay_variant()
+                self._replay_graph_key = self._make_graph_key(1, variant_label=label)
             ple_buffers = self._disk_ple_graph_buffers.get(self._replay_graph_key)
             if ple_buffers is not None:
                 self._prepare_disk_ple_graph(forward_batch, ple_buffers)
