@@ -17,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+from threading import Lock
 import time
 
 import torch
@@ -25,7 +26,7 @@ import torch.distributed as dist
 from .native_pipeline_checkpoint import (
     advance_after_step, load_checkpoint_shard, load_distributed_checkpoint,
     save_distributed_checkpoint, _durable_mkdir, _sync_directory,
-    reassemble_adapter, CheckpointPublicationError,
+    reassemble_adapter, CheckpointPublicationError, CheckpointWriter,
 )
 from .native_context_model import load_context_model
 from .native_context_collectives import ContextLayout
@@ -272,6 +273,26 @@ def _apply_dataset_epoch(state, binding, epoch, *, restart):
             'optimizer_session_step': state['progress']['optimizer_session_step']}
 
 
+def _activation_policy(length, world, budget_mib):
+    """Cache only known 2560-wide FP32 attention outputs on short sequences."""
+    from .native_context_model import SelectiveCheckpointPolicy
+
+    if not budget_mib or length > 65536:
+        return None
+    budget = budget_mib << 20
+    per_layer = ((length + world - 1) // world) * 2560 * 4
+    # 16..47 have one output per layer: either GDN or QSA.
+    count = min(32, budget // per_layer)
+    if count < 4:
+        return None
+    layers = tuple(range(16, 16 + count))
+    return SelectiveCheckpointPolicy(length, layers, ('linear_attn.out_proj', 'self_attn.o_proj'), budget)
+
+
+def _save_due(iteration, steps, interval):
+    return iteration % interval == 0 or iteration + 1 == steps
+
+
 def run_pipeline(args):
     from .native_first_update_guard import FirstUpdateGuard, validate_options
     guarded_first_update = validate_options(args)
@@ -315,12 +336,23 @@ def run_pipeline(args):
     rank_directory.mkdir(mode=0o700, exist_ok=False)
     _sync_directory(output)
     event_path = rank_directory / 'events.jsonl'
+    event_lock = Lock()
+
     def emit(event, value):
-        row = {'event': event, 'rank': rank, 'time': time.time(), **value}
-        with event_path.open('a', encoding='utf-8') as f:
-            f.write(json.dumps(row, allow_nan=False) + '\n')
-            f.flush()
-        print(json.dumps(row, allow_nan=False), flush=True)
+        with event_lock:
+            row = {'event': event, 'rank': rank, 'time': time.time(), **value}
+            serialized = json.dumps(row, allow_nan=False)
+            with event_path.open('a', encoding='utf-8') as f:
+                f.write(serialized + '\n')
+                f.flush()
+            print(serialized, flush=True)
+
+    def committed(directory, receipt):
+        nonlocal last_checkpoint
+        last_checkpoint = {'directory': str(directory), 'optimizer_step': receipt['optimizer_step'],
+                           'complete_sha256': receipt['sha256'], 'shards': receipt['shards']}
+        emit('checkpoint_committed', last_checkpoint)
+
     def guard_phase(phase, operation):
         value, error = None, None
         try:
@@ -355,11 +387,22 @@ def run_pipeline(args):
     kernel_context = deterministic_fla_kernels()
     kernel_entered = False
     last_checkpoint = pending_checkpoint = None
+    writer = None
+    interval = getattr(args, 'checkpoint_interval', 1)
+    background = getattr(args, 'async_checkpoint', False)
+    dynamic_mib = getattr(args, 'dynamic_checkpoint_mib', 0)
     failed = False
     started = time.monotonic()
     try:
         dist.init_process_group('gloo', init_method='env://', rank=rank, world_size=world, timeout=timeout)
         data_group = dist.new_group(backend='nccl', timeout=timeout)
+        schedule = (interval, background, dynamic_mib)
+        if any(v != schedule for v in metadata_all(schedule, world)):
+            raise ValueError('pipeline_cross_rank_checkpoint_policy_mismatch')
+        if background:
+            # Keep blocked writer failures well inside the training watchdog deadline.
+            writer = CheckpointWriter(dist.new_group(backend='gloo', timeout=min(timeout, timedelta(minutes=10))),
+                                      committed)
         warm = torch.zeros(1, device=device)
         dist.all_reduce(warm, group=data_group)
         reclaim_threshold, error = None, None
@@ -556,6 +599,7 @@ def run_pipeline(args):
             admit(error, world, 'verification_allocator_precondition')
             emit('verification_allocator_precondition', precondition)
         cases = []
+        drained = False
         for iteration in range(args.steps):
             # Previous graphs/inputs were deleted, reduction buffers dropped,
             # and owner gradients set to None at the previous iteration's end.
@@ -596,6 +640,8 @@ def run_pipeline(args):
                 for parameter in all_parameters.values():
                     parameter.grad = None
                 stage.layout = ContextLayout.from_total(metadata['tokens'], rank, world, data_group)
+                if dynamic_mib:
+                    stage.selective_checkpoint_policy = _activation_policy(metadata['tokens'], world, dynamic_mib)
                 stage.begin_step()
                 torch.cuda.reset_peak_memory_stats(device)
                 torch.cuda.synchronize(device)
@@ -632,6 +678,12 @@ def run_pipeline(args):
                     error = f'{type(exc).__name__}: {exc}'
                 admit(error, world, 'context_loss_admission')
                 forward_seconds = time.monotonic() - began
+                wait_started = time.monotonic()
+                if writer is not None:
+                    # The previous snapshot must be durable before the next
+                    # backward peak. No background worker accesses CUDA.
+                    writer.drain()
+                checkpoint_wait_seconds = time.monotonic() - wait_started
                 emit('backward_started', {'tokens': metadata['tokens'], 'local_tokens': stage.layout.local_length})
                 began = time.monotonic()
                 local_loss.backward()
@@ -666,10 +718,11 @@ def run_pipeline(args):
                 'seconds': time.monotonic() - step_started, 'memory': _memory(device),
                 'forward_seconds': forward_seconds, 'backward_seconds': backward_seconds,
                 'allocator_cleanup_seconds': allocator_cleanup_seconds,
+                'checkpoint_wait_seconds': checkpoint_wait_seconds,
                 'full_backward': True, 'optimizer_update_performed': optimizer is not None}
             del loss_value
             emit('step_verified', metrics)
-            if speed_options:
+            if speed_options or dynamic_mib:
                 emit('training_fast_path', {key: stage.qsa_report[key] for key in (
                     'selection_score_calls', 'selection_cache_hits', 'selection_cache_peak_bytes',
                     'checkpoint_selection_cache_total_bound_bytes', 'selective_checkpoint'
@@ -698,16 +751,37 @@ def run_pipeline(args):
                     guard_phase('receipt', lambda: _atomic_json(rank_directory / 'first-update-guard.json', passed))
                     emit('first_update_guard_passed', passed)
                     first_update_guard = None
-                checkpoint_directory = output / f'step-{new_step:06d}'
-                pending_checkpoint = {'directory': str(checkpoint_directory), 'optimizer_step': new_step}
-                checkpoint = save_distributed_checkpoint(checkpoint_directory, optimizer, parameters, state)
-                last_checkpoint = {**pending_checkpoint, 'complete_sha256': checkpoint['sha256'],
-                                   'shards': checkpoint['shards']}
-                emit('checkpoint_committed', last_checkpoint)
+                if optimizer is not None:
+                    optimizer.zero_grad(set_to_none=True)
+                # DRAIN is a graceful request on the coordinator filesystem.
+                # STOP remains the independent watchdog's emergency abort.
+                if interval > 1 or background:
+                    drain = [(output / 'DRAIN').is_file() if rank == 0 else False]
+                    dist.broadcast_object_list(drain, src=0)
+                    drained = drain[0] and iteration + 1 < args.steps
+                if drained or _save_due(iteration, args.steps, interval):
+                    checkpoint_directory = output / f'step-{new_step:06d}'
+                    pending_checkpoint = {'directory': str(checkpoint_directory), 'optimizer_step': new_step}
+                    if drained:
+                        emit('checkpoint_draining', {'optimizer_step': new_step})
+                    save_started = time.monotonic()
+                    if writer is None:
+                        committed(checkpoint_directory, save_distributed_checkpoint(
+                            checkpoint_directory, optimizer, parameters, state))
+                    else:
+                        writer.submit(checkpoint_directory, optimizer, parameters, state)
+                        emit('checkpoint_snapshot', {'optimizer_step': new_step,
+                              'seconds': time.monotonic() - save_started})
+                        if iteration == 0:
+                            # Publish the first durable state before starting
+                            # another example. The observer verifies it separately.
+                            writer.drain()
             cases.append({'input': metadata, 'ranks': rank_metrics})
-            if optimizer is not None:
-                optimizer.zero_grad(set_to_none=True)
-        result = {'passed': True, 'mode': args.mode, 'world_size': world,
+            if drained:
+                break
+        if writer is not None:
+            writer.drain()
+        result = {'passed': True, 'mode': args.mode, 'world_size': world, 'drained': drained,
                   'full_sequence_backward': True, 'cases': cases,
                   'execution_policy': state['training']['execution_memory_policy'],
                   'frozen_assets': assets,
@@ -720,7 +794,10 @@ def run_pipeline(args):
             result['last_checkpoint'] = last_checkpoint
         _atomic_json(rank_directory / 'result.json', result)
         _atomic_json(rank_directory / 'kernel-policy.json', kernel_report)
-        emit('completed', {'mode': args.mode, 'seconds': result['seconds']})
+        if drained:
+            emit('drained', last_checkpoint)
+        else:
+            emit('completed', {'mode': args.mode, 'seconds': result['seconds']})
         return result
     except BaseException as exc:
         failed = True
@@ -732,6 +809,8 @@ def run_pipeline(args):
         _atomic_json(rank_directory / 'failure.json', failure)
         raise
     finally:
+        if writer is not None:
+            writer.close()
         if kernel_entered:
             kernel_context.__exit__(None, None, None)
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = previous_bf16_reduction

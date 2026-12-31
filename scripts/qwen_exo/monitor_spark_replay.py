@@ -136,7 +136,22 @@ def payload_metadata(path):
             "adapter_metadata", "training", "progress")}
 
 
-def scan_events(path, start_cursor, target_count, base_step, expected_transfer=None, expected_restart=None):
+def checkpoint_steps(start, target, interval):
+    """First-update proof, regular durable points and the final short tail."""
+    require(type(interval) is int and interval in (1, 5), "Invalid checkpoint cadence")
+    steps = list(range(start + 1, target + 1, interval))
+    if steps and steps[-1] != target:
+        steps.append(target)
+    return steps
+
+
+def schedule(plan, start):
+    return checkpoint_steps(start, plan["target_step"], plan.get("performance_flags", {}).get("checkpoint_interval", 1))
+
+
+def scan_events(path, start_cursor, target_count, base_step, expected_transfer=None, expected_restart=None,
+                checkpoint_interval=1):
+    scheduled = checkpoint_steps(base_step + start_cursor, base_step + target_count, checkpoint_interval)
     require(expected_transfer is None or expected_restart is None, "Conflicting dataset epoch expectations")
     result = {"verified": [], "committed": [], "first_update": None, "latest_update": None,
               "last_event": None, "last_event_at": None, "completed": False, "ready": None,
@@ -190,13 +205,17 @@ def scan_events(path, start_cursor, target_count, base_step, expected_transfer=N
                 result["latest_update"] = update
             elif kind == "checkpoint_committed":
                 step = event.get("optimizer_step")
-                require(type(step) is int and step == base_step + start_cursor + len(result["committed"]) + 1
-                        and step <= base_step + target_count, "Repeated, missing, or excess commit event")
-                require(len(result["committed"]) < len(result["verified"]), "Commit lacks verified update")
+                index = len(result["committed"])
+                require(type(step) is int and index < len(scheduled) and step == scheduled[index],
+                        "Repeated, missing, or excess commit event")
+                require(step <= base_step + start_cursor + len(result["verified"]), "Commit lacks verified update")
                 digest = event.get("complete_sha256")
                 require(isinstance(digest, str) and HEX.fullmatch(digest), "Invalid commit digest")
                 result["committed"].append({"step": step, "sha256": digest})
             elif kind == "completed":
+                if checkpoint_interval != 1:
+                    require(len(result["verified"]) == target_count - start_cursor
+                            and len(result["committed"]) == len(scheduled), "Incomplete sparse worker history")
                 require(not result["completed"], "Repeated worker completion")
                 result["completed"] = True
     return result
@@ -210,7 +229,8 @@ def probe(cli):
               "failure": None, "events": scan_events(rank_dir / "events.jsonl", cli.start_cursor,
                                                        cli.target_count, cli.base_step,
                                                        getattr(cli, "expected_transfer", None),
-                                                       getattr(cli, "expected_restart", None))}
+                                                       getattr(cli, "expected_restart", None),
+                                                       getattr(cli, "checkpoint_interval", 1))}
     if failure.exists():
         value = load(failure)
         result["failure"] = {"path": str(failure), "sha256": sha(failure),
@@ -231,6 +251,7 @@ def rank_probe(host, rank, plan, root, timeout, final_step=None):
     arguments = ["--probe", "--run", str(root / "runs" / plan["run_id"]), "--rank", str(rank),
                  "--start-cursor", str(plan["start_cursor"]), "--target-count", str(plan["target_count"]),
                  "--base-step", str(plan["base_step"])]
+    arguments += ["--checkpoint-interval", str(plan.get("performance_flags", {}).get("checkpoint_interval", 1))]
     if plan.get("expected_transfer") is not None:
         arguments += ["--expected-transfer", json.dumps(plan["expected_transfer"], separators=(",", ":"))]
     if plan.get("expected_restart") is not None:
@@ -304,10 +325,13 @@ def prune_intent(path, run, plan, start_step):
             and s["bytes"] > 0 and isinstance(s.get("sha256"), str) and HEX.fullmatch(s["sha256"])
             for rank, s in enumerate(shards)), "Invalid prune owner receipts")
     protected = item.get("protected", [])
+    planned = schedule(plan, start_step)
+    require(step in planned, "Off-cadence prune intent")
     require(len(protected) == 2 and all(type(p.get("step")) is int
             and step < p["step"] <= plan["target_step"]
             and isinstance(p.get("sha256"), str) and HEX.fullmatch(p["sha256"]) for p in protected)
-            and protected[1]["step"] == protected[0]["step"] + 1,
+            and protected[0]["step"] in planned and protected[1]["step"] in planned
+            and planned.index(protected[1]["step"]) == planned.index(protected[0]["step"]) + 1,
             "Prune intent lacks two newer protected commits")
     update = item.get("update", {})
     require(update.get("optimizer_step") == step and update.get("full_backward") is True
@@ -348,8 +372,7 @@ def _retention_records(run, plan, start_step, validate, cache=None, final=False)
     # directory snapshot, while retaining old names for unlink-race recovery.
     paths.update({int(p.parent.name[5:]): p for p in run.glob("step-*/COMPLETE.json")})
     steps = sorted(set(paths) | set(intents))
-    require(steps == list(range(start_step + 1, start_step + 1 + len(steps)))
-            and (not steps or steps[-1] <= plan["target_step"]), "Durable commits have gaps or exceed plan")
+    require(steps == schedule(plan, start_step)[:len(steps)], "Durable commits have gaps or exceed plan")
     require(all(int(p.parent.name[5:]) in steps for p in cache), "Previously durable checkpoint disappeared")
     if plan.get("retention", {}).get("mode") == "latest_only":
         require(all(s in paths and s not in intents for s in steps[-2:]),
@@ -593,6 +616,7 @@ def main():
     parser.add_argument("--run", type=Path)
     parser.add_argument("--expected-transfer", type=json.loads, help=argparse.SUPPRESS)
     parser.add_argument("--expected-restart", type=json.loads, help=argparse.SUPPRESS)
+    parser.add_argument("--checkpoint-interval", type=int, choices=(1, 5), default=1)
     for name in ("rank", "start-cursor", "target-count", "base-step", "final-step"):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--output", type=Path)

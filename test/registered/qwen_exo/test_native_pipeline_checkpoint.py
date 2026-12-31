@@ -342,6 +342,48 @@ def _distributed_worker(rank, root, adapter, state_path, expected, rendezvous):
             assert torch.equal(parameter, weights[name])
             _assert_adam_equal(restored.state[parameter], moments[name])
 
+        # Checkpoint publication overlaps independent collectives. Overwrite
+        # every live parameter and moment while the CPU writer is in flight.
+        async_dir = host / 'background'
+        written = []
+        writers = dist.new_group(backend='gloo', timeout=timedelta(seconds=60))
+        writer = checkpoint.CheckpointWriter(writers, lambda path, receipt: written.append(receipt))
+        expected_rng = _rng_snapshot()
+        try:
+            writer.submit(async_dir, restored, owned, restored_state)
+            with torch.no_grad():
+                for param in owned.values():
+                    param.add_(2.)
+                    restored.state[param]['exp_avg'].add_(3.)
+            torch.rand(4)
+            random.random()
+            np.random.rand()
+            # A second update cannot queue an extra snapshot, even on a fast writer.
+            with pytest.raises(ValueError, match='Drain'):
+                writer.submit(host / 'overrun', restored, owned, restored_state)
+            dist.barrier()
+            saved = writer.drain()
+            assert written == [saved] and len(saved['shards']) == 4
+            restored, restored_state = checkpoint.load_distributed_checkpoint(async_dir, owned, rank, 4, expected)
+            _assert_rng_equal(expected_rng)
+            for name, param in owned.items():
+                assert torch.equal(param, weights[name])
+                _assert_adam_equal(restored.state[param], moments[name])
+            original = checkpoint._write_snapshot
+            if rank == 1:
+                def fail_write(*args):
+                    raise OSError('background write failed')
+                checkpoint._write_snapshot = fail_write
+            try:
+                writer.submit(host / 'async-failure', restored, owned, restored_state)
+                with pytest.raises(RuntimeError, match='background write failed'):
+                    writer.drain()
+            finally:
+                checkpoint._write_snapshot = original
+            assert written == [saved] and not (host / 'async-failure' / 'COMPLETE.json').exists()
+        finally:
+            writer.close()
+
         # A rank-local allocation/staging failure must not mutate any other rank.
         with torch.no_grad():
             for parameter in owned.values():

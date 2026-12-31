@@ -16,6 +16,7 @@ from pathlib import Path
 import random
 import re
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
@@ -478,11 +479,8 @@ def _validate_shard(payload):
                        payload["progress"]["optimizer_session_step"] - payload["progress"]["parameter_step_offsets"][name])
 
 
-def save_checkpoint_shard(directory, optimizer, named_parameters, state):
-    """Write one durable rank file; never mark a distributed checkpoint complete."""
-    directory = Path(directory)
-    _durable_mkdir(directory)
-    _require(not (directory / "COMPLETE.json").exists(), "Checkpoint already committed")
+def _snapshot(optimizer, named_parameters, state):
+    """Freeze mutable parameters, moments, ages and RNG on the training thread."""
     owned = _parameters(named_parameters)
     names = state["parameter_names"]
     _require(set(owned) == set(names), "Owned parameter coverage changed")
@@ -507,9 +505,21 @@ def save_checkpoint_shard(directory, optimizer, named_parameters, state):
     else:
         _require(optimizer is None, "Frozen rank unexpectedly has an optimizer")
         payload["optimizer"] = None
+    return payload
+
+
+def _write_snapshot(directory, payload):
+    _durable_mkdir(directory)
+    _require(not (directory / "COMPLETE.json").exists(), "Checkpoint already committed")
     _validate_shard(payload)
-    receipt = _durable_write(directory / f"rank-{state['rank']:05d}.pt", lambda stream: torch.save(payload, stream))
-    return {"rank": state["rank"], **receipt}
+    rank = payload["rank"]
+    receipt = _durable_write(directory / f"rank-{rank:05d}.pt", lambda stream: torch.save(payload, stream))
+    return {"rank": rank, **receipt}
+
+
+def save_checkpoint_shard(directory, optimizer, named_parameters, state):
+    """Write one durable rank file; never mark a distributed checkpoint complete."""
+    return _write_snapshot(Path(directory), _snapshot(optimizer, named_parameters, state))
 
 
 def _collect(directory, world_size, receipts=None):
@@ -760,11 +770,17 @@ def save_distributed_checkpoint(directory, optimizer, named_parameters, state, *
     returned manifest contains every relative filename, size and SHA for optional
     later transport/reassembly. No rank-local COMPLETE replica is authoritative.
     """
+    return _publish_snapshot(directory, state, group,
+                             lambda: save_checkpoint_shard(directory, optimizer, named_parameters, state))
+
+
+def _publish_snapshot(directory, state, group, write, *, include_manifest=True):
     rank, world_size = state["rank"], state["world_size"]
     _rank(rank, world_size)
     _control_group(rank, world_size, group)
+
     def save_local():
-        receipt = save_checkpoint_shard(directory, optimizer, named_parameters, state)
+        receipt = write()
         path = Path(directory) / receipt["file"]
         payload = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
         _validate_shard(payload)
@@ -792,8 +808,64 @@ def save_distributed_checkpoint(directory, optimizer, named_parameters, state, *
                                  lambda stream: stream.write(json.dumps(manifest, sort_keys=True, allow_nan=False).encode("utf-8")))
         publication_context.update(receipt=receipt, status="committed_acknowledgment_failed")
         commit = {**receipt, "world_size": world_size,
-                  "optimizer_step": manifest["progress"]["optimizer_step"],
-                  "manifest": _json_value(manifest), "shards": receipts}
+                  "optimizer_step": manifest["progress"]["optimizer_step"], "shards": receipts}
+        if include_manifest:
+            commit["manifest"] = _json_value(manifest)
         return commit
     committed = _exchange(commit_coordinator, world_size, group, publication_context=publication_context)
     return committed[0]
+
+
+class CheckpointWriter:
+    """At most one CPU snapshot. The writer never shares a training collective.
+
+    Join before the next backward, before a second snapshot and on exit. Only
+    a successful durable publication may announce checkpoint_committed.
+    """
+
+    def __init__(self, group, on_committed):
+        import torch.distributed as dist
+
+        if dist.is_initialized():
+            _require(group is not None and group is not dist.group.WORLD,
+                     "Background commits require a dedicated Gloo group")
+        self._group = group
+        self._on_committed = on_committed
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint")
+        self._pending = None
+
+    def _publish(self, directory, snapshot):
+        receipt = _publish_snapshot(directory, snapshot, self._group,
+            lambda: _write_snapshot(directory, snapshot), include_manifest=False)
+        self._on_committed(directory, receipt)
+        return receipt
+
+    def submit(self, directory, optimizer, parameters, state):
+        _require(self._pending is None, "Drain the previous checkpoint first")
+        world = state["world_size"]
+        _control_group(state["rank"], world, self._group)
+        # Snapshot failures (including a rank-local CPU OOM) must propagate
+        # before any peer advances. Only exchange a small success marker.
+        snapshot = None
+
+        def freeze():
+            nonlocal snapshot
+            snapshot = _snapshot(optimizer, parameters, state)
+            return (snapshot["progress"]["optimizer_step"], snapshot["progress"]["next_sample_index"])
+
+        positions = _exchange(freeze, world, self._group)
+        _require(len(set(positions)) == 1, "Cross-rank snapshot position mismatch")
+        self._pending = self._pool.submit(self._publish, Path(directory), snapshot)
+
+    def drain(self):
+        if self._pending is not None:
+            try:
+                return self._pending.result()
+            finally:
+                self._pending = None
+
+    def close(self):
+        try:
+            self.drain()
+        finally:
+            self._pool.shutdown(wait=True)

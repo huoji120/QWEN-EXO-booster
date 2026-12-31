@@ -46,6 +46,10 @@ def build_parser():
     p.add_argument('--max-context-tokens', type=int, default=262144)
     p.add_argument('--query-chunk-size', type=int, default=128)
     p.add_argument('--checkpoint-group-size', type=int, default=1)
+    p.add_argument('--checkpoint-interval', type=int, choices=(1, 5), default=1,
+                   help='Save after first verified update, then every N updates and on final step')
+    p.add_argument('--async-checkpoint', action='store_true', help='Overlap one immutable save with the next forward')
+    p.add_argument('--dynamic-checkpoint-mib', type=int, default=0, help='Bound per-step FP32 recompute cache (0..512 MiB)')
     p.add_argument('--offload-checkpoints', action='store_true', help='CPU/GPU share Spark memory; this does not add capacity')
     p.add_argument('--head-chunk-size', type=int, default=128)
     p.add_argument('--transfer-chunk-mib', type=int, default=64)
@@ -76,6 +80,10 @@ def main():
         raise ValueError('Invalid pipeline execution limits')
     if not 0 <= args.training_qsa_cache_mib <= 512:
         raise ValueError('QSA cache must be 0..512 MiB per suffix attention layer')
+    if not 0 <= args.dynamic_checkpoint_mib <= 512 or (args.dynamic_checkpoint_mib and args.training_selective_checkpoint_policy):
+        raise ValueError('Choose one activation cache policy, 0..512 MiB')
+    if args.mode != 'train' and (args.async_checkpoint or args.checkpoint_interval != 1):
+        raise ValueError('Checkpoint scheduling requires train mode')
     from qwen_exo_booster.native_pipeline_training import run_pipeline
     result = run_pipeline(args)
     print(json.dumps({'passed': result['passed'], 'mode': result['mode'],

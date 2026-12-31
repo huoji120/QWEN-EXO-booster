@@ -66,7 +66,7 @@ class Hosts:
         return json.loads(output.getvalue())
 
 
-def fixture(queue, tmp_path, monkeypatch, end=16):
+def fixture(queue, tmp_path, monkeypatch, end=16, interval=1):
     root = tmp_path / "host0"
     run = root / "runs" / "new-rank-only"
     parent = save(root / "parent" / "COMPLETE.json", {"progress": {"optimizer_step": 10}})
@@ -76,8 +76,15 @@ def fixture(queue, tmp_path, monkeypatch, end=16):
             "name": "fix", "start_cursor": 10, "target_count": max(20, end),
             "retention": {"mode": "latest_only", "latest": 2}}
     module = Hosts(root, monkeypatch)
+    if interval > 1:
+        plan['performance_flags'] = {'checkpoint_interval': interval, 'async_checkpoint': True}
     manifests, commits, rows = {}, [], []
     for step in range(11, end + 1):
+        if (step - 11) % interval and step != plan['target_step']:
+            rows.append({'event': 'step_verified', 'sample_index': step - 1, 'loss': 1.0 / step,
+                         'gradient_norm_before_clip': 0.5, 'seconds': 1.,
+                         'full_backward': True, 'optimizer_update_performed': True})
+            continue
         directory = run / f"step-{step:06d}"
         shards = []
         for rank in range(4):
@@ -121,6 +128,23 @@ def assert_latest_two(data, end=16):
         rank = int(host[-1])
         for step in (end - 1, end):
             assert (run / f"step-{step:06d}" / f"rank-{rank:05d}.pt").is_file()
+
+
+def test_sparse_latest_two_including_partial_final_interval(queue, tmp_path, monkeypatch):
+    d = fixture(queue, tmp_path, monkeypatch, end=24, interval=5)
+    d.retention.tick(21)
+    d.retention.tick(24)
+    history, _ = queue.evidence.retention_records(d.run, d.plan, 10, queue.evidence.load, final=True)
+    assert [v['step'] for v in history] == [11, 16, 21, 24]
+    ev = queue.evidence.scan_events(d.events, 10, 24, 0, checkpoint_interval=5)
+    assert ev['verified'] == list(range(10, 24)) and ev['committed'] == history
+    for host in d.plan['options']['hosts']:
+        folders = d.module.mapped(host, d.run)
+        assert sorted(p.parent.name for p in folders.glob('step-*/COMPLETE.json')) == ['step-000021', 'step-000024']
+    (d.run / 'retention-prunes/step-000016.done.json').unlink()
+    (d.run / 'retention-prunes/step-000016.json').unlink()
+    with pytest.raises(ValueError, match='gaps'):
+        queue.evidence.retention_records(d.run, d.plan, 10, queue.evidence.load)
 
 
 def test_keeps_only_two_with_compact_loss_ledger_and_cold_monitor(queue, tmp_path, monkeypatch):

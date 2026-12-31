@@ -60,6 +60,24 @@ def test_events_reject_gaps_resets_and_unproven_updates(observer, tmp_path, rows
         observer.scan_events(events_file(tmp_path, rows), 8, 89, 7371)
 
 
+def test_sparse_commits_preserve_all_verified_updates_and_tail(observer, tmp_path):
+    from qwen_exo_booster.native_pipeline_training import _save_due
+
+    rows = []
+    for i in range(13):
+        rows.append(update(8 + i))
+        if _save_due(i, 13, 5):
+            rows.append({"event": "checkpoint_committed", "optimizer_step": 7380 + i,
+                         "complete_sha256": "a" * 64})
+    result = observer.scan_events(events_file(tmp_path, rows), 8, 21, 7371, checkpoint_interval=5)
+    assert result["verified"] == list(range(8, 21))
+    assert [record["step"] for record in result["committed"]] == [7380, 7385, 7390, 7392]
+    for bad in ([x for x in rows if x.get("optimizer_step") != 7385], rows[:2] + rows[3:],
+                rows[:3] + [rows[7]], rows[:-1] + [{"event": "completed"}]):
+        with pytest.raises(ValueError):
+            observer.scan_events(events_file(tmp_path, bad), 8, 21, 7371, checkpoint_interval=5)
+
+
 def test_restricted_pickle_never_resolves_executable_globals(observer):
     with pytest.raises(ValueError, match="unsupported pickle global"):
         observer.MetadataUnpickler(io.BytesIO(pickle.dumps(eval))).load()

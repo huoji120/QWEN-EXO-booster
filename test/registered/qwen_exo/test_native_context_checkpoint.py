@@ -132,6 +132,19 @@ def test_invalid_policies_rejected(change):
         replace(_policy(), **change).validate()
 
 
+def test_length_bounded_policy_does_not_borrow_another_ranks_spare_memory():
+    from qwen_exo_booster.native_pipeline_training import _activation_policy
+
+    assert _activation_policy(256, 4, 0) is None
+    assert _activation_policy(229062, 4, 512) is None
+    assert _activation_policy(65536, 4, 512) is None
+    for length in (1970, 32769, 49152):
+        policy = _activation_policy(length, 4, 512)
+        policy.validate()
+        assert len(policy.layers) * ((length + 3) // 4) * 2560 * 4 <= policy.max_cache_bytes
+        assert len(policy.layers) >= 4
+
+
 def test_static_budget_uses_largest_partition_and_all_layers():
     reference = _reference()
     for rank in range(4):

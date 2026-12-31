@@ -385,7 +385,12 @@ def command(module, plan, args, root, attempt, checkpoint):
     require(not any(flag in argv for flag in ("--training-first-update-witness", "--training-qsa-topk",
             "--training-qsa-trim-future", "--training-expert-stream", "--training-selective-checkpoint-policy")),
             "Obsolete guard or unapproved optimization inherited")
-    return argv + ordered.FLAGS
+    flags = list(ordered.FLAGS)
+    budget = plan.get("performance_flags", {}).get("training_qsa_cache_mib")
+    if budget is not None:
+        require(type(budget) is int and 0 <= budget <= 512, "Invalid QSA cache budget")
+        flags[flags.index("--training-qsa-cache-mib") + 1] = str(budget)
+    return argv + flags
 
 
 def validate_commit(path, plan, checkpoint, parent):
@@ -595,14 +600,15 @@ def observe_phase(plan, checkpoint, state, cli, cache):
     run_dir = root / "runs" / plan["run_id"]
     final = state["status"] == "awaiting_phase_proof"
     latest_only = plan.get("retention", {}).get("mode") == "latest_only"
+    schedule = evidence.schedule(plan, checkpoint["optimizer_step"])
+    indices = {step: index for index, step in enumerate(schedule)}
     if latest_only:
         records, _ = evidence.retention_records(run_dir, dict(plan, checkpoint=checkpoint),
             checkpoint["optimizer_step"], lambda path: validate_commit(path, plan, checkpoint, parent), final=final)
         require(records[:len(cache)] == cache, "Previously observed commit ledger changed")
         cache[:] = records
     else:
-        while True:
-            step = checkpoint["optimizer_step"] + len(cache) + 1
+        for step in schedule[len(cache):]:
             path = run_dir / f"step-{step:06d}" / "COMPLETE.json"
             if not path.exists():
                 break
@@ -617,7 +623,8 @@ def observe_phase(plan, checkpoint, state, cli, cache):
     for result in results:
         require(result["failure"] is None, "Rank failure evidence exists")
         for commit in result["events"]["committed"]:
-            index = commit["step"] - checkpoint["optimizer_step"] - 1
+            require(commit["step"] in indices, "Unexpected durable step")
+            index = indices[commit["step"]]
             if index >= len(cache):
                 if latest_only:
                     require(evidence.retention_commit(run_dir, dict(plan, checkpoint=checkpoint),
@@ -641,7 +648,7 @@ def observe_phase(plan, checkpoint, state, cli, cache):
             evidence.atomic(first_path, dict(proof, schema="spark-expanded-first-update-v1"))
             return
     if final:
-        require(len(cache) == plan["target_count"] - plan["start_cursor"], "Missing phase commits")
+        require([c["step"] for c in cache] == schedule, "Missing phase commits")
         if not latest_only:
             for commit in cache:
                 require(sha(run_dir / f'step-{commit["step"]:06d}' / "COMPLETE.json") == commit["sha256"], "Commit ledger mutated")

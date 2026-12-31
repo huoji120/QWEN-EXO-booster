@@ -360,7 +360,10 @@ require(not run.is_symlink() and run.resolve()==run, 'unsafe run')
 require(journal.parent==run/'retention-prunes' and not journal.parent.is_symlink() and not journal.is_symlink() and digest(journal)==expected, 'unbound intent')
 intent=load_bounded(journal,1048576); step=intent['step']
 require(intent['schema']=='spark-latest-only-prune-v1' and intent['policy']=={'mode':'latest_only','latest':2} and intent['run_id']==run.name and journal.name==f'step-{step:06d}.json', 'invalid intent')
-require(len(intent['protected'])==2 and intent['protected'][1]['step']==intent['protected'][0]['step']+1, 'invalid protected pair')
+interval=intent.get('interval',1)
+require(type(interval) is int and interval in (1,5) and len(intent['protected'])==2, 'invalid protected pair')
+first,last=[v['step'] for v in intent['protected']]
+require(last-first==interval or (last==intent.get('target_step') and 0<last-first<interval), 'invalid protected pair')
 for proof in intent['protected']:
  require(step<proof['step'], 'not older')
  n=run/f"step-{proof['step']:06d}"; complete=n/'COMPLETE.json'
@@ -507,11 +510,12 @@ print(json.dumps({'bytes':p.stat().st_size,'sha256':h}))'''
             lambda path: self.validate(path, plan, self.checkpoint, self.parent))
         by_step = {record["step"]: record for record in records}
         require(step in by_step, "Retention latest checkpoint missing")
-        if step < self.base_step + 3:
+        observed = [entry for entry in records if entry["step"] <= step]
+        if len(observed) < 3:
             return
         # Validate both full protected states and every owner before publishing
         # any deletion authority. Missing/corrupt latest is never a prune receipt.
-        protected = [by_step[s] for s in (step - 1, step)]
+        protected = observed[-2:]
         code = '''import hashlib,json,pathlib,sys
 p=pathlib.Path(sys.argv[1])
 if p.is_symlink(): raise ValueError('unsafe owner')
@@ -533,7 +537,8 @@ print(json.dumps({'bytes':p.stat().st_size,'sha256':h}))'''
             os.fsync(fd)
         finally:
             os.close(fd)
-        for old_step in range(self.base_step + 1, step - 1):
+        for entry in observed[:-2]:
+            old_step = entry["step"]
             path = run / f"step-{old_step:06d}" / "COMPLETE.json"
             journal = journals / f"step-{old_step:06d}.json"
             done = journal.with_suffix(".done.json")
@@ -552,6 +557,9 @@ print(json.dumps({'bytes':p.stat().st_size,'sha256':h}))'''
                     "policy": plan["retention"], "step": old_step, "complete_sha256": digest,
                     "shards": old["shards"], "protected": protected,
                     "update": committed_loss(run, plan, old_step, digest)}
+                if plan.get("performance_flags", {}).get("checkpoint_interval", 1) != 1:
+                    intent.update(interval=plan["performance_flags"]["checkpoint_interval"],
+                                  target_step=plan["target_step"])
                 evidence.atomic(journal, intent)
                 evidence.prune_intent(journal, run, adapted, self.base_step)
             # Pending authority retains its original newer pair. Sequential

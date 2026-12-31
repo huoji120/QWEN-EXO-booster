@@ -101,6 +101,7 @@ def rank_probe(host, rank, plan, root, timeout, final_step=None):
     arguments = ["--probe", "--run", str(root / "runs" / plan["run_id"]), "--rank", str(rank),
                  "--start-cursor", str(plan["start_cursor"]), "--target-count", str(plan["target_count"]),
                  "--base-step", str(plan["base_step"])]
+    arguments += ["--checkpoint-interval", str(plan.get("performance_flags", {}).get("checkpoint_interval", 1))]
     for key in ("expected_transfer", "expected_restart"):
         if plan.get(key) is not None:
             arguments += ["--" + key.replace("_", "-"), json.dumps(plan[key])]
@@ -330,7 +331,12 @@ def monitor(cli):
                 require(state["status"] not in ("failed", "stopped"), "Recovery owner failed")
                 status.update(observed_at=time.time(), state=state["status"])
                 evidence.atomic(directory / "status.json", status)
-                if state["status"] not in ("launching", "prepared"):
+                # A requested partial final save is not a completed training
+                # phase. Its owner validates it through the recovery path.
+                draining = (Path(plan["root"]) / "runs" / plan["run_id"] / "DRAIN").is_file()
+                if state["status"] not in ("launching", "prepared") and (
+                    not draining or state["status"] == "awaiting_phase_proof"
+                ):
                     expanded.observe_phase(plan, plan["checkpoint"], state,
                         argparse.Namespace(output=output, plan_sha256=cli.plan_sha256, probe_timeout=360), cache)
                 first = directory / (plan["name"] + "-first-update.json")
@@ -354,7 +360,8 @@ def monitor(cli):
 def performance_flags(plan):
     """Performance-only flags survive phase cloning and OOM migration."""
     flags = plan.get("performance_flags", {})
-    require(isinstance(flags, dict) and set(flags) <= {"training_allocator_reclaim_mib", "training_expert_stream"},
+    require(isinstance(flags, dict) and set(flags) <= {"training_allocator_reclaim_mib", "training_expert_stream",
+            "checkpoint_interval", "async_checkpoint", "training_qsa_cache_mib", "dynamic_checkpoint_mib"},
             "Unapproved runtime performance flag")
     value = flags.get("training_allocator_reclaim_mib", 0)
     require(type(value) is int and value >= 0, "Invalid allocator reclaim threshold")
@@ -363,6 +370,21 @@ def performance_flags(plan):
     argv = ["--training-allocator-reclaim-mib", str(value)] if value else []
     if stream:
         argv.append("--training-expert-stream")
+    interval = flags.get("checkpoint_interval", 1)
+    background = flags.get("async_checkpoint", False)
+    require(type(interval) is int and interval in (1, 5) and type(background) is bool,
+            "Invalid durable checkpoint settings")
+    if interval != 1:
+        require(plan.get("retention") == {"mode": "latest_only", "latest": 2}, "Need sparse retention")
+        argv.extend(["--checkpoint-interval", str(interval)])
+    if background:
+        argv.append("--async-checkpoint")
+    cache = flags.get("training_qsa_cache_mib", 192)
+    require(type(cache) is int and 0 <= cache <= 512, "Invalid QSA selection cache budget")
+    dynamic = flags.get("dynamic_checkpoint_mib", 0)
+    require(type(dynamic) is int and 0 <= dynamic <= 512, "Invalid dynamic activation budget")
+    if dynamic:
+        argv.extend(["--dynamic-checkpoint-mib", str(dynamic)])
     return argv
 
 
@@ -415,7 +437,7 @@ def execute_phase(module, plan, receipt, supervisor):
                 value["observed_progress"]["phase_cursor"] = step - plan["base_step"]
             heartbeat(supervisor, plan, value)
             original_atomic(path, value)
-            if step:
+            if step and not (Path(plan["root"]) / "runs" / plan["run_id"] / "DRAIN").is_file():
                 retention.tick(step)
         else:
             original_atomic(path, value)
@@ -438,6 +460,15 @@ def execute_phase(module, plan, receipt, supervisor):
         reconciled = latest or checkpoint
         state.update(parent_checkpoint=reconciled, progress_summary=summary,
                      optimizer_step=reconciled["optimizer_step"], phase_cursor=reconciled["cursor"])
+        if (latest and latest["optimizer_step"] < plan["target_step"]
+                and (Path(plan["root"]) / "runs" / plan["run_id"] / "DRAIN").is_file()):
+            require(attempt.get("controller_exit_code") == 0, "Drain worker exit failed")
+            expanded.validate_commit(Path(latest["directory"]) / "COMPLETE.json", plan, checkpoint,
+                                     expanded.pinned(Path(checkpoint["directory"]) / "COMPLETE.json",
+                                                     checkpoint["complete_sha256"]))
+            state.update(status="stopped", drained=True)
+            original_atomic(output / "phase.json", state)
+            return state, None
         require(attempt.get("controller_exit_code") == 0 and latest
                 and latest["optimizer_step"] == plan["target_step"], "Phase incomplete")
         state.update(status="awaiting_phase_proof", updated_at=time.time())

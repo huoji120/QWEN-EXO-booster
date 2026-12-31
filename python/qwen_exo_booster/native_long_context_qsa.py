@@ -29,7 +29,7 @@ class QSASelectionCache:
     Construct afresh for each layer invocation, never on a module or report.
     The original forward and its one nonreentrant replay share this object;
     autograd retains it through backward. No index features or dense masks are
-    retained. Exceeding the byte budget disables retention, not attention.
+    retained. When the budget is tight, keep only whole chunks that fit.
     """
     def __init__(self, max_bytes):
         if type(max_bytes) is not int or max_bytes < 0:
@@ -54,9 +54,10 @@ class QSASelectionCache:
             raise ValueError("QSA selection cache cannot cross forward invocations")
         self._state, self._spec = "building", spec
         self.dtype = torch.uint16 if blocks <= 65536 else torch.int32
-        needed = batch * length * min(topk, blocks) * (2 if blocks <= 65536 else 4)
-        # All-block selection is score-independent and cheaper to regenerate.
-        self.enabled = 0 < topk < blocks and needed <= self.max_bytes
+        # Preserve the score-independent all-block shortcut. Never allocate
+        # a packed buffer merely to discover that it exceeds the byte budget.
+        self.row_bytes = batch * min(topk, blocks) * (2 if blocks <= 65536 else 4)
+        self.enabled = 0 < topk < blocks and self.row_bytes <= self.max_bytes
 
 
 @contextmanager
@@ -108,7 +109,7 @@ def _check_metadata(metadata, hidden):
         raise ValueError("bounded_qsa requires verified fresh unpadded causal metadata")
 
 
-def _selected_indices(index_q, block_keys, start, stop, ratio, topk, report, cache=None):
+def _selected_indices(index_q, block_keys, start, stop, ratio, topk, report, cache=None, *, ordered=True):
     """Return only this chunk's token indices and valid slots, never a QxN mask."""
     batch, length = index_q.shape[:2]
     blocks = block_keys.shape[1]
@@ -134,7 +135,8 @@ def _selected_indices(index_q, block_keys, start, stop, ratio, topk, report, cac
             chosen = (_stable_score_topk(scores, count) if report.get("selection_topk", False)
                       else scores.argsort(dim=-1, descending=True, stable=True)[..., :count])
             report["selection_score_calls"] = report.get("selection_score_calls", 0) + 1
-            if cache is not None and cache.enabled:
+            if (cache is not None and cache.enabled and cache._state == "building"
+                    and cache.bytes + cache.row_bytes * (stop - start) <= cache.max_bytes):
                 packed = chosen.to(cache.dtype)
                 cache._chunks[start] = packed
                 cache.bytes += packed.numel() * packed.element_size()
@@ -153,12 +155,14 @@ def _selected_indices(index_q, block_keys, start, stop, ratio, topk, report, cac
     tail_valid = tail <= queries[:, None]
     tokens = torch.cat((tokens, tail.unsqueeze(0).expand(batch, -1, -1)), -1)
     valid = torch.cat((valid, tail_valid.unsqueeze(0).expand(batch, -1, -1)), -1)
-    # Ascending token order mirrors dense masked attention's reduction order.
-    tokens = tokens.masked_fill(~valid, length).sort(dim=-1).values
-    valid = tokens < length
     _extent(report, "max_selected_index_extent", tokens.shape)
     _extent(report, "max_temporary_mask_extent", valid.shape)
-    return tokens.clamp_max(length - 1), valid
+    if not ordered:
+        # The forward mask scatters True to a set. Invalid slots go to its
+        # sentinel. Only sparse backward needs a prescribed reduction order.
+        return tokens, valid
+    tokens = tokens.masked_fill(~valid, length).sort(dim=-1).values
+    return tokens.clamp_max(length - 1), tokens < length
 
 
 def _repeat_kv(hidden, groups):
@@ -172,7 +176,8 @@ def _repeat_kv(hidden, groups):
 
 
 def _selected_mask(index_q, block_keys, start, stop, ratio, topk, report, cache=None, key_extent=None):
-    indices, valid = _selected_indices(index_q, block_keys, start, stop, ratio, topk, report, cache)
+    indices, valid = _selected_indices(index_q, block_keys, start, stop, ratio, topk, report, cache,
+                                      ordered=False)
     batch, length = index_q.shape[:2]
     if key_extent is not None:
         if not stop <= key_extent <= length:

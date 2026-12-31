@@ -471,7 +471,7 @@ def test_optimized_selected_tokens_are_identical(ties, ratio, topk, length):
 
 
 @pytest.mark.parametrize("checkpointed", [False, True])
-@pytest.mark.parametrize("cache_bytes", [0, 1, 4096])
+@pytest.mark.parametrize("cache_bytes", [0, 1, 60, 4096])
 def test_selection_cache_exact_forward_gradients_and_checkpoint_replay(checkpointed, cache_bytes):
     from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
     from qwen_exo_booster.native_long_context_qsa import QSASelectionCache, qsa_selection_context
@@ -503,6 +503,10 @@ def test_selection_cache_exact_forward_gradients_and_checkpoint_replay(checkpoin
         assert report["selection_score_calls"] == calls
         assert report["selection_cache_hits"] == calls * (2 if checkpointed else 1)
         assert report["selection_cache_peak_bytes"] == length * topk * 2
+    elif cache_bytes == 60:
+        assert report["selection_cache_peak_bytes"] == cache_bytes
+        assert report["selection_cache_hits"] == 2 * (2 if checkpointed else 1)
+        assert report["selection_score_calls"] == calls + (calls - 2) * (2 if checkpointed else 1)
     else:
         assert report["selection_score_calls"] == calls * (3 if checkpointed else 2)
         assert report.get("selection_cache_peak_bytes", 0) == 0
