@@ -130,6 +130,31 @@ def test_checkpoint_requires_exact_lineage_and_cap(observer, tmp_path):
             observer.checkpoint(path, plan, parent)
 
 
+def test_joint_coverage_must_match_pinned_schedule(observer, tmp_path):
+    parent, saved = fixture_manifest(7379), fixture_manifest(7380)
+    old, new = '1' * 64, '2' * 64
+    for item, order in ((parent, old), (saved, new)):
+        item['training'].update(sample_order_sha256=order, precomputed_think_sha256='3' * 64)
+    plan = dict(base_step=7371, target_step=7381, checkpoint={'optimizer_step': 7379},
+                selection=dict(data_sha256='c' * 64, precomputed_think_sha256='3' * 64,
+                               target_count=10, sample_order_sha256=new,
+                               joint=dict(start_cursor=8, source_order_sha256=old, source_count=14,
+                                          source_ends=[*range(1, 9), 12, 14])))
+    path = tmp_path / 'step-007380' / 'COMPLETE.json'
+    path.parent.mkdir()
+    saved['progress']['joint_source_cursor'] = 12
+    path.write_text(json.dumps(saved))
+    assert observer.checkpoint(path, plan, parent) == saved
+    saved['progress']['joint_source_cursor'] = 11
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match='coverage mismatch'):
+        observer.checkpoint(path, plan, parent)
+    rows = [dict(update(8), source_start=8, source_end=12, joint_turns=4, supervised_tokens=23),
+            dict(update(9), source_start=11, source_end=14, joint_turns=3, supervised_tokens=17)]
+    with pytest.raises(ValueError, match='Non-contiguous'):
+        observer.scan_events(events_file(tmp_path, rows), 8, 10, 7371)
+
+
 def test_owner_hash_and_metadata_are_both_required(observer):
     manifest = fixture_manifest(7460)
     meta = {key: copy.deepcopy(manifest[key]) for key in ("source", "global_parameter_names",

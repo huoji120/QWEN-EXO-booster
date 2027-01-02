@@ -45,7 +45,7 @@ def build_parser():
     p.add_argument('--precomputed-think-sha256', help='Required admitted cache digest for train mode, including dataset transfer')
     p.add_argument('--precomputed-think-source', help='Original prepared JSONL for a filtered fixed-Think cache; verified when supplied')
     p.add_argument('--precomputed-think-manifest')
-    p.add_argument('--sample-order', help='Hash-bound explicit target order for causal continuation selections')
+    p.add_argument('--sample-order', help='Pinned flat or joint order from prepare_joint_sft.py; --steps counts updates, not source replies')
     p.add_argument('--sample-order-sha256')
     p.add_argument('--steps', type=int, default=1)
     p.add_argument('--capacity-tokens', type=int, default=256)

@@ -199,6 +199,17 @@ def scan_events(path, start_cursor, target_count, base_step, expected_transfer=N
                         "Update lacks full backward/Adam evidence")
                 update = {key: event.get(key) for key in ("sample_index", "loss", "gradient_norm_before_clip",
                            "seconds", "forward_seconds", "backward_seconds", "tokens", "time")}
+                if "source_end" in event:
+                    start, end = event.get("source_start"), event["source_end"]
+                    require(type(start) is int and type(end) is int and start >= cursor
+                            and 1 <= end - start <= 4 and event.get("joint_turns") == end - start,
+                            "Invalid joint source interval")
+                    if result["latest_update"] is not None:
+                        require(result["latest_update"].get("source_end") == start,
+                                "Non-contiguous joint source interval")
+                    update.update(source_start=start, source_end=end, supervised_tokens=event["supervised_tokens"])
+                elif result["latest_update"] and "source_end" in result["latest_update"]:
+                    raise ValueError("Missing joint source interval")
                 update["optimizer_step"] = base_step + cursor + 1
                 result["verified"].append(cursor)
                 result["first_update"] = result["first_update"] or update
@@ -282,6 +293,26 @@ def checkpoint(path, plan, parent):
             and path.parent.name == f"step-{step:06d}"
             and manifest["progress"]["next_sample_index"] == step - plan["base_step"],
             "Committed step/cursor exceeds exact plan")
+    selection = plan.get("selection", {})
+    joint = selection.get("joint")
+    if joint is not None:
+        ends = joint["source_ends"]
+        cursor = manifest["progress"]["next_sample_index"]
+        origin = joint["source_order_sha256"]
+        order = selection["sample_order_sha256"]
+        require(len(ends) == selection["target_count"] == plan["target_step"] - plan["base_step"]
+                and ends[-1] == joint["source_count"] and 0 < cursor <= len(ends)
+                and manifest["progress"].get("joint_source_cursor") == ends[cursor - 1]
+                and parent["training"]["prepared_sha256"] == selection["data_sha256"]
+                and parent["training"]["precomputed_think_sha256"] == selection["precomputed_think_sha256"],
+                "Joint checkpoint coverage mismatch")
+        if parent["training"]["sample_order_sha256"] != order:
+            require(parent["training"]["sample_order_sha256"] == origin
+                    and parent["progress"]["next_sample_index"] == joint["start_cursor"]
+                    and "joint_source_cursor" not in parent["progress"], "Wrong joint order transition")
+            parent = dict(parent, training=dict(parent["training"], sample_order_sha256=order))
+    else:
+        require("joint_source_cursor" not in manifest["progress"], "Unexpected joint supervision")
     for key in ("source", "training", "global_parameter_names", "global_optimizer_groups",
                 "adapter_metadata", "rank_parameter_names"):
         require(manifest.get(key) == parent[key], f"Checkpoint lineage changed: {key}")

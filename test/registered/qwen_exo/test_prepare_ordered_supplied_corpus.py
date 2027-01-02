@@ -147,6 +147,118 @@ def test_complete_order_tools_duplicate_identity_and_lazy_cache(setup):
         "prepared.jsonl", "think-cache.jsonl", "order.json", "receipt.json"}
 
 
+def _joint_case(setup, start=0):
+    from qwen_exo_booster.native_pipeline_training import _dataset
+
+    spec = importlib.util.spec_from_file_location('prepare_joint', _SCRIPT.with_name('prepare_joint_sft.py'))
+    joint = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(joint)
+    row = _trajectory()
+    for i in range(4):
+        row['messages'].extend([{'role': 'user', 'content': 'next'},
+                                {'role': 'assistant', 'content': 'output ' + str(i),
+                                 'reasoning_content': 'why' * i}])
+    args = setup[0]([('flat.jsonl', [row, row])])
+    base = prep.prepare(args)['selection']
+    path = Path(args.output) / 'receipt.json'
+    result = joint.prepare(path, prep._sha(path), args.profile, path.parent.parent / 'joint', start)
+    sel = result['selection']
+    train = {'prepared_sha256': base['data_sha256'], 'precomputed_think_sha256': base['precomputed_think_sha256'],
+             'sample_order_sha256': base['sample_order_sha256']}
+    opts = SimpleNamespace(profile=args.profile, data=sel['data'], precomputed_think=sel['precomputed_think'],
+                           precomputed_think_sha256=sel['precomputed_think_sha256'], mode='train',
+                           precomputed_think_source=None, precomputed_think_manifest=None, transfer_dataset=False,
+                           sample_order=sel['sample_order'], sample_order_sha256=sel['sample_order_sha256'])
+    return opts, train, _dataset(opts, train), result
+
+
+def test_joint_causal_loss_and_gradients_match_separate_targets(setup):
+    import torch
+    from qwen_exo_booster.native_context_model import _IndexedContextCE
+    from qwen_exo_booster.native_pipeline_training import _input
+
+    args, _, dataset, result = _joint_case(setup)
+    examples, train, cache, order, _ = dataset
+    assert order.ends == [4, 6, 10, 12]  # identical trajectories still have distinct boundaries
+    assert result['summary']['source_targets'] == 12 and result['summary']['updates'] == 4
+    assert result['summary']['joint_tokens'] < result['summary']['original_tokens']
+    ids, labels, meta = _input(args, {'progress': {'next_sample_index': 0}}, dataset, 0, 256, 262144)
+    assert meta['source_start'] == 0 and meta['source_end'] == 4
+    generator = torch.Generator().manual_seed(42)
+    emb = torch.randn(256, 8, generator=generator, requires_grad=True)
+    head = torch.randn(256, 8, generator=generator)
+
+    def hidden(tokens):
+        return emb[tokens].cumsum(1) / 20
+
+    expected = torch.full_like(labels, -100)
+    sums, count = [], 0
+    for i in range(4):
+        example = train[i]
+        original = validate_record(cache[example.provenance['sample_hash']], example,
+                                   prepared_data_sha256=examples.sha256)
+        prefix = torch.tensor([original['input_ids']])
+        target = torch.tensor([original['labels']])
+        assert torch.equal(prefix, ids[:, :prefix.size(1)])
+        active = target != -100
+        assert (expected[:, :prefix.size(1)][active] == -100).all()
+        expected[:, :prefix.size(1)][active] = target[active]
+        count += int(active.sum())
+        logits = hidden(prefix)[:, :-1] @ head.T
+        sums.append(torch.nn.functional.cross_entropy(logits.flatten(0, 1), target[:, 1:].flatten(), reduction='sum'))
+    assert torch.equal(expected, labels) and count == meta['supervised_tokens']
+    reference = sum(sums) / count
+    joint = _IndexedContextCE.apply(hidden(ids)[:, :-1], head, labels[:, 1:], count, 9, False)
+    torch.testing.assert_close(reference, joint)
+    torch.testing.assert_close(torch.autograd.grad(reference, emb)[0], torch.autograd.grad(joint, emb)[0])
+    with pytest.raises(ValueError, match='capacity_exceeded'):
+        _input(args, {'progress': {'next_sample_index': 0}}, dataset, 0, 256, ids.numel() - 1)
+
+
+def test_joint_resume_mid_trajectory_and_invalid_ranges(setup):
+    from qwen_exo_booster.native_joint_supervision import JointOrder
+    from qwen_exo_booster.native_pipeline_training import _check_order_cursor, _input
+
+    args, original, dataset, result = _joint_case(setup, 1)
+    _, train, cache, order, _ = dataset
+    assert order.ends == [1, 5, 6, 10, 12]
+    old, new = original['sample_order_sha256'], args.sample_order_sha256
+    _check_order_cursor(order, {'next_sample_index': 1}, old, new, False)
+    with pytest.raises(ValueError, match='transition_cursor'):
+        _check_order_cursor(order, {'next_sample_index': 2}, old, new, False)
+    resume = {'next_sample_index': 2, 'joint_source_cursor': 5}
+    _check_order_cursor(order, resume, new, new, False)
+    _, _, meta = _input(args, {'progress': resume}, dataset, 0, 256, 262144)
+    assert (meta['source_start'], meta['source_end']) == (5, 6)
+    with pytest.raises(ValueError, match='resume_cursor'):
+        _check_order_cursor(order, dict(resume, joint_source_cursor=4), new, new, False)
+    with pytest.raises(ValueError, match='required_on_resume'):
+        _check_order_cursor([], resume, new, old, False)
+    spec = json.loads(Path(args.sample_order).read_text())
+    spec['source_ends'][1] = 6
+    with pytest.raises(ValueError, match='invalid_interval'):
+        JointOrder(spec, train, cache)
+    order.ends[2] = 7
+    with pytest.raises(ValueError, match='prefix_or_trajectory'):
+        order.assemble(train, cache, 2)
+
+
+def test_joint_splits_at_history_retokenization(setup, monkeypatch):
+    build, tokenizer = setup
+    render = tokenizer.apply_chat_template
+
+    def changed(messages, **kwargs):
+        text = render(messages, **kwargs)
+        if len(messages) >= 3:
+            text = text.replace('synthetic reasoning', 'different reasoning')
+        return text
+
+    monkeypatch.setattr(tokenizer, 'apply_chat_template', changed)
+    _, _, dataset, result = _joint_case((build, tokenizer))
+    assert dataset[3].ends == [1, 5, 6, 7, 11, 12]
+    assert result['summary']['prefix_breaks_full_corpus'] == 2
+
+
 def test_structural_normalization_preserves_arguments_and_reasoning():
     row = _trajectory()
     row["messages"][1]["thinking"] = "synthetic second field"

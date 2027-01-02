@@ -34,6 +34,7 @@ from .native_context_optimizer import owned_parameters, reduce_gradients, broadc
 from .native_pipeline_kernel_policy import deterministic_fla_kernels
 from .native_pipeline_communication import admit, metadata_all
 from .native_pipeline_assets import verify_pipeline_assets
+from .native_joint_supervision import JointOrder, SCHEMA as JOINT_ORDER
 from .native_training_allocator import (
     allocator_reclaim_threshold, reclaim_training_allocator,
     verification_allocator_precondition_bytes,
@@ -173,12 +174,17 @@ def _dataset(args, training):
         raise ValueError('pipeline_empty_training_split')
     order_sha = None
     if args.sample_order:
-        order_sha = _sha(args.sample_order)
+        order_bytes = Path(args.sample_order).read_bytes()
+        order_sha = hashlib.sha256(order_bytes).hexdigest()
         if order_sha != args.sample_order_sha256:
             raise ValueError('pipeline_sample_order_hash_mismatch')
-        ordering = json.loads(Path(args.sample_order).read_text())
+        ordering = json.loads(order_bytes)
         order = ordering.get('indices')
-        if (ordering.get('schema') != 'native-pipeline-sample-order-v1'
+        if ordering.get('schema') == JOINT_ORDER:
+            if source_sha != examples.sha256 or manifest_sha or args.precomputed_think_source:
+                raise ValueError('joint_requires_original_data_and_cache')
+            order = JointOrder(ordering, train, cache)
+        elif (ordering.get('schema') != 'native-pipeline-sample-order-v1'
                 or ordering.get('prepared_sha256') != examples.sha256
                 or not isinstance(order, list) or any(type(i) is not int for i in order)
                 or sorted(order) != list(range(len(train)))
@@ -187,13 +193,29 @@ def _dataset(args, training):
     else:
         order = torch.randperm(len(train), generator=torch.Generator().manual_seed(training['seed'])).tolist()
     if not args.transfer_dataset and training.get('sample_order_sha256') != order_sha:
-        raise ValueError('pipeline_sample_order_changed_without_transfer')
+        if not isinstance(order, JointOrder) or training.get('sample_order_sha256') != order.origin:
+            raise ValueError('pipeline_sample_order_changed_without_transfer')
     binding = {'prepared_data': str(Path(args.data).resolve()), 'prepared_sha256': examples.sha256,
                'precomputed_think_sha256': cache.sha256,
                'precomputed_think_source_sha256': source_sha,
                'precomputed_think_manifest_sha256': manifest_sha,
                'sample_order_sha256': order_sha}
     return examples, train, cache, order, binding
+
+
+def _check_order_cursor(order, progress, old_sha, new_sha, reset):
+    """Changing a flat schedule is legal only at the exact bound singleton prefix."""
+    cursor = 0 if reset else progress['next_sample_index']
+    saved = None if reset else progress.get('joint_source_cursor')
+    if not isinstance(order, JointOrder):
+        if saved is not None:
+            raise ValueError('joint_order_required_on_resume')
+        return
+    if reset or old_sha != new_sha:
+        if saved is not None or cursor != order.start or (not reset and old_sha != order.origin):
+            raise ValueError('joint_transition_cursor_mismatch')
+    elif type(saved) is not int or saved != order.source_cursor(cursor) or cursor < order.start:
+        raise ValueError('joint_resume_cursor_mismatch')
 
 
 def _input(args, state, dataset, iteration, vocabulary, limit):
@@ -211,14 +233,20 @@ def _input(args, state, dataset, iteration, vocabulary, limit):
         cursor = state['progress']['next_sample_index']
         if args.sample_order and not 0 <= cursor < len(order):
             raise ValueError('pipeline_selection_exhausted')
-        example_index = order[cursor % len(order)]
-        example = train[example_index]
-        assembled = validate_record(cache[example.provenance['sample_hash']], example,
-                                    prepared_data_sha256=_binding['precomputed_think_source_sha256'])
-        ids = torch.tensor(assembled['input_ids'], dtype=torch.int64).unsqueeze(0)
-        labels = torch.tensor(assembled['labels'], dtype=torch.int64).unsqueeze(0)
-        metadata = {'capacity_only': False, 'sample_index': cursor, 'example_index': example_index,
-                    'sample_hash': example.provenance['sample_hash'], 'synthetic_capacity_input': False}
+        if isinstance(order, JointOrder):
+            inputs, targets, metadata = order.assemble(train, cache, cursor)
+            if state['progress'].get('joint_source_cursor', cursor) != metadata['source_start']:
+                raise ValueError('joint_noncontiguous_source_cursor')
+        else:
+            example_index = order[cursor % len(order)]
+            example = train[example_index]
+            assembled = validate_record(cache[example.provenance['sample_hash']], example,
+                                        prepared_data_sha256=_binding['precomputed_think_source_sha256'])
+            inputs, targets = assembled['input_ids'], assembled['labels']
+            metadata = {'example_index': example_index, 'sample_hash': example.provenance['sample_hash']}
+        ids = torch.tensor(inputs, dtype=torch.int64).unsqueeze(0)
+        labels = torch.tensor(targets, dtype=torch.int64).unsqueeze(0)
+        metadata.update(capacity_only=False, sample_index=cursor, synthetic_capacity_input=False)
     if (ids.shape != labels.shape or ids.shape[1] < 36
             or bool(((ids < 0) | (ids >= vocabulary)).any())
             or bool(((labels != -100) & (labels != ids)).any())
@@ -268,6 +296,7 @@ def _apply_dataset_epoch(state, binding, epoch, *, restart):
         previous_data_sha256=previous_data, start_sample_index=0, dataset_epoch=epoch,
         parent_training_state=epoch['origin']['training_state'])
     state['progress'].update(next_sample_index=0, accepted_example_indices=[], dataset_epoch=epoch)
+    state['progress'].pop('joint_source_cursor', None)
     return {'old_sha256': previous_data, 'new_sha256': binding['prepared_sha256'], 'new_cursor': 0,
             'optimizer_step': state['progress']['optimizer_step'],
             'optimizer_session_step': state['progress']['optimizer_session_step']}
@@ -535,6 +564,8 @@ def run_pipeline(args):
         if rank == 0 and args.mode == 'train':
             try:
                 dataset = _dataset(args, state['training'])
+                _check_order_cursor(dataset[3], state['progress'], state['training'].get('sample_order_sha256'),
+                                    dataset[4]['sample_order_sha256'], args.transfer_dataset or restart_epoch)
                 first_cursor = 0 if args.transfer_dataset or restart_epoch else state['progress']['next_sample_index']
                 if args.sample_order and args.steps > len(dataset[3]) - first_cursor:
                     raise ValueError('pipeline_selection_steps_exceed_remaining_targets')
@@ -567,6 +598,9 @@ def run_pipeline(args):
                 dist.broadcast_object_list(epoch_payload, src=0)
                 transition = _apply_dataset_epoch(state, binding_payload[0], epoch_payload[0], restart=restart_epoch)
                 emit('dataset_restarted' if restart_epoch else 'dataset_transferred', transition)
+            elif state['training'].get('sample_order_sha256') != binding_payload[0]['sample_order_sha256']:
+                # Rank zero checked the original order digest and consumed boundary.
+                state['training']['sample_order_sha256'] = binding_payload[0]['sample_order_sha256']
         limit = min(args.max_context_tokens, stage.model_config.max_position_embeddings)
         state['training']['execution_memory_policy'] = {
             'context_parallel_world_size': world, 'optimizer_sharding': 'zero1', 'max_sequence_tokens': limit,
@@ -754,6 +788,8 @@ def run_pipeline(args):
                 new_step = state['progress']['optimizer_step'] + 1
                 advance_after_step(state, sorted(inactive), new_step, metadata['sample_index'] + 1)
                 state['progress'].setdefault('accepted_example_indices', []).append(metadata['example_index'])
+                if 'source_end' in metadata:
+                    state['progress']['joint_source_cursor'] = metadata['source_end']
                 if first_update_guard is not None:
                     receipt = guard_phase('updated_state', lambda: first_update_guard.check_updated(
                         rank_directory / 'first-update-evidence', optimizer, parameters, state))
