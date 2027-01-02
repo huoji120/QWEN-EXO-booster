@@ -311,6 +311,29 @@ def _context_checkpoint_contexts(plan=None, selection_cache=None):
     return composed(contexts[0], False), composed(contexts[1], True)
 
 
+def _checkpoint_groups(hidden, run_layers, start, stop):
+    """Keep only group inputs across forward, then rebuild inner checkpoints.
+
+    During reverse traversal each completed group releases a boundary. Spend
+    that slot on one more layer in the preceding group. For 32 layers, widths
+    8,7,6,5,4,2 bound the distinct live input boundaries to eight per rank.
+    The inner single-layer checkpoints still bound activation replay workspace.
+    """
+    width = 1
+    while width * (width + 1) // 2 < stop - start:
+        width += 1
+    with set_checkpoint_early_stop(False):
+        while start < stop:
+            end = min(start + width, stop)
+            if end == start + 1:
+                return run_layers(hidden, start, end)
+            hidden = checkpoint(run_layers, hidden, start, end, use_reentrant=False,
+                                preserve_rng_state=True, context_fn=_checkpoint_contexts)
+            start = end
+            width -= 1
+    return hidden
+
+
 class _IndexedContextCE(torch.autograd.Function):
     """Local indexed CE sum divided by the full sequence's supervised count.
 
@@ -462,6 +485,7 @@ class NativeContextModel(nn.Module):
         self.adapter_metadata = suffix._adapter_metadata()
         self.query_chunk_size = query_chunk_size
         self.offload_checkpoints = offload_checkpoints
+        self.long_recompute_above = 0
         self.fp32_linear_accumulation = fp32_linear_accumulation
         if selective_checkpoint_policy is not None:
             if (not isinstance(selective_checkpoint_policy, SelectiveCheckpointPolicy)
@@ -610,7 +634,27 @@ class NativeContextModel(nn.Module):
         with torch.no_grad():
             for layer in self.reference.model.layers[:16]:
                 hidden = layer(hidden, **kwargs)
-        for index, layer in enumerate(self.reference.model.layers[16:], 16):
+        stop = len(self.reference.model.layers)
+        grouped = (torch.is_grad_enabled() and self.long_recompute_above > 0
+                   and layout.total_length > self.long_recompute_above)
+        if grouped:
+            if self.offload_checkpoints or self._selective_checkpoints:
+                raise ValueError("nested checkpoints require device-local, non-selective layer replay")
+            self.qsa_report["nested_checkpoint"] = True
+
+            def run_layers(value, start, end):
+                return self._run_layers(value, start, end, kwargs)
+
+            hidden = _checkpoint_groups(hidden, run_layers, 16, stop)
+        else:
+            hidden = self._run_layers(hidden, 16, stop, kwargs)
+        if hidden.shape != (1, layout.local_length, self.hc_width) or hidden.dtype != self.dtype:
+            raise ValueError("context_native_output_not_complete_local_hc")
+        return hidden
+
+    def _run_layers(self, hidden, start, stop, kwargs):
+        for index in range(start, stop):
+            layer = self.reference.model.layers[index]
             def run_layer(value, layer=layer):
                 self._check_execution()
                 return layer(value, **kwargs)
@@ -634,8 +678,6 @@ class NativeContextModel(nn.Module):
                                         else _checkpoint_contexts)
             else:
                 hidden = run_layer(hidden)
-        if hidden.shape != (1, layout.local_length, self.hc_width) or hidden.dtype != self.dtype:
-            raise ValueError("context_native_output_not_complete_local_hc")
         return hidden
 
     def loss(self, local_hidden, full_labels, chunk_size=128):
@@ -683,8 +725,8 @@ def load_context_model(profile, adapter_path, layout, device="cuda:0", *, cfg=No
     """Load full original weights/adapters; never load or change optimizer state.
 
     ``cfg`` may assert the exact saved MidLoraConfig, not rewrite it. Execution
-    always checkpoints each suffix layer independently; execution memory policy
-    is separate from canonical adapter metadata and source/profile identity.
+    checkpoints each suffix layer independently, optionally inside larger groups.
+    Memory policy is separate from adapter metadata and source/profile identity.
     ``selective_checkpoint_policy`` optionally retains bounded frozen attention
     GEMM outputs while preserving complete layer replay, RNG and collective order.
     QSA selection retention is independently opt-in and bounded per suffix QSA

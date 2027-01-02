@@ -361,7 +361,8 @@ def performance_flags(plan):
     """Performance-only flags survive phase cloning and OOM migration."""
     flags = plan.get("performance_flags", {})
     require(isinstance(flags, dict) and set(flags) <= {"training_allocator_reclaim_mib", "training_expert_stream",
-            "checkpoint_interval", "async_checkpoint", "training_qsa_cache_mib", "dynamic_checkpoint_mib"},
+            "checkpoint_interval", "async_checkpoint", "training_qsa_cache_mib", "dynamic_checkpoint_mib",
+            "long_recompute_above"},
             "Unapproved runtime performance flag")
     value = flags.get("training_allocator_reclaim_mib", 0)
     require(type(value) is int and value >= 0, "Invalid allocator reclaim threshold")
@@ -385,6 +386,10 @@ def performance_flags(plan):
     require(type(dynamic) is int and 0 <= dynamic <= 512, "Invalid dynamic activation budget")
     if dynamic:
         argv.extend(["--dynamic-checkpoint-mib", str(dynamic)])
+    threshold = flags.get("long_recompute_above", 0)
+    require(type(threshold) is int and 0 <= threshold < 262144, "Invalid long recomputation threshold")
+    if threshold:
+        argv.extend(["--long-recompute-above", str(threshold)])
     return argv
 
 

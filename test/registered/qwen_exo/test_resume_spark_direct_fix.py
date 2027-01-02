@@ -319,6 +319,8 @@ def test_oom_migration_keeps_allocator_flag_and_same_data(resume, fixture, monke
 
 
 @pytest.mark.parametrize("flags", [{"batch": 2}, {"training_allocator_reclaim_mib": -1},
+                                   {"long_recompute_above": -1}, {"long_recompute_above": True},
+                                   {"long_recompute_above": 262144},
                                    {"training_allocator_reclaim_mib": True}, [],
                                    *({"training_expert_stream": value} for value in (0, 1, "true", "false", None, [], {}))])
 def test_performance_flags_strict_allowlist(resume, flags):

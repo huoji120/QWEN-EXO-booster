@@ -324,9 +324,18 @@ def run_pipeline(args):
         raise ValueError('pipeline_invalid_supervision_or_transfer_chunk')
     if args.checkpoint_group_size != 1 or not 1 <= args.query_chunk_size <= 128:
         raise ValueError('context_parallel_requires_single_layer_checkpoints_and_query_chunks_1_to_128')
+    long_recompute = getattr(args, 'long_recompute_above', 0)
+    if (type(long_recompute) is not int or not 0 <= long_recompute < args.max_context_tokens
+            or (long_recompute and (args.offload_checkpoints or args.training_selective_checkpoint_policy))):
+        raise ValueError('invalid_long_context_recompute_policy')
     rank, world = int(os.environ['RANK']), int(os.environ['WORLD_SIZE'])
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
-    if world != 4 or local_rank != 0:
+    single_node = getattr(args, 'single_node', False)
+    if single_node:
+        if (world != 4 or rank != local_rank or not 0 <= rank < 4
+                or os.environ.get('LOCAL_WORLD_SIZE') != '4' or torch.cuda.device_count() != 1):
+            raise ValueError('pipeline_requires_four_local_ranks_with_isolated_devices')
+    elif world != 4 or local_rank != 0 or os.environ.get('LOCAL_WORLD_SIZE', '1') != '1':
         raise ValueError('pipeline_requires_four_nodes_one_gpu_each')
     output = Path(args.output).resolve()
     if output.is_relative_to(Path(__file__).resolve().parents[2]):
@@ -373,7 +382,9 @@ def run_pipeline(args):
                 error += f'; guard_receipt_failed: {type(receipt_error).__name__}: {receipt_error}'
         admit(error, world, 'first_update_guard_' + phase)
         return value
-    device = torch.device('cuda', local_rank)
+    # Both topologies expose exactly one local GPU per worker. LOCAL_RANK is
+    # still the torchrun process index, not an index into the narrowed mask.
+    device = torch.device('cuda', 0)
     torch.cuda.set_device(device)
     previous_bf16_reduction = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
     previous_deterministic = torch.are_deterministic_algorithms_enabled()
@@ -396,7 +407,7 @@ def run_pipeline(args):
     try:
         dist.init_process_group('gloo', init_method='env://', rank=rank, world_size=world, timeout=timeout)
         data_group = dist.new_group(backend='nccl', timeout=timeout)
-        schedule = (interval, background, dynamic_mib)
+        schedule = (interval, background, dynamic_mib, long_recompute, single_node)
         if any(v != schedule for v in metadata_all(schedule, world)):
             raise ValueError('pipeline_cross_rank_checkpoint_policy_mismatch')
         if background:
@@ -470,6 +481,7 @@ def run_pipeline(args):
                 device=str(device), dtype=torch.bfloat16, offload_checkpoints=args.offload_checkpoints,
                 fp32_linear_accumulation=training['fp32_linear_accumulation'],
                 query_chunk_size=args.query_chunk_size, **speed_options)
+            stage.long_recompute_above = long_recompute
             if getattr(args, 'training_expert_stream', False):
                 stage.reference.native_checkpoint.training_expert_stream = True
             if training['config'] != stage.adapter_metadata['config']:
@@ -641,7 +653,9 @@ def run_pipeline(args):
                     parameter.grad = None
                 stage.layout = ContextLayout.from_total(metadata['tokens'], rank, world, data_group)
                 if dynamic_mib:
-                    stage.selective_checkpoint_policy = _activation_policy(metadata['tokens'], world, dynamic_mib)
+                    stage.selective_checkpoint_policy = (
+                        None if long_recompute and metadata['tokens'] > long_recompute
+                        else _activation_policy(metadata['tokens'], world, dynamic_mib))
                 stage.begin_step()
                 torch.cuda.reset_peak_memory_stats(device)
                 torch.cuda.synchronize(device)
@@ -722,9 +736,9 @@ def run_pipeline(args):
                 'full_backward': True, 'optimizer_update_performed': optimizer is not None}
             del loss_value
             emit('step_verified', metrics)
-            if speed_options or dynamic_mib:
+            if speed_options or dynamic_mib or long_recompute:
                 emit('training_fast_path', {key: stage.qsa_report[key] for key in (
-                    'selection_score_calls', 'selection_cache_hits', 'selection_cache_peak_bytes',
+                    'nested_checkpoint', 'selection_score_calls', 'selection_cache_hits', 'selection_cache_peak_bytes',
                     'checkpoint_selection_cache_total_bound_bytes', 'selective_checkpoint'
                 ) if key in stage.qsa_report})
             rank_metrics = metadata_all(metrics, world)

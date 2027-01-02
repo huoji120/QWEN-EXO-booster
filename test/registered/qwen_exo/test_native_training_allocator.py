@@ -78,6 +78,22 @@ def test_cli_policy_rejects_noninteger_or_negative_threshold(value):
         allocator_reclaim_threshold(value)
 
 
+def test_single_node_rank_binding_preserves_gpu_order_and_rejects_aliases():
+    path = Path(__file__).resolve().parents[3] / 'scripts/qwen_exo/run_native_pipeline.py'
+    spec = importlib.util.spec_from_file_location('single_node_cli', path)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    env = {'WORLD_SIZE': '4', 'LOCAL_WORLD_SIZE': '4', 'CUDA_VISIBLE_DEVICES': '7, 2,5,0'}
+    assert [cli._local_device(dict(env, RANK=i, LOCAL_RANK=i)) for i in '0123'] == ['7', '2', '5', '0']
+    valid = dict(env, RANK='2', LOCAL_RANK='2')
+    for mask in ('0,1,1,3', '0,1,01,3', '0,1', '', '0,1,-1,3'):
+        with pytest.raises(ValueError, match='distinct GPU'):
+            cli._local_device(dict(valid, CUDA_VISIBLE_DEVICES=mask))
+    for bad in ({'RANK': '1'}, {'LOCAL_WORLD_SIZE': '1'}, {'WORLD_SIZE': '8'}):
+        with pytest.raises(ValueError, match='four local'):
+            cli._local_device({**valid, **bad})
+
+
 def test_cli_policy_is_default_off_and_uses_exact_mib():
     assert allocator_reclaim_threshold(0) == 0
     assert allocator_reclaim_threshold(8192) == 8192 * 1024 * 1024

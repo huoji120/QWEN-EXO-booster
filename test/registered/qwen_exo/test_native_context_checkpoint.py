@@ -13,7 +13,7 @@ from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 from qwen_exo_booster.native_context_collectives import ContextLayout
 from qwen_exo_booster.native_context_model import (
     SelectiveCheckpointPolicy, _SELECTIVE_CACHE_LIMIT, _SelectiveLayerCheckpoint, _SelectiveReplayTrace,
-    _context_checkpoint_contexts, _selective_checkpoint_execution, _selective_checkpoint_plan,
+    _checkpoint_groups, _context_checkpoint_contexts, _selective_checkpoint_execution, _selective_checkpoint_plan,
 )
 from qwen_exo_booster.native_mid_lora_precision import install_frozen_fp32_accumulation
 from qwen_exo_booster.native_ple_training_backend import _checkpoint_contexts, _window_context, _WINDOW
@@ -100,6 +100,52 @@ def test_sac_exact_forward_gradients_adam_rng_and_complete_replay(bias, length):
     # Prove actual GEMMs disappeared, not just policy/report selection. Expert,
     # adapter and both backward GEMMs remain on the original execution path.
     assert baseline[7] - cached[7] == len(plan.trace)
+
+
+@pytest.mark.parametrize('count', [1, 7, 32])
+def test_nested_groups_preserve_frozen_input_gradients_adam_rng_and_reduce_boundaries(count):
+    torch.manual_seed(19)
+    template = nn.ModuleList(_Layer(False) for _ in range(count))
+    inputs = torch.randn(1, 129, 8, dtype=torch.bfloat16)
+
+    def run(grouped):
+        layers = copy.deepcopy(template)
+        optimizer = torch.optim.Adam([layer.adapter for layer in layers], lr=1e-5)
+        saved = []
+
+        def record(x):
+            if x.numel():
+                saved.append(x.numel() * x.element_size())
+            return x
+
+        def segment(hidden, start, end):
+            for i in range(start, end):
+                hidden = checkpoint(layers[i], hidden, use_reentrant=False, context_fn=_checkpoint_contexts)
+            return hidden
+
+        torch.manual_seed(2027)
+        with _window_context((None, 'forward', None)), set_checkpoint_early_stop(False), \
+                torch.autograd.graph.saved_tensors_hooks(record, lambda x: x):
+            result = (_checkpoint_groups(inputs, segment, 0, count) if grouped
+                      else segment(inputs, 0, count))
+        with _window_context((None, 'outside', None)):
+            result.float().square().mean().backward()
+            assert _WINDOW.get()[1] == 'outside'
+        optimizer.step()
+        tensors = [result, torch.get_rng_state()]
+        for layer in layers:
+            assert all(event[1:] == (True, 'forward') for event in layer.events)
+            assert layer.events[::2] == [('before', True, 'forward')] * (len(layer.events) // 2)
+            assert layer.events[1::2] == [('after', True, 'forward')] * (len(layer.events) // 2)
+            tensors.extend([layer.adapter.grad, layer.adapter, *optimizer.state[layer.adapter].values()])
+        return tensors, sum(saved)
+
+    ordinary, baseline = run(False)
+    nested, retained = run(True)
+    for actual, expected in zip(nested, ordinary, strict=True):
+        assert torch.equal(actual, expected)
+    if count == 32:
+        assert 0 < retained <= baseline // 4
 
 
 def _reference():

@@ -1,6 +1,10 @@
-"""Execute four-node Ulysses CP plus ZeRO-1 with full-sequence backward.
+"""Execute four-rank Ulysses CP plus ZeRO-1 with full-sequence backward.
 
-Launch through torchrun on each of the four nodes. Capacity mode is a real
+Launch one process on each of four nodes, or run torchrun --standalone
+--nproc-per-node=4 with --single-node and four CUDA_VISIBLE_DEVICES ordinals.
+Use a shared output directory; all four parent shards must be present on a
+single host. Each process sees one GPU so per-rank CUDA RNG stays portable.
+Capacity mode is a real
 forward/backward/Adam admission check with synthetic tokens and discarded
 updates; it never publishes a training checkpoint. Train mode preserves the
 saved permutation, attempted-example cursor, Adam ages and learning rate.
@@ -13,10 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 
 
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--single-node', action='store_true',
+                   help='One host with four workers; isolate CUDA devices before importing the trainer')
     p.add_argument('--profile', required=True)
     p.add_argument('--initial-adapter', required=True)
     p.add_argument('--training-state', required=True)
@@ -46,6 +54,8 @@ def build_parser():
     p.add_argument('--max-context-tokens', type=int, default=262144)
     p.add_argument('--query-chunk-size', type=int, default=128)
     p.add_argument('--checkpoint-group-size', type=int, default=1)
+    p.add_argument('--long-recompute-above', type=int, default=0,
+                   help='Nest single-layer checkpoints above this global token length; 0 disables grouping')
     p.add_argument('--checkpoint-interval', type=int, choices=(1, 5), default=1,
                    help='Save after first verified update, then every N updates and on final step')
     p.add_argument('--async-checkpoint', action='store_true', help='Overlap one immutable save with the next forward')
@@ -72,8 +82,22 @@ def build_parser():
     return p
 
 
+def _local_device(env):
+    rank = int(env.get('LOCAL_RANK', '-1'))
+    if (env.get('WORLD_SIZE') != '4' or env.get('LOCAL_WORLD_SIZE') != '4'
+            or not 0 <= rank < 4 or env.get('RANK') != str(rank)):
+        raise ValueError('single-node CP4 requires four local torchrun workers')
+    devices = [s.strip() for s in env.get('CUDA_VISIBLE_DEVICES', '').split(',')]
+    if (len(devices) != 4 or len(set(devices)) != 4
+            or not all(re.fullmatch(r'0|[1-9][0-9]*', s) for s in devices)):
+        raise ValueError('set CUDA_VISIBLE_DEVICES to four distinct GPU ordinals')
+    return devices[rank]
+
+
 def main():
     args = build_parser().parse_args()
+    if args.single_node:
+        os.environ['CUDA_VISIBLE_DEVICES'] = _local_device(os.environ)
     if (args.query_chunk_size < 1 or args.checkpoint_group_size < 1
             or args.head_chunk_size < 1 or args.collective_timeout_seconds < 1
             or (args.gpu_memory_fraction is not None and not 0 < args.gpu_memory_fraction <= 1)):
@@ -97,7 +121,6 @@ if __name__ == '__main__':
     except SystemExit:
         raise
     except BaseException:
-        import os
         import sys
         import traceback
         traceback.print_exc()
